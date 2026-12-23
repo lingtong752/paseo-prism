@@ -1,0 +1,143 @@
+{
+  "recommended_threshold": 0.30,
+  "negative_patterns": [
+    "translate this",
+    "summarize this article",
+    "just explain",
+    "fix this regex",
+    "outside paseo",
+    "paseo core source code",
+    "jira board",
+    "do not use matter-board",
+    "翻译一下",
+    "解释一下",
+    "不要用事项看板",
+    "宿主核心源码"
+  ],
+  "should_trigger": [
+    {
+      "text": "As L0 work master in Paseo, dispatch a new L1 matter lead for the billing refactor with matter.role and matter.title labels.",
+      "family": "en_l0_dispatch"
+    },
+    {
+      "text": "Route this follow-up question from L0 to the existing L1 matter lead via send_agent_prompt instead of answering directly.",
+      "family": "en_l0_followup_routing"
+    },
+    {
+      "text": "As an L1 matter lead, decompose these three independent sub-workflows and spawn concurrent visible L2 workers via Paseo MCP create_agent.",
+      "family": "en_l1_parallel_l2"
+    },
+    {
+      "text": "Call matter_get_config first to check maxL2Concurrency and L2 provider/model settings before batching the next wave of L2 workers.",
+      "family": "en_config_and_concurrency"
+    },
+    {
+      "text": "Report this milestone and user blocker to the Matter Board using matter_update with stage, summary, progress, and recommendation.",
+      "family": "en_matter_update"
+    },
+    {
+      "text": "The user approved the release gate; call matter_clear_attention and update the Matter Board card status back to working.",
+      "family": "en_clear_attention"
+    },
+    {
+      "text": "Use matter-board three-tier orchestration to split frontend, backend, and test tasks across parallel L2 workers with matter.parent_lead_id.",
+      "family": "en_three_tier_workflow"
+    },
+    {
+      "text": "Set up a Paseo L0-L1-L2 workflow for this multi-repo migration and keep Matter Board updates low-noise without worker counts.",
+      "family": "en_low_noise_orchestration"
+    },
+    {
+      "text": "作为 Paseo L0 工作主会话，给这个支付重构新事项拉起 L1 事项主会话，并按规范打上 matter.role 和 matter.title 标签。",
+      "family": "cn_l0_dispatch"
+    },
+    {
+      "text": "这条追加问题属于已有的认证改造事项，请 L0 直接通过 send_agent_prompt 路由给对应的 L1 事项主会话处理。",
+      "family": "cn_l0_followup_routing"
+    },
+    {
+      "text": "作为 L1 事项主会话，把前后端与文档三个独立子工作流并发拆出多个可见 L2 执行子会话，用 Paseo MCP create_agent 拉起。",
+      "family": "cn_l1_parallel_l2"
+    },
+    {
+      "text": "先调用 matter_get_config 读取事项编排配置与 L2 并发上限，按 maxL2Concurrency 分批调度下一波 L2 子会话。",
+      "family": "cn_config_and_concurrency"
+    },
+    {
+      "text": "用 matter_update 向右侧事项看板上报当前阶段、业务态进展和待用户决策原因，不要报内部子会话并行数。",
+      "family": "cn_matter_update"
+    },
+    {
+      "text": "用户已经确认放行，调用 matter_clear_attention 清除事项看板上的待处理提醒并更新卡片进度。",
+      "family": "cn_clear_attention"
+    }
+  ],
+  "should_not_trigger": [
+    {
+      "text": "Fix this regex so it validates ISO-8601 timestamps in JavaScript.",
+      "family": "en_standalone_coding"
+    },
+    {
+      "text": "Write a unit test for this pure TypeScript date helper function.",
+      "family": "en_standalone_coding"
+    },
+    {
+      "text": "Translate this release announcement into Japanese and keep the tone neutral.",
+      "family": "en_translate_only"
+    },
+    {
+      "text": "Summarize this article into five bullet points for our weekly newsletter.",
+      "family": "en_summary_only"
+    },
+    {
+      "text": "Explain what CSS flexbox gap does compared to margin.",
+      "family": "en_explain_only"
+    },
+    {
+      "text": "Help me debug a GitHub Actions workflow failing on Docker Compose startup.",
+      "family": "en_unrelated_ops"
+    },
+    {
+      "text": "Move three tickets from Backlog to In Progress on our Jira board.",
+      "family": "en_unrelated_board"
+    },
+    {
+      "text": "帮我写一段 SQL query 统计最近 7 天的日活用户数。",
+      "family": "cn_standalone_coding"
+    },
+    {
+      "text": "把这段英文技术文档翻译成简体中文，保持原意即可。",
+      "family": "cn_translate_only"
+    },
+    {
+      "text": "解释一下 TypeScript 中 unknown 和 any 的区别是什么。",
+      "family": "cn_explain_only"
+    }
+  ],
+  "near_neighbor": [
+    {
+      "text": "Modify the Paseo host core source code to change how daemon sockets handle reconnects.",
+      "family": "en_paseo_core_out_of_scope"
+    },
+    {
+      "text": "Just explain what a kanban board is in plain English; do not use matter-board or spawn any agents.",
+      "family": "en_explain_kanban"
+    },
+    {
+      "text": "Run this single-turn standalone coding cleanup outside Paseo with no subagents and no orchestration.",
+      "family": "en_outside_paseo"
+    },
+    {
+      "text": "帮我把这份周报同步到在线表格看板，不要用事项看板，直接回答就行。",
+      "family": "cn_spreadsheet_board_out_of_scope"
+    },
+    {
+      "text": "需要修改 Paseo 宿主核心源码来调整插件沙箱初始化流程。",
+      "family": "cn_paseo_core_out_of_scope"
+    },
+    {
+      "text": "这是一个单轮问答，解释一下为什么并发数太高会限流，不需要拆子会话，不用派发。",
+      "family": "cn_single_turn_no_dispatch"
+    }
+  ]
+}

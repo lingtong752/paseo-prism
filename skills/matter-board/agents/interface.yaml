@@ -1,0 +1,26 @@
+interface:
+  display_name: "Matter Board"
+  short_description: "Orchestrate Paseo L0-L1-L2 matters and sync Matter Board status"
+  default_prompt: "Use $matter-board to coordinate this work using Paseo's L0-L1-L2 matter workflow, respect configured L1/L2 models and concurrency limits, and report business progress to the Matter Board."
+compatibility:
+  canonical_format: "agent-skills"
+  adapter_targets:
+    - "claude"
+    - "codex"
+    - "gemini"
+    - "generic"
+  activation:
+    mode: "manual"
+    paths: []
+  execution:
+    context: "inline"
+    shell: "bash"
+  trust:
+    source_tier: "plugin"
+    remote_inline_execution: "forbid"
+    remote_metadata_policy: "allow-metadata-only"
+  degradation:
+    claude: "neutral-source-plus-adapter"
+    codex: "metadata-adapter"
+    gemini: "neutral-source"
+    generic: "neutral-source"

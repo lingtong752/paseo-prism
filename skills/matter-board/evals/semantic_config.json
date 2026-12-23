@@ -1,0 +1,257 @@
+{
+  "optimizer_hints": {
+    "capability": "Orchestrate Paseo L0-L1-L2 three-tier matter workflows and sync Matter Board status",
+    "inputs": [
+      "matter request",
+      "L0 dispatch",
+      "L1 lead decomposition",
+      "L2 parallel workers",
+      "matter_update",
+      "matter_get_config",
+      "matter_clear_attention",
+      "事项看板",
+      "三层协同",
+      "L1 主会话",
+      "L2 子会话",
+      "并发上限"
+    ],
+    "trigger_actions": [
+      "dispatch a new L1 matter lead",
+      "route a follow-up to an existing L1 lead",
+      "spawn concurrent visible L2 workers via Paseo MCP",
+      "report business progress with matter_update",
+      "clear matter attention highlight",
+      "check matter_get_config and maxL2Concurrency",
+      "拉起 L1 事项主会话",
+      "并发拆出 L2 执行子会话",
+      "向事项看板上报进度",
+      "清除事项待处理提醒",
+      "读取事项编排配置与 L2 并发上限"
+    ],
+    "exclusions": [
+      "single-turn Q&A",
+      "plain translation or summary",
+      "ordinary standalone coding outside Paseo",
+      "editing Paseo host core source code",
+      "单轮问答",
+      "仅翻译或总结",
+      "非 Paseo 普通编码",
+      "修改 Paseo 宿主核心源码"
+    ],
+    "artifacts": [
+      "L1 lead session",
+      "L2 worker sessions",
+      "matter card state",
+      "orchestration settings"
+    ]
+  },
+  "fallback_positive_concepts": [
+    "matter_board_context",
+    "three_tier_routing",
+    "l2_parallel_dispatch",
+    "matter_tool_sync",
+    "concurrency_and_config"
+  ],
+  "positive_concepts": {
+    "matter_board_context": {
+      "weight": 0.34,
+      "phrases": [
+        "matter-board",
+        "matter board",
+        "paseo",
+        "matter.role",
+        "matter.title",
+        "matter.root_agent_id",
+        "matter.parent_lead_id",
+        "matter lead",
+        "matter card",
+        "matter tree",
+        "事项看板",
+        "右侧事项看板",
+        "事项卡片",
+        "事项主会话",
+        "事项执行子会话",
+        "三层协同",
+        "事项协同",
+        "工作主会话",
+        "新事项"
+      ]
+    },
+    "three_tier_routing": {
+      "weight": 0.24,
+      "phrases": [
+        "l0",
+        "l1",
+        "l2",
+        "l0-l1-l2",
+        "three-tier",
+        "matter lead",
+        "work master",
+        "dispatch",
+        "route follow-up",
+        "route this follow-up",
+        "existing l1",
+        "send_agent_prompt",
+        "spawn an l1",
+        "spawn a new l1",
+        "spawn l1",
+        "拉起 l1",
+        "路由给",
+        "派发给",
+        "追加问题",
+        "总控",
+        "主会话",
+        "三层模型"
+      ]
+    },
+    "l2_parallel_dispatch": {
+      "weight": 0.2,
+      "phrases": [
+        "concurrent visible l2",
+        "parallel visible l2",
+        "parallel l2",
+        "l2 workers",
+        "l2 worker",
+        "sub-workflows",
+        "independent sub-workflows",
+        "decompose",
+        "create_agent",
+        "paseo mcp",
+        "notifyonfinish",
+        "anti-nesting",
+        "do not spawn l3",
+        "可见子会话",
+        "并行拆",
+        "并发拆",
+        "并发拉起",
+        "执行子会话",
+        "独立子工作流",
+        "防套娃"
+      ]
+    },
+    "matter_tool_sync": {
+      "weight": 0.16,
+      "phrases": [
+        "matter_update",
+        "matter_clear_attention",
+        "business-state progress",
+        "business-state updates",
+        "business progress",
+        "report progress",
+        "attention highlight",
+        "needsuser",
+        "needsuserreason",
+        "user blockers",
+        "blocker",
+        "escalate",
+        "上报进度",
+        "上报进展",
+        "同步进度",
+        "业务态进展",
+        "清除待处理提醒",
+        "待用户决策",
+        "待你处理",
+        "冒泡提醒"
+      ]
+    },
+    "concurrency_and_config": {
+      "weight": 0.14,
+      "phrases": [
+        "matter_get_config",
+        "maxl2concurrency",
+        "concurrency limit",
+        "concurrency limits",
+        "concurrency cap",
+        "concurrency caps",
+        "wave batching",
+        "role config",
+        "inherit",
+        "provider/model",
+        "modeid",
+        "thinkingoptionid",
+        "并发上限",
+        "分批调度",
+        "继承配置",
+        "编排配置",
+        "默认模型配置"
+      ]
+    }
+  },
+  "negative_concepts": {
+    "standalone_coding": {
+      "weight": 0.34,
+      "exclusive": true,
+      "phrases": [
+        "fix this regex",
+        "write a unit test",
+        "sort this array",
+        "sql query",
+        "css flexbox",
+        "standalone coding",
+        "ordinary coding",
+        "without paseo",
+        "outside paseo",
+        "no subagents",
+        "single-turn",
+        "写个正则",
+        "帮我写一段",
+        "修一下这个语法",
+        "单轮问答",
+        "普通编码",
+        "非 paseo"
+      ]
+    },
+    "explain_or_translate": {
+      "weight": 0.34,
+      "exclusive": true,
+      "phrases": [
+        "translate this",
+        "summarize this article",
+        "explain what",
+        "what is the difference",
+        "just explain",
+        "proofread",
+        "翻译一下",
+        "翻译成",
+        "总结这篇文章",
+        "解释一下",
+        "润色一下",
+        "什么意思"
+      ]
+    },
+    "paseo_core_or_unrelated_ops": {
+      "weight": 0.38,
+      "exclusive": true,
+      "phrases": [
+        "paseo core source code",
+        "paseo host core",
+        "paseo daemon internals",
+        "github actions workflow",
+        "docker compose",
+        "kubernetes pod",
+        "jira board",
+        "trello board",
+        "linear sprint",
+        "宿主核心源码",
+        "修改 paseo 源码",
+        "jira 看板",
+        "在线表格看板"
+      ]
+    },
+    "explicit_exclusion": {
+      "weight": 0.42,
+      "exclusive": true,
+      "phrases": [
+        "do not use matter-board",
+        "without matter board",
+        "no orchestration",
+        "do not spawn",
+        "just answer directly",
+        "不要用事项看板",
+        "不需要拆子会话",
+        "直接回答就行",
+        "不用派发"
+      ]
+    }
+  }
+}

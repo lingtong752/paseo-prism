@@ -1,0 +1,111 @@
+import { defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const MATTER_SETTINGS_ID = "matter-orchestration";
+export const MATTER_SETTINGS_SCREEN_ID = "settings";
+
+export const roleConfigStrategySchema = z.enum(["inherit", "custom"]);
+export type RoleConfigStrategy = z.infer<typeof roleConfigStrategySchema>;
+
+export const providerFeatureValueSchema = z.union([z.boolean(), z.string()]);
+export type ProviderFeatureValue = z.infer<typeof providerFeatureValueSchema>;
+
+export const providerFeaturesRecordSchema = z.record(z.string(), providerFeatureValueSchema);
+export type ProviderFeaturesRecord = z.infer<typeof providerFeaturesRecordSchema>;
+
+export const roleAgentConfigSchema = z.object({
+  strategy: roleConfigStrategySchema.default("inherit"),
+  provider: z.string().nullable().default(null),
+  model: z.string().nullable().default(null),
+  modeId: z.string().nullable().default(null),
+  thinkingOptionId: z.string().nullable().default(null),
+  features: providerFeaturesRecordSchema.default({}),
+});
+export type RoleAgentConfig = z.infer<typeof roleAgentConfigSchema>;
+
+export const DEFAULT_ROLE_AGENT_CONFIG: RoleAgentConfig = {
+  strategy: "inherit",
+  provider: null,
+  model: null,
+  modeId: null,
+  thinkingOptionId: null,
+  features: {},
+};
+
+export const matterOrchestrationSettingsSchema = z.object({
+  /** Smart-dispatch orchestration switch: on by default so complex/parallel work auto-dispatches visible subagents while small edits stay fast in main chat. */
+  enableOrchestration: z.boolean().default(true),
+  l1: roleAgentConfigSchema.default({ ...DEFAULT_ROLE_AGENT_CONFIG, features: {} }),
+  l2: roleAgentConfigSchema.default({ ...DEFAULT_ROLE_AGENT_CONFIG, features: {} }),
+  /** 0 means unlimited concurrent L2 workers; positive integer caps active L2 workers per L1 lead. */
+  maxL2Concurrency: z.number().int().min(0).max(50).default(0),
+});
+export type MatterOrchestrationSettings = z.infer<typeof matterOrchestrationSettingsSchema>;
+
+export const DEFAULT_MATTER_ORCHESTRATION_SETTINGS: MatterOrchestrationSettings = {
+  enableOrchestration: true,
+  l1: { ...DEFAULT_ROLE_AGENT_CONFIG, features: {} },
+  l2: { ...DEFAULT_ROLE_AGENT_CONFIG, features: {} },
+  maxL2Concurrency: 0,
+};
+
+export const matterOrchestrationSettings = defineSettings({
+  id: MATTER_SETTINGS_ID,
+  scope: "host",
+  version: 2,
+  schema: matterOrchestrationSettingsSchema,
+  migrate(raw) {
+    const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    return normalizeOrchestrationSettings({
+      ...obj,
+      enableOrchestration:
+        typeof obj.enableOrchestration === "boolean" ? obj.enableOrchestration : true,
+    });
+  },
+});
+
+export function formatRoleProviderSpec(config: RoleAgentConfig): string | null {
+  if (config.strategy !== "custom") return null;
+  const provider = config.provider?.trim();
+  if (!provider) return null;
+  const model = config.model?.trim();
+  if (!model) return provider;
+  return provider.includes("/") ? provider : `${provider}/${model}`;
+}
+
+export function normalizeRoleAgentConfig(
+  input: Partial<RoleAgentConfig> | null | undefined,
+): RoleAgentConfig {
+  const parsed = roleAgentConfigSchema.safeParse(input ?? {});
+  if (!parsed.success) {
+    return { ...DEFAULT_ROLE_AGENT_CONFIG, features: {} };
+  }
+  return {
+    ...parsed.data,
+    provider: parsed.data.provider?.trim() || null,
+    model: parsed.data.model?.trim() || null,
+    modeId: parsed.data.modeId?.trim() || null,
+    thinkingOptionId: parsed.data.thinkingOptionId?.trim() || null,
+    features: { ...parsed.data.features },
+  };
+}
+
+export function normalizeOrchestrationSettings(
+  input: Partial<MatterOrchestrationSettings> | null | undefined,
+): MatterOrchestrationSettings {
+  const parsed = matterOrchestrationSettingsSchema.safeParse(input ?? {});
+  if (!parsed.success) {
+    return {
+      enableOrchestration: true,
+      l1: { ...DEFAULT_ROLE_AGENT_CONFIG, features: {} },
+      l2: { ...DEFAULT_ROLE_AGENT_CONFIG, features: {} },
+      maxL2Concurrency: 0,
+    };
+  }
+  return {
+    enableOrchestration: parsed.data.enableOrchestration,
+    l1: normalizeRoleAgentConfig(parsed.data.l1),
+    l2: normalizeRoleAgentConfig(parsed.data.l2),
+    maxL2Concurrency: parsed.data.maxL2Concurrency,
+  };
+}

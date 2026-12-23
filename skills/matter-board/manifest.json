@@ -1,0 +1,26 @@
+{
+  "name": "matter-board",
+  "version": "0.1.0",
+  "owner": "Matter Board Contributors",
+  "updated_at": "2026-12-22",
+  "review_cadence": "quarterly",
+  "status": "active",
+  "maturity_tier": "production",
+  "lifecycle_stage": "production",
+  "context_budget_tier": "production",
+  "license": "MIT",
+  "repository": "https://github.com/immrk/paseo-matter-board",
+  "target_platforms": [
+    "claude",
+    "codex",
+    "gemini",
+    "opencode",
+    "generic",
+    "agent-skills-compatible"
+  ],
+  "factory_components": [
+    "references",
+    "evals",
+    "reports"
+  ]
+}

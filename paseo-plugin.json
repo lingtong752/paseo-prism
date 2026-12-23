@@ -1,0 +1,17 @@
+{
+  "id": "paseo-prism",
+  "name": "Prism",
+  "description": "Forked side chats, inline quote and annotate, cross-model AI code review, themed visual cards, aurora status sidebar, and multi-subagent task board.",
+  "icon": "assets/icon.png",
+  "media": ["assets/screenshot-en.png"],
+  "requirements": {
+    "paseo": ">=0.22.1"
+  },
+  "translations": {
+    "zh-CN": {
+      "name": "棱镜工作台",
+      "description": "集成主线分叉旁聊、划词引用与批注、独立跨模型 AI 代码审阅、主题自适应可视化卡片、双星流光状态侧栏与多子智能体任务看板。",
+      "media": ["assets/screenshot-zh-CN.png"]
+    }
+  }
+}
