@@ -8,6 +8,7 @@ export interface PendingQuoteInput {
   readonly quote: string;
   readonly note?: string;
   readonly sourceLabel?: string;
+  readonly sourceKind?: "side-chat";
 }
 
 export interface PendingQuoteItem extends PendingQuoteInput {

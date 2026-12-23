@@ -1,9 +1,10 @@
 import { useState } from "react";
-import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { QuotedUserMessagePayload } from "../../shared/contracts";
 import { companionIcons } from "../icons";
+import { companionMessages } from "./messages";
 
 function QuoteBlock({
   quote,
@@ -14,6 +15,7 @@ function QuoteBlock({
   note?: string;
   theme: PluginTimelineItemProps<QuotedUserMessagePayload>["theme"];
 }) {
+  const { t } = useTranslation(companionMessages);
   const [expanded, setExpanded] = useState(false);
   const isLong = quote.length > 90 || quote.includes("\n");
 
@@ -22,7 +24,7 @@ function QuoteBlock({
       disabled={!isLong}
       onPress={() => setExpanded((prev) => !prev)}
       accessibilityRole={isLong ? "button" : undefined}
-      accessibilityLabel={isLong ? (expanded ? "收起引用内容" : "展开完整引用") : undefined}
+      accessibilityLabel={isLong ? t(expanded ? "collapseQuote" : "expandQuote") : undefined}
       style={({ pressed }) => [
         styles.quoteCard,
         {
@@ -38,12 +40,12 @@ function QuoteBlock({
         <View style={styles.quoteTitleRow}>
           <Icon icon={companionIcons.quote} size={12} color={theme.colors.accent} />
           <Text style={[styles.quoteTag, { color: theme.colors.accent }]}>
-            {note ? "批注引用" : "引用片段"}
+            {t(note ? "annotatedQuote" : "quoteExcerpt")}
           </Text>
         </View>
         {isLong ? (
           <Text style={[styles.expandHint, { color: theme.colors.foregroundMuted }]}>
-            {expanded ? "收起" : "展开"}
+            {t(expanded ? "collapse" : "expand")}
           </Text>
         ) : null}
       </View>
@@ -58,7 +60,7 @@ function QuoteBlock({
 
       {note ? (
         <View style={[styles.noteRow, { borderTopColor: theme.colors.border }]}>
-          <Text style={[styles.noteLabel, { color: theme.colors.accent }]}>批注</Text>
+          <Text style={[styles.noteLabel, { color: theme.colors.accent }]}>{t("note")}</Text>
           <Text selectable style={[styles.noteText, { color: theme.colors.foreground }]}>
             {note}
           </Text>

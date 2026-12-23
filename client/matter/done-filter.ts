@@ -1,10 +1,12 @@
 import type { MatterCard } from "../../shared/matter-contracts";
+import type { MatterTranslate } from "./messages";
 
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 export type MatterBoardSection = "active" | "done" | "archived";
 export type MatterTimeRangePreset = "1d" | "7d" | "30d" | "custom" | "all";
 export type MatterCustomRangeMode = "days" | "dates";
+export type MatterTimeRangeError = "invalidDays" | "invalidStart" | "invalidEnd" | "invalidRange";
 
 export interface MatterFilterState {
   query: string;
@@ -20,8 +22,7 @@ export interface ParsedTimeRange {
   startMs: number | null;
   /** Inclusive upper bound in ms since epoch, or null if unbounded above. */
   endMs: number | null;
-  /** Friendly Chinese validation error, or null when valid. */
-  error: string | null;
+  error: MatterTimeRangeError | null;
 }
 
 export interface FilterMattersResult {
@@ -111,17 +112,17 @@ export function resolveDoneTimestampMs(
 /**
  * Parse a positive integer day count (>= 1, no upper limit).
  */
-export function parseCustomDaysInput(raw: string): { days: number | null; error: string | null } {
+export function parseCustomDaysInput(raw: string): { days: number | null; error: "invalidDays" | null } {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
-    return { days: null, error: "请输入不少于 1 的整数天数" };
+    return { days: null, error: "invalidDays" };
   }
   if (!/^\d+$/.test(trimmed)) {
-    return { days: null, error: "请输入不少于 1 的整数天数" };
+    return { days: null, error: "invalidDays" };
   }
   const value = Number(trimmed);
   if (!Number.isSafeInteger(value) || value < 1) {
-    return { days: null, error: "请输入不少于 1 的整数天数" };
+    return { days: null, error: "invalidDays" };
   }
   return { days: value, error: null };
 }
@@ -198,7 +199,7 @@ export function parseMatterTimeRange(state: MatterFilterState, nowMs: number): P
           return {
             startMs: null,
             endMs: null,
-            error: "开始日期格式应为 YYYY-MM-DD（有效日期）",
+            error: "invalidStart",
           };
         }
       }
@@ -209,7 +210,7 @@ export function parseMatterTimeRange(state: MatterFilterState, nowMs: number): P
           return {
             startMs: null,
             endMs: null,
-            error: "结束日期格式应为 YYYY-MM-DD（有效日期）",
+            error: "invalidEnd",
           };
         }
       }
@@ -218,7 +219,7 @@ export function parseMatterTimeRange(state: MatterFilterState, nowMs: number): P
         return {
           startMs: null,
           endMs: null,
-          error: "结束日期不能早于开始日期",
+          error: "invalidRange",
         };
       }
 
@@ -275,24 +276,24 @@ export function hasActiveDoneFilter(state: DoneFilterState): boolean {
 /**
  * Compact label for the collapsible time filter trigger button.
  */
-export function formatTimeFilterButtonLabel(state: MatterFilterState): string {
+export function formatTimeFilterButtonLabel(state: MatterFilterState, t: MatterTranslate): string {
   switch (state.preset) {
     case "all":
-      return "全部";
+      return t("all");
     case "1d":
-      return "近1天";
+      return t("lastDays", { count: 1 });
     case "7d":
-      return "近7天";
+      return t("lastDays", { count: 7 });
     case "30d":
-      return "近30天";
+      return t("lastDays", { count: 30 });
     case "custom": {
       if (state.customMode === "days") {
         const parsed = parseCustomDaysInput(state.customDaysInput);
-        return parsed.days !== null ? `近${parsed.days}天` : "自定义";
+        return parsed.days !== null ? t("lastDays", { count: parsed.days }) : t("custom");
       }
       const hasStart = state.startDateInput.trim().length > 0;
       const hasEnd = state.endDateInput.trim().length > 0;
-      return hasStart || hasEnd ? "日期" : "自定义";
+      return t(hasStart || hasEnd ? "dates" : "custom");
     }
   }
 }

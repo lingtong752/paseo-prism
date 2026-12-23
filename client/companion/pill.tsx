@@ -4,21 +4,24 @@ import {
   useAgents,
   useHosts,
   usePaseo,
+  useTranslation,
   useWorkspaceLayout,
   type AgentRef,
   type PluginClientContext,
   type PluginComposerPillItemProps,
   type PluginComposerPillPopoverProps,
+  type PluginI18n,
   type PluginWorkspaceLayout,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { forkQuoteKey, forkSeqKey } from "../../shared/contracts";
+import { forkQuoteKey, forkSeqKey, sideChatLocaleKey } from "../../shared/contracts";
 import { companionIcons } from "../icons";
 import { attachExplorerLinkRedirector } from "../matter/open-agent";
 import { useCompanionPreferences } from "../settings";
 import { CometCardFrame, isDarkTheme, statusSurfaceColors } from "../status/comet-border";
 import { useSidebarDisplayPrefs, type RunningEffectMode } from "../status/display-prefs";
+import { statusMessages } from "../status/messages";
 import { classifyAgentLiveStatus, formatSideChatPillPresentation } from "../status/model";
 import { StatusComposerPill } from "../status/status-pill";
 import {
@@ -28,13 +31,13 @@ import {
   useSideChatUnreadVersion,
 } from "../status/unread-tracker";
 import { type Theme } from "../ui-kit";
+import { companionMessages, formatRelativeTime } from "./messages";
 import {
   asideDisplayTitle,
   asideHasMessagesKey,
   asideTitleKey,
   deriveAdaptiveAsideTitle,
   extractAssistantReplies,
-  formatRelativeTimeZh,
   isGenericAsideTitle,
   isNativeSubagent,
   isReviewAgent,
@@ -77,12 +80,13 @@ export async function createForkedSideChat(input: {
   quote?: string | null;
   forkSeq?: number | null;
   titleHint?: string | null;
+  i18n?: PluginI18n;
 }) {
-  const { paseo, workspaceId, parentAgentId, quote, forkSeq, titleHint } = input;
+  const { paseo, workspaceId, parentAgentId, quote, forkSeq, titleHint, i18n } = input;
   const parentRef = await paseo.agents.ref(parentAgentId).refresh();
   const parentAgent = parentRef?.agent;
   if (!parentAgent || parentAgent.archivedAt || parentAgent.status === "closed") {
-    throw new Error("主会话当前不可用，无法创建旁聊。");
+    throw new Error(i18n?.t(companionMessages, "parentUnavailable") ?? companionMessages.resources.en.parentUnavailable);
   }
 
   const trimmedQuote = typeof quote === "string" ? quote.trim() : "";
@@ -104,6 +108,7 @@ export async function createForkedSideChat(input: {
     ...(semanticTitle ? { title: semanticTitle } : {}),
     metadata: {
       [sourceKey]: parentAgentId,
+      ...(i18n ? { [sideChatLocaleKey]: /^zh(?:-|$)/i.test(i18n.locale) ? "zh-CN" : "en" } : {}),
       ...(semanticTitle ? { [asideTitleKey]: semanticTitle } : {}),
       ...(trimmedQuote ? { [forkQuoteKey]: trimmedQuote.slice(0, 1200) } : {}),
       ...(typeof forkSeq === "number" && Number.isFinite(forkSeq) ? { [forkSeqKey]: forkSeq } : {}),
@@ -159,6 +164,7 @@ function SideChatPopoverRow({
   onArchive(title: string): void;
 }) {
   const paseo = usePaseo();
+  const { locale, t } = useTranslation(companionMessages);
   const [hovered, setHovered] = useState(false);
   const [archiveHovered, setArchiveHovered] = useState(false);
   const [adaptiveTitle, setAdaptiveTitle] = useState<string | null>(null);
@@ -172,12 +178,10 @@ function SideChatPopoverRow({
     const customTitleRaw = agent.metadata[asideTitleKey];
     const customTitle = typeof customTitleRaw === "string" && customTitleRaw.trim() ? customTitleRaw.trim() : null;
     return {
-      displayTitle: asideDisplayTitle(agent),
+      displayTitle: asideDisplayTitle(agent, ""),
       hasCustomTitle: Boolean(customTitle),
-      rawTitle: agent.title,
       hasMessagesFlag,
       liveStatus,
-      stateLabel: state.label,
       stateGroup: state.group,
       dotColor: statusDotColor(state.color, theme),
       model: agent.model || agent.provider,
@@ -246,8 +250,9 @@ function SideChatPopoverRow({
 
   if (!row) return null;
 
-  const title = adaptiveTitle ?? row.displayTitle;
-  const relTime = formatRelativeTimeZh(row.updatedAt);
+  const resolvedTitle = adaptiveTitle ?? row.displayTitle;
+  const title = resolvedTitle || t("newSideChat");
+  const relTime = formatRelativeTime(row.updatedAt, locale, t);
 
   let facts: string;
   if (row.stateGroup === "active" || row.stateGroup === "attention") {
@@ -255,13 +260,13 @@ function SideChatPopoverRow({
   } else if (detectedEmpty === true) {
     if (row.forkQuote) {
       const snippet = truncateCodePoints(stripMarkdownForPreview(row.forkQuote), 14).text;
-      facts = `针对「${snippet}」 · ${relTime}`;
+      facts = t("quoteContext", { snippet, time: relTime });
     } else {
-      facts = `尚未发消息 · ${relTime}`;
+      facts = t("noMessages", { time: relTime });
     }
-  } else if (row.forkQuote && isGenericAsideTitle(title)) {
+  } else if (row.forkQuote && !resolvedTitle) {
     const snippet = truncateCodePoints(stripMarkdownForPreview(row.forkQuote), 14).text;
-    facts = `针对「${snippet}」 · ${relTime}`;
+    facts = t("quoteContext", { snippet, time: relTime });
   } else {
     facts = [row.model, relTime].filter(Boolean).join(" · ");
   }
@@ -271,13 +276,13 @@ function SideChatPopoverRow({
   const surface = statusSurfaceColors(row.liveStatus, theme, isActiveInExplorer, hovered);
   const statusTag =
     row.liveStatus === "running"
-      ? "运行中"
+      ? t("running")
       : row.liveStatus === "permission"
-        ? "待审批"
+        ? t("permission")
         : row.liveStatus === "error"
-          ? "出错"
+          ? t("error")
           : row.liveStatus === "unread"
-            ? "新回复"
+            ? t("unread")
             : null;
 
   return (
@@ -303,7 +308,7 @@ function SideChatPopoverRow({
 
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`打开旁聊：${title}`}
+        accessibilityLabel={t("openSideChat", { title })}
         onPress={onSelect}
         style={({ pressed }) => [styles.asideRowPressable, pressed && { opacity: 0.78 }]}
         testID={`sidechat-popover-row-${reference.id}`}
@@ -326,16 +331,16 @@ function SideChatPopoverRow({
             <View style={styles.asideCompactRight}>
               {isActiveInExplorer ? (
                 <View style={[styles.currentBadge, { backgroundColor: theme.colors.surface2 }]}>
-                  <Text style={[styles.currentBadgeText, { color: theme.colors.statusSuccess }]}>当前</Text>
+                  <Text style={[styles.currentBadgeText, { color: theme.colors.statusSuccess }]}>{t("current")}</Text>
                 </View>
               ) : null}
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`归档旁聊：${title}`}
+                accessibilityLabel={t("archiveSideChat", { title })}
                 disabled={busy}
                 onPress={(e) => {
                   e.stopPropagation();
-                  onArchive(title);
+                  onArchive(resolvedTitle);
                 }}
                 style={({ pressed }) => [styles.archiveBtnCompact, pressed && { opacity: 0.65 }]}
                 testID={`sidechat-popover-archive-${reference.id}`}
@@ -347,7 +352,7 @@ function SideChatPopoverRow({
             <View style={styles.asideRightSlot}>
               {showCurrentBadge ? (
                 <View style={[styles.currentBadge, { backgroundColor: theme.colors.surface2 }]}>
-                  <Text style={[styles.currentBadgeText, { color: theme.colors.statusSuccess }]}>当前</Text>
+                  <Text style={[styles.currentBadgeText, { color: theme.colors.statusSuccess }]}>{t("current")}</Text>
                 </View>
               ) : null}
               <View
@@ -356,11 +361,11 @@ function SideChatPopoverRow({
               >
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`归档旁聊：${title}`}
+                  accessibilityLabel={t("archiveSideChat", { title })}
                   disabled={busy}
                   onPress={(e) => {
                     e.stopPropagation();
-                    onArchive(title);
+                    onArchive(resolvedTitle);
                   }}
                   onHoverIn={() => setArchiveHovered(true)}
                   onHoverOut={() => setArchiveHovered(false)}
@@ -400,6 +405,7 @@ function SideChatPopoverRow({
 }
 
 export function createSideChatComposerPill(client: PluginClientContext) {
+  const i18n = client.i18n;
   function SideChatListPopover({
     agentId,
     workspaceId,
@@ -409,6 +415,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
     close,
   }: PluginComposerPillPopoverProps) {
     const paseo = usePaseo();
+    const { t } = useTranslation(companionMessages);
     const toast = useToast();
     const displayPrefs = useSidebarDisplayPrefs();
     const groups = useRelatedAgents(host.id, agentId);
@@ -445,6 +452,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
       try {
         const aside = await createForkedSideChat({
           paseo,
+          i18n,
           workspaceId,
           parentAgentId: agentId,
         });
@@ -455,7 +463,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
           if (composer) void composer.focus().catch(() => {});
         }, 120);
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "创建旁聊失败。");
+        toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "createFailed"));
       } finally {
         setBusy(false);
       }
@@ -469,9 +477,11 @@ export function createSideChatComposerPill(client: PluginClientContext) {
         closeOpenSideChatTabs(wsLayout, asideId);
         await paseo.agents.ref(asideId).archive();
         if (asideItems.length <= 1) close();
-        toast.show(`已归档「${title}」`, { variant: "info" });
+        toast.show(i18n.t(companionMessages, "archived", { title: title || i18n.t(companionMessages, "newSideChat") }), {
+          variant: "info",
+        });
       } catch {
-        toast.error("归档旁聊失败。");
+        toast.error(i18n.t(companionMessages, "archiveFailed"));
       } finally {
         setBusy(false);
       }
@@ -489,7 +499,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
           removed += 1;
         }
         if (removed > 0) {
-          toast.show(`已归档 ${removed} 条空旁聊`, { variant: "info" });
+          toast.show(i18n.t(companionMessages, "archivedEmpty", { count: removed }), { variant: "info" });
           if (removed >= asideItems.length) close();
         }
       } finally {
@@ -501,7 +511,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
       emptyIds.length > 0 ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`归档 ${emptyIds.length} 条空旁聊`}
+          accessibilityLabel={t("archiveEmpty", { count: emptyIds.length })}
           disabled={busy}
           onPress={() => void handleCleanEmpty()}
           style={({ pressed }) => [
@@ -517,7 +527,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
         >
           <Icon icon={companionIcons.archive} size={13} color={theme.colors.foregroundMuted} />
           <Text style={[styles.headerGhostText, { color: theme.colors.foregroundMuted }]}>
-            清理空({emptyIds.length})
+            {t("cleanEmpty", { count: emptyIds.length })}
           </Text>
         </Pressable>
       ) : null;
@@ -525,7 +535,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
     const newButton = (
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel="新建旁聊"
+        accessibilityLabel={t("newSideChat")}
         disabled={busy || !online}
         onPress={() => void handleCreate()}
         style={({ pressed }) => [
@@ -541,7 +551,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
       >
         <Icon icon={companionIcons.plus} size={13.5} color={theme.colors.accent} />
         <Text style={[styles.headerActionText, { color: theme.colors.foreground }]}>
-          {busy ? "创建中…" : layout.compact ? "新建旁聊" : "新建"}
+          {t(busy ? "creating" : layout.compact ? "newSideChat" : "create")}
         </Text>
       </Pressable>
     );
@@ -557,7 +567,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
         {layout.compact ? null : (
           <View style={styles.popHeaderBar}>
             <View style={styles.popHeaderLeft}>
-              <Text style={[styles.popTitleText, { color: theme.colors.foreground }]}>旁聊</Text>
+              <Text style={[styles.popTitleText, { color: theme.colors.foreground }]}>{t("sideChat")}</Text>
               <Text style={[styles.popCountText, { color: theme.colors.foregroundMuted }]}>
                 · {asideItems.length}
               </Text>
@@ -598,7 +608,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
             <View style={styles.popHeaderLeft}>
               {cleanButton ?? (
                 <Text style={[styles.popCountText, { color: theme.colors.foregroundMuted }]}>
-                  共 {asideItems.length} 条旁聊
+                  {t("total", { count: asideItems.length })}
                 </Text>
               )}
             </View>
@@ -617,6 +627,8 @@ export function createSideChatComposerPill(client: PluginClientContext) {
     layout,
     openPopover,
   }: PluginComposerPillItemProps) {
+    const { t } = useTranslation(companionMessages);
+    const { t: statusT } = useTranslation(statusMessages);
     const preferences = useCompanionPreferences();
     const displayPrefs = useSidebarDisplayPrefs();
     const paseo = usePaseo();
@@ -676,8 +688,8 @@ export function createSideChatComposerPill(client: PluginClientContext) {
       error: countKey("error"),
       running: countKey("running"),
       unread: countKey("unread"),
-    });
-    const pillLabel = creating ? "创建旁聊…" : presentation.label;
+    }, statusT);
+    const pillLabel = creating ? t("creatingSideChat") : presentation.label;
     const pillStatus = creating ? "running" : presentation.tone;
 
     if (!preferences.enableCompanion || !role || role.isSideChat || role.isReviewer || role.isSubagent) {
@@ -691,13 +703,14 @@ export function createSideChatComposerPill(client: PluginClientContext) {
       }
       if (creating) return;
       if (!online) {
-        toast.error("主机未连接，暂无法创建旁聊。");
+        toast.error(i18n.t(companionMessages, "hostOffline"));
         return;
       }
       setCreating(true);
       try {
         const aside = await createForkedSideChat({
           paseo,
+          i18n,
           workspaceId,
           parentAgentId: agentId,
         });
@@ -707,7 +720,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
           if (composer) void composer.focus().catch(() => {});
         }, 120);
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "创建旁聊失败。");
+        toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "createFailed"));
       } finally {
         setCreating(false);
       }
@@ -717,7 +730,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
       <StatusComposerPill
         icon={companionIcons.sideChat}
         label={pillLabel}
-        title={asideCount > 0 ? "查看或新建分叉旁聊（⌘⌥A）" : "新建并打开分叉旁聊（⌘⌥A）"}
+        title={t(asideCount > 0 ? "browsePill" : "createPill")}
         status={pillStatus}
         platform={layout.platform}
         theme={theme}
@@ -737,7 +750,9 @@ const PARENT_AGENT_PILL_SELECTOR = '[data-testid="composer-parent-agent-pill"]';
 interface WebDomElementLike {
   closest(selector: string): WebDomElementLike | null;
   querySelector(selector: string): WebDomElementLike | null;
+  getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
 }
 
 interface WebDomDocumentLike {
@@ -800,12 +815,14 @@ export function closeSideChatAndReturnToMain(input: {
 
 export function createSideChatBringBackPill(client: PluginClientContext) {
   return function SideChatBringBackPill({ agentId, workspaceId, theme, layout }: PluginComposerPillItemProps) {
+    const { t } = useTranslation(companionMessages);
+    const { i18n } = client;
     const preferences = useCompanionPreferences();
     const paseo = usePaseo();
     const toast = useToast();
     const info = useAgent(agentId, (agent) => ({
       originId: sideChatSource(agent),
-      title: asideDisplayTitle(agent),
+      title: asideDisplayTitle(agent, ""),
       updatedAt: agent.updatedAt,
       status: agent.status,
     }));
@@ -837,10 +854,13 @@ export function createSideChatBringBackPill(client: PluginClientContext) {
         return trackScroll?.querySelector(PARENT_AGENT_PILL_SELECTOR) ?? null;
       };
 
+      const tooltip = t("closeAndReturn");
+      const originalTitles = new Map<WebDomElementLike, string | null>();
       const syncTooltip = () => {
         const pill = findOwnParentPill();
-        if (pill) {
-          pill.setAttribute("title", "关闭当前旁聊、收起侧边栏并回到主会话");
+        if (pill && pill.getAttribute("title") !== tooltip) {
+          originalTitles.set(pill, pill.getAttribute("title"));
+          pill.setAttribute("title", tooltip);
         }
       };
 
@@ -868,7 +888,7 @@ export function createSideChatBringBackPill(client: PluginClientContext) {
             parentAgentId: originId,
           });
         } catch (error) {
-          toast.error(error instanceof Error ? error.message : "返回主会话失败。");
+          toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "returnFailed"));
         }
       };
 
@@ -887,10 +907,15 @@ export function createSideChatBringBackPill(client: PluginClientContext) {
       doc.addEventListener("keydown", onKeyDown, true);
       return () => {
         clearTimeout(tooltipTimer);
+        for (const [pill, originalTitle] of originalTitles) {
+          if (pill.getAttribute("title") !== tooltip) continue;
+          if (originalTitle === null) pill.removeAttribute("title");
+          else pill.setAttribute("title", originalTitle);
+        }
         doc.removeEventListener("click", onClick, true);
         doc.removeEventListener("keydown", onKeyDown, true);
       };
-    }, [agentId, info?.originId, layout.platform, parentPillAnchorId, preferences.enableCompanion, toast, workspaceId]);
+    }, [agentId, info?.originId, layout.platform, parentPillAnchorId, preferences.enableCompanion, i18n, t, toast, workspaceId]);
 
     useEffect(() => {
       if (!info?.originId) {
@@ -922,21 +947,22 @@ export function createSideChatBringBackPill(client: PluginClientContext) {
         const timeline = await paseo.agents
           .ref(agentId)
           .timeline.refetch({ direction: "tail", projection: "projected", limit: 20 });
-        if (timeline.error) throw new Error("无法读取旁聊记录。");
+        if (timeline.error) throw new Error(i18n.t(companionMessages, "readFailed"));
         const [latest] = extractAssistantReplies(timeline.entries);
-        if (!latest) throw new Error("旁聊还没有可带回的助手回复。");
+        if (!latest) throw new Error(i18n.t(companionMessages, "noReply"));
         const added = addPendingQuote(info.originId, {
           quote: latest.text,
-          sourceLabel: info.title || "旁聊结论",
+          sourceLabel: info.title || undefined,
+          sourceKind: "side-chat",
         });
-        if (!added) throw new Error("没有可带回的有效内容。");
-        toast.show("已将旁聊最新结论添加到主会话引用胶囊（按 Enter 发送）", { variant: "success" });
+        if (!added) throw new Error(i18n.t(companionMessages, "noContent"));
+        toast.show(i18n.t(companionMessages, "broughtBack"), { variant: "success" });
         const [mainComposer] = client.composers({ agentId: info.originId });
         if (mainComposer) {
           void mainComposer.focus().catch(() => {});
         }
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "带回主会话失败。");
+        toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "bringBackFailed"));
       } finally {
         busyRef.current = false;
       }
@@ -954,8 +980,8 @@ export function createSideChatBringBackPill(client: PluginClientContext) {
         {hasReply ? (
           <StatusComposerPill
             icon={companionIcons.bringBack}
-            label="带回主会话"
-            title="将旁聊最新结论插入主会话草稿（不自动发送）"
+            label={t("bringBack")}
+            title={t("bringBackTitle")}
             status="idle"
             platform={layout.platform}
             theme={theme}

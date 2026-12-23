@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   useAgent,
   useAgents,
@@ -6,8 +6,10 @@ import {
   usePaseo,
   useRpc,
   useSettings,
+  useTranslation,
   type PluginComposerPillItemProps,
   type PluginComposerPillPopoverProps,
+  type PluginI18n,
 } from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
@@ -20,9 +22,11 @@ import { isNativeSubagent, isReviewAgent, sideChatSource } from "../companion/mo
 import { companionIcons } from "../icons";
 import { useCompanionPreferences } from "../settings";
 import { useSidebarDisplayPrefs } from "../status/display-prefs";
+import { statusMessages } from "../status/messages";
 import { classifyAgentLiveStatus, formatReviewPillPresentation } from "../status/model";
 import { StatusComposerPill } from "../status/status-pill";
 import { SegmentedTabs, captionStyle, headingStyle } from "../ui-kit";
+import { reviewMessages } from "./messages";
 import {
   defaultReviewPreferences,
   reviewPreferencesSettings,
@@ -32,12 +36,14 @@ import {
 
 interface ModelOption {
   readonly providerModel: string;
-  readonly label: string;
+  readonly label: string | null;
+  readonly defaultProvider?: string;
 }
 
 interface DiffPreviewState {
   readonly loading: boolean;
   readonly isGitRepo: boolean;
+  readonly workspaceMissing?: boolean;
   readonly fileCount: number;
   readonly additions: number;
   readonly deletions: number;
@@ -70,7 +76,12 @@ function ReviewLaunchPopover({
   theme,
   layout,
   close,
-}: PluginComposerPillPopoverProps) {
+  i18n,
+}: PluginComposerPillPopoverProps & { i18n?: PluginI18n }) {
+  const translation = useTranslation(reviewMessages);
+  const { t } = translation;
+  const translationRef = useRef(translation);
+  translationRef.current = translation;
   const paseo = usePaseo();
   const toast = useToast();
   const fetchDiff = useRpc(workspaceDiffRpc);
@@ -127,6 +138,7 @@ function ReviewLaunchPopover({
         setDiffPreview({
           loading: false,
           isGitRepo: res.isGitRepo,
+          workspaceMissing: res.workspaceMissing,
           fileCount: res.fileCount,
           additions: totals.additions,
           deletions: totals.deletions,
@@ -154,23 +166,23 @@ function ReviewLaunchPopover({
           const res = await paseo.providers.listModels(provider);
           const models = res.models ?? [];
           if (models.length === 0) {
-            list.push({ providerModel: `${provider}/default`, label: `${provider} · 默认` });
+            list.push({ providerModel: `${provider}/default`, label: null, defaultProvider: provider });
           } else {
             for (const m of models.slice(0, 6)) {
               list.push({ providerModel: `${provider}/${m.id}`, label: `${provider} · ${m.label || m.id}` });
             }
           }
         } catch {
-          list.push({ providerModel: `${provider}/default`, label: `${provider} · 默认` });
+          list.push({ providerModel: `${provider}/default`, label: null, defaultProvider: provider });
         }
       }
       setModelOptions(list);
     } catch {
-      toast.error("读取可用模型列表失败。");
+      toast.error(i18n?.t(reviewMessages, "loadModelsFailed") ?? translationRef.current.t("loadModelsFailed"));
     } finally {
       setLoadingModels(false);
     }
-  }, [paseo, toast]);
+  }, [i18n, paseo, toast]);
 
   async function savePrefs(patch: Partial<typeof saved>) {
     if (prefs.status !== "ready") return;
@@ -181,12 +193,17 @@ function ReviewLaunchPopover({
     setPickerOpen(false);
     void savePrefs({
       providerModel: option ? option.providerModel : null,
-      modelLabel: option ? option.label : "跟随主会话",
+      modelLabel: option?.label ?? "",
     });
   }
 
-  const followMainLabel = mainModelName ? `跟随主会话（${mainModelName}）` : "跟随主会话";
-  const currentModelDisplay = saved.providerModel ? saved.modelLabel : followMainLabel;
+  const followMainLabel = mainModelName ? t("followMainWithModel", { model: mainModelName }) : t("followMain");
+  const defaultProvider = saved.providerModel?.endsWith("/default") ? saved.providerModel.slice(0, -"/default".length) : null;
+  const currentModelDisplay = !saved.providerModel
+    ? followMainLabel
+    : defaultProvider && (!saved.modelLabel || saved.modelLabel === `${defaultProvider} · 默认`)
+      ? t("providerDefault", { provider: defaultProvider })
+      : saved.modelLabel || saved.providerModel;
   const noDiffAvailable = !diffPreview.loading && !diffPreview.failed && (!diffPreview.isGitRepo || diffPreview.fileCount === 0);
   const startDisabled = starting || running || !online || noDiffAvailable;
 
@@ -201,29 +218,33 @@ function ReviewLaunchPopover({
         workspaceId,
         scope,
         providerModel: saved.providerModel,
-        modelLabel: saved.modelLabel,
+        modelLabel: currentModelDisplay,
+        i18n,
+        translation,
         paseo,
         fetchDiff,
         publishCard,
       });
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "启动 AI 审阅失败。");
+      toast.error(error instanceof Error
+        ? error.message
+        : i18n?.t(reviewMessages, "startFailed") ?? translationRef.current.t("startFailed"));
     } finally {
       setStarting(false);
     }
   }
 
   const ctaLabel = !online
-    ? "主机离线"
+    ? t("offline")
     : running
-      ? "审阅运行中…"
+      ? t("running")
       : !diffPreview.loading && !diffPreview.failed && !diffPreview.isGitRepo
-        ? "当前目录不是 Git 仓库"
+        ? t("notGit")
         : noDiffAvailable
           ? scope === "uncommitted"
-            ? "当前无未提交改动"
-            : "当前分支无改动"
-          : "开始独立审阅";
+            ? t("uncommittedEmpty")
+            : t("branchEmpty")
+          : t("start");
 
   return (
     <ScrollView
@@ -236,9 +257,9 @@ function ReviewLaunchPopover({
     >
       {compact ? null : (
         <View style={styles.popHeader}>
-          <Text style={headingStyle(theme)}>AI 代码审阅</Text>
+          <Text style={headingStyle(theme)}>{t("title")}</Text>
           <View style={[styles.contextBadge, { backgroundColor: theme.colors.surface2 }]}>
-            <Text style={[styles.contextBadgeText, { color: theme.colors.accent }]}>独立新鲜上下文</Text>
+            <Text style={[styles.contextBadgeText, { color: theme.colors.accent }]}>{t("freshContext")}</Text>
           </View>
         </View>
       )}
@@ -252,47 +273,47 @@ function ReviewLaunchPopover({
           setScope(nextScope);
         }}
         items={[
-          { key: "uncommitted", label: "未提交改动" },
-          { key: "branch", label: "全分支" },
+          { key: "uncommitted", label: t("uncommitted") },
+          { key: "branch", label: t("branch") },
         ]}
       />
 
       {!online ? (
         <View style={[styles.diffEmptyBanner, { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border }]}>
           <Text style={[styles.diffEmptyText, { color: theme.colors.statusDanger }]}>
-            当前主机已离线，恢复连接后可发起独立代码审阅
+            {t("offlineHint")}
           </Text>
         </View>
       ) : diffPreview.loading ? (
         <View style={styles.diffStrip}>
-          <Text style={[styles.diffText, { color: theme.colors.foregroundMuted }]}>正在检测工作区改动…</Text>
+          <Text style={[styles.diffText, { color: theme.colors.foregroundMuted }]}>{t("checkingDiff")}</Text>
         </View>
       ) : diffPreview.failed ? (
         <View style={[styles.diffEmptyBanner, { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border }]}>
           <Text style={[styles.diffEmptyText, { color: theme.colors.statusWarning }]}>
-            工作区 Diff 预览加载失败，可稍后切换范围重试或直接发起审阅
+            {t("diffPreviewFailed")}
           </Text>
         </View>
       ) : !diffPreview.isGitRepo ? (
         <View style={[styles.diffEmptyBanner, { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border }]}>
           <Text style={[styles.diffEmptyText, { color: theme.colors.statusWarning }]}>
-            当前目录不是 Git 仓库，暂不支持代码审阅
+            {t(diffPreview.workspaceMissing ? "workspaceMissing" : "notGitHint")}
           </Text>
         </View>
       ) : diffPreview.fileCount === 0 ? (
         <View style={[styles.diffEmptyBanner, { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border }]}>
           <Text style={[styles.diffEmptyText, { color: theme.colors.statusWarning }]}>
             {scope === "uncommitted"
-              ? "当前工作区无未提交改动，可切换「全分支」"
-              : `当前分支相对 ${diffPreview.baseRef ?? "主分支"} 暂无改动`}
+              ? t("uncommittedEmptyHint")
+              : t("branchEmptyHint", { base: diffPreview.baseRef ?? t("baseFallback") })}
           </Text>
         </View>
       ) : (
         <View style={styles.diffStrip}>
           <Text numberOfLines={1} style={[styles.diffText, { color: theme.colors.foregroundMuted }]}>
             {scope === "uncommitted"
-              ? `将扫描 ${diffPreview.fileCount} 个改动文件`
-              : `对比 ${diffPreview.baseRef ?? "主分支"} 共 ${diffPreview.fileCount} 个文件`}
+              ? t("diffFiles", { files: t("fileCount", { count: diffPreview.fileCount }) })
+              : t("diffBranchFiles", { base: diffPreview.baseRef ?? t("baseFallback"), files: t("fileCount", { count: diffPreview.fileCount }) })}
           </Text>
           {diffPreview.additions > 0 || diffPreview.deletions > 0 ? (
             <View style={styles.diffNums}>
@@ -306,7 +327,7 @@ function ReviewLaunchPopover({
       <View style={[styles.modelCard, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="切换审阅模型"
+          accessibilityLabel={t("changeModel")}
           onPress={() => {
             const next = !pickerOpen;
             setPickerOpen(next);
@@ -319,14 +340,14 @@ function ReviewLaunchPopover({
           testID="review-popover-model-toggle"
         >
           <View style={styles.grow}>
-            <Text style={[styles.modelCap, { color: theme.colors.foregroundMuted }]}>审阅模型</Text>
+            <Text style={[styles.modelCap, { color: theme.colors.foregroundMuted }]}>{t("reviewModel")}</Text>
             <Text numberOfLines={1} style={[styles.modelVal, { color: theme.colors.foreground }]}>
               {currentModelDisplay}
             </Text>
           </View>
           <View style={styles.modelChevronRow}>
             <Text style={[styles.modelSwitchText, { color: theme.colors.foregroundMuted }]}>
-              {pickerOpen ? "收起" : "切换"}
+              {t(pickerOpen ? "collapse" : "switchModel")}
             </Text>
             <Icon
               icon={pickerOpen ? companionIcons.chevronUp : companionIcons.chevronDown}
@@ -369,7 +390,7 @@ function ReviewLaunchPopover({
             {loadingModels ? (
               <View style={styles.loadingRow}>
                 <Loading />
-                <Text style={captionStyle(theme)}>加载可用模型…</Text>
+                <Text style={captionStyle(theme)}>{t("loadingModels")}</Text>
               </View>
             ) : (
               modelOptions.map((opt, idx) => {
@@ -397,7 +418,7 @@ function ReviewLaunchPopover({
                         },
                       ]}
                     >
-                      {opt.label}
+                      {opt.label ?? t("providerDefault", { provider: opt.defaultProvider ?? opt.providerModel })}
                     </Text>
                     {active ? <Icon icon={companionIcons.checkCircle} size={14} color={theme.colors.accent} /> : null}
                   </Pressable>
@@ -431,7 +452,15 @@ function ReviewLaunchPopover({
   );
 }
 
-export function AiReviewComposerPill({ agentId, host, theme, layout, openPopover }: PluginComposerPillItemProps) {
+export function AiReviewComposerPill({ agentId, host, theme, layout, openPopover, i18n }: PluginComposerPillItemProps & {
+  i18n?: PluginI18n;
+}) {
+  const { t } = useTranslation(reviewMessages);
+  const { t: statusT } = useTranslation(statusMessages);
+  const Popover = useMemo(
+    () => (props: PluginComposerPillPopoverProps) => <ReviewLaunchPopover {...props} i18n={i18n} />,
+    [i18n],
+  );
   const preferences = useCompanionPreferences();
   const displayPrefs = useSidebarDisplayPrefs();
   const localRunning = useIsReviewRunning(agentId);
@@ -454,7 +483,7 @@ export function AiReviewComposerPill({ agentId, host, theme, layout, openPopover
   const presentation = formatReviewPillPresentation({
     running: runningCount,
     error: errorCount,
-  });
+  }, statusT);
   const liveStatus = runningCount > 0 ? "running" : errorCount > 0 ? "error" : "idle";
 
   if (!preferences.enableAiReview || !role || role.hidden) return null;
@@ -463,7 +492,7 @@ export function AiReviewComposerPill({ agentId, host, theme, layout, openPopover
     <StatusComposerPill
       icon={companionIcons.aiReview}
       label={presentation.label}
-      title="用独立新鲜上下文模型扫描当前 Diff，结果直接呈现在主聊天流"
+      title={t("pillTitle")}
       status={liveStatus}
       platform={layout.platform}
       theme={theme}
@@ -471,7 +500,7 @@ export function AiReviewComposerPill({ agentId, host, theme, layout, openPopover
       durSec={2.3}
       effectMode={displayPrefs.runningEffect}
       testID="plugin-composer-pill-paseo-companion-ai-review"
-      onPress={() => openPopover(ReviewLaunchPopover)}
+      onPress={() => openPopover(Popover)}
     />
   );
 }

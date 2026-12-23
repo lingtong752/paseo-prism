@@ -1,4 +1,5 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginAgentCommandContext, PluginClientContext } from "@getpaseo/plugin/client";
+import { citeAttachmentSource } from "./client/companion/messages";
 import {
   createForkedSideChat,
   createSideChatBringBackPill,
@@ -14,6 +15,7 @@ import { createMatterBoardPanel } from "./client/matter/board-panel";
 import { createSubagentResultCard } from "./client/matter/completion-card";
 import { createMatterBoardComposerPill } from "./client/matter/pill";
 import { createMatterSubagentTreeFooter } from "./client/matter/subagent-tree";
+import { prismMessages } from "./client/messages";
 import { installComposerPillHarmony } from "./client/pill-harmony";
 import { createInlineReviewCard } from "./client/review/card";
 import { AiReviewComposerPill } from "./client/review/pill";
@@ -27,9 +29,8 @@ import { cleanupCometStylesOnWeb } from "./client/status/comet-border";
 import { createStatusFlowSidebarView } from "./client/status/sidebar-view";
 import { cleanupStatusPillStylesOnWeb } from "./client/status/status-pill";
 import { CompanionWorkspaceStatusBadge } from "./client/status/workspace-badge";
-import { sampleVisualHtml, VisualReplyCard } from "./client/visual/card";
+import { createVisualDemo, VisualReplyCard } from "./client/visual/card";
 import {
-  citeAttachmentSource,
   publishReviewCardRpc,
   publishVisualRpc,
   quotedUserMessageKind,
@@ -52,6 +53,7 @@ import {
 
 export default function contribute(client: PluginClientContext) {
   const cleanups: (() => void)[] = [];
+  const { i18n } = client;
 
   cleanups.push(installComposerPillHarmony());
   cleanups.push(() => {
@@ -62,7 +64,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addSettingsScreen({
       id: "preferences",
-      title: "棱镜工作台",
+      title: prismMessages.message("brand"),
       icon: companionIcons.settings,
       Component: CompanionSettingsScreen,
     }),
@@ -75,7 +77,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addComposerPillItem({
       id: "matter-board",
-      title: "任务看板",
+      title: prismMessages.message("board"),
       Component: createMatterBoardComposerPill(client),
     }),
   );
@@ -84,7 +86,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addComposerPillItem({
       id: "open-companion",
-      title: "旁聊",
+      title: prismMessages.message("sideChat"),
       Component: createSideChatComposerPill(client),
     }),
   );
@@ -93,8 +95,8 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addComposerPillItem({
       id: "ai-review",
-      title: "AI 代码审阅",
-      Component: AiReviewComposerPill,
+      title: prismMessages.message("aiReview"),
+      Component: (props) => <AiReviewComposerPill {...props} i18n={i18n} />,
     }),
   );
 
@@ -102,7 +104,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addComposerPillItem({
       id: "side-chat-bring-back",
-      title: "将旁聊结论带回主会话",
+      title: prismMessages.message("bringBack"),
       Component: createSideChatBringBackPill(client),
     }),
   );
@@ -111,8 +113,8 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addComposerPillItem({
       id: "pending-quotes",
-      title: "待发送的划词引用与批注",
-      Component: createPendingQuotesPill(client.composers),
+      title: prismMessages.message("pendingQuotes"),
+      Component: createPendingQuotesPill(client.composers, i18n),
     }),
   );
 
@@ -120,7 +122,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addWorkspacePanel({
       id: MATTER_PANEL_ID,
-      title: "任务看板",
+      title: prismMessages.message("board"),
       icon: companionIcons.kanban,
       locations: ["explorer"],
       minWidth: 320,
@@ -131,7 +133,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addCommandCenterItem({
       id: "open-matter-board",
-      title: "打开任务看板",
+      title: prismMessages.message("openBoard"),
       icon: companionIcons.kanban,
       keywords: ["matter", "board", "kanban", "subagent", "任务", "看板", "事项", "子智能体"],
       context: "workspace",
@@ -146,7 +148,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addSidebarView({
       id: "status-sidebar",
-      title: "状态流光侧栏",
+      title: prismMessages.message("statusSidebar"),
       Component: createStatusFlowSidebarView(() => client.sidebarView.selectDefault()),
     }),
   );
@@ -155,7 +157,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addWorkspaceRowBadgeItem({
       id: "companion-live-status",
-      title: "旁聊与 AI 审阅运行状态",
+      title: prismMessages.message("workspaceStatus"),
       icon: companionIcons.sideChat,
       Component: CompanionWorkspaceStatusBadge,
     }),
@@ -226,7 +228,7 @@ export default function contribute(client: PluginClientContext) {
   );
 
   // Inline Timeline Renderer: AI Code Review Interactive Card
-  const InlineReviewCard = createInlineReviewCard(client.composers);
+  const InlineReviewCard = createInlineReviewCard(client.composers, i18n);
   cleanups.push(
     client.addTimelineRenderer({
       kind: reviewResultKind,
@@ -255,47 +257,59 @@ export default function contribute(client: PluginClientContext) {
   );
 
   // Slash commands: /side & /btw (instant forked side chat in native Explorer tab)
-  async function launchSlashSideChat(
-    context: {
-      agent: { id: string; workspaceId: string };
-      workspaceLayout: ReturnType<PluginClientContext["workspaceLayout"]>;
-      paseo: any;
-      args: string;
-    },
-  ) {
+  async function launchSideChat({ agent, workspaceLayout, paseo }: PluginAgentCommandContext, question = "") {
     if (!getLatestCompanionPreferences().enableCompanion) {
-      throw new Error("已在「设置 → 插件 → 棱镜工作台」中关闭主线分叉旁聊。");
+      throw new Error(i18n.t(prismMessages, "sideDisabled"));
     }
-    const { agent, workspaceLayout, paseo, args } = context;
     const aside = await createForkedSideChat({
       paseo,
       parentAgentId: agent.id,
       workspaceId: agent.workspaceId,
+      i18n,
     });
     openSideChatInExplorer(workspaceLayout, aside.id);
-    const question = args.trim();
     if (question) {
       await aside.send(question);
     }
   }
 
+  async function launchReview(
+    { agent, workspace, paseo, rpc }: PluginAgentCommandContext,
+    scope: "uncommitted" | "branch" = "uncommitted",
+  ) {
+    if (!getLatestCompanionPreferences().enableAiReview) {
+      throw new Error(i18n.t(prismMessages, "reviewDisabled"));
+    }
+    await runInlineReview({
+      agentId: agent.id,
+      workspaceId: workspace.id,
+      scope,
+      providerModel: null,
+      modelLabel: i18n.t(prismMessages, "mainModel", { provider: agent.provider }),
+      paseo,
+      i18n,
+      fetchDiff: (input) => rpc(workspaceDiffRpc, input),
+      publishCard: (input) => rpc(publishReviewCardRpc, input),
+    });
+  }
+
   cleanups.push(
     client.addSlashCommand({
       name: "side",
-      description: "在右侧开启一条继承主线上下文的分叉旁聊（不污染主对话）",
-      argumentHint: "[追问内容]",
+      description: prismMessages.message("sideDescription"),
+      argumentHint: prismMessages.message("sideHint"),
       context: "agent",
-      onSubmit: launchSlashSideChat,
+      onSubmit: (context) => launchSideChat(context, context.args.trim()),
     }),
   );
 
   cleanups.push(
     client.addSlashCommand({
       name: "btw",
-      description: "快速发起一条带主线前情的右侧旁聊（同 /side）",
-      argumentHint: "[追问内容]",
+      description: prismMessages.message("btwDescription"),
+      argumentHint: prismMessages.message("sideHint"),
       context: "agent",
-      onSubmit: launchSlashSideChat,
+      onSubmit: (context) => launchSideChat(context, context.args.trim()),
     }),
   );
 
@@ -303,25 +317,12 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addSlashCommand({
       name: "review",
-      description: "用独立干净上下文审阅当前代码改动，结果直接内联到主聊天流",
-      argumentHint: "[branch]",
+      description: prismMessages.message("reviewDescription"),
+      argumentHint: prismMessages.message("reviewHint"),
       context: "agent",
-      onSubmit: async ({ agent, workspace, args, paseo, rpc }) => {
-        if (!getLatestCompanionPreferences().enableAiReview) {
-          throw new Error("已在「设置 → 插件 → 棱镜工作台」中关闭 AI 代码审阅。");
-        }
-        const arg = args.trim().toLowerCase();
-        const scope = arg === "branch" || arg === "all" ? "branch" : "uncommitted";
-        await runInlineReview({
-          agentId: agent.id,
-          workspaceId: workspace.id,
-          scope,
-          providerModel: null,
-          modelLabel: `${agent.provider}（同主模型）`,
-          paseo,
-          fetchDiff: (input) => rpc(workspaceDiffRpc, input),
-          publishCard: (input) => rpc(publishReviewCardRpc, input),
-        });
+      onSubmit: (context) => {
+        const arg = context.args.trim().toLowerCase();
+        return launchReview(context, arg === "branch" || arg === "all" ? "branch" : "uncommitted");
       },
     }),
   );
@@ -329,16 +330,16 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addSlashCommand({
       name: "visual",
-      description: "让当前 Agent 用 render_visual 生成自适应主题的交互图表/架构卡/UI 原型",
-      argumentHint: "<想可视化的内容>",
+      description: prismMessages.message("visualDescription"),
+      argumentHint: prismMessages.message("visualHint"),
       context: "agent",
       onSubmit: async ({ agent, args, paseo }) => {
         if (!getLatestCompanionPreferences().enableVisualReplies) {
-          throw new Error("已在「设置 → 插件 → 棱镜工作台」中关闭对话内可视化卡片。");
+          throw new Error(i18n.t(prismMessages, "visualDisabled"));
         }
-        const topic = args.trim() || "当前任务的核心结论与对比数据";
+        const topic = args.trim() || i18n.t(prismMessages, "visualTopic");
         await paseo.agents.ref(agent.id).send(
-          `请调用 render_visual 工具，生成一张自包含 HTML/CSS/SVG 的主题自适应交互可视化卡片（使用 --paseo-* CSS 变量，不依赖外部 CDN），直观展示：${topic}`,
+          i18n.t(prismMessages, "visualPrompt", { topic }),
         );
       },
     }),
@@ -347,19 +348,18 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addSlashCommand({
       name: "visual-demo",
-      description: "在当前会话插入一张主题自适应交互图表卡片示例",
-      argumentHint: "[标题]",
+      description: prismMessages.message("demoDescription"),
+      argumentHint: prismMessages.message("demoHint"),
       context: "agent",
       onSubmit: async ({ agent, rpc, args }) => {
         if (!getLatestCompanionPreferences().enableVisualReplies) {
-          throw new Error("已在「设置 → 插件 → 棱镜工作台」中关闭对话内可视化卡片。");
+          throw new Error(i18n.t(prismMessages, "visualDisabled"));
         }
-        const title = args.trim() || "结账链路 P99 延迟对比";
+        const demo = createVisualDemo(i18n);
         await rpc(publishVisualRpc, {
+          ...demo,
           agentId: agent.id,
-          title,
-          subtitle: "沙箱交互卡片 · 自动跟随 Paseo 浅/深色主题",
-          html: sampleVisualHtml,
+          title: args.trim() || demo.title,
           height: 230,
         });
       },
@@ -370,23 +370,16 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addCommandCenterItem({
       id: "cmd-open-aside",
-      title: "新建主线分叉旁聊",
+      title: prismMessages.message("newSideChat"),
       icon: companionIcons.sideChat,
       context: "agent",
-      onSelect: async ({ workspaceLayout, agent, paseo }) => {
-        const aside = await createForkedSideChat({
-          paseo,
-          parentAgentId: agent.id,
-          workspaceId: agent.workspaceId,
-        });
-        openSideChatInExplorer(workspaceLayout, aside.id);
-      },
+      onSelect: (context) => launchSideChat(context),
     }),
   );
   cleanups.push(
     client.addCommandCenterItem({
       id: "cmd-toggle-status-sidebar",
-      title: "切换状态流光侧栏 / 原生侧栏",
+      title: prismMessages.message("switchSidebar"),
       icon: companionIcons.switchView,
       context: "global",
       onSelect: async () => {
@@ -397,40 +390,29 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addCommandCenterItem({
       id: "cmd-run-review",
-      title: "独立 AI 审阅当前改动",
+      title: prismMessages.message("reviewChanges"),
       icon: companionIcons.aiReview,
       context: "agent",
-      onSelect: async ({ agent, workspace, paseo, rpc }) => {
-        await runInlineReview({
-          agentId: agent.id,
-          workspaceId: workspace.id,
-          scope: "uncommitted",
-          providerModel: null,
-          modelLabel: `${agent.provider}（同主模型）`,
-          paseo,
-          fetchDiff: (input) => rpc(workspaceDiffRpc, input),
-          publishCard: (input) => rpc(publishReviewCardRpc, input),
-        });
-      },
+      onSelect: (context) => launchReview(context),
     }),
   );
 
   cleanups.push(
     client.addSlashCommand({
       name: "dispatch",
-      description: "将复杂任务或多条并行子任务直接拆解并派发给可见子智能体执行（自动上任务看板）",
-      argumentHint: "<任务描述或并行子任务列表>",
+      description: prismMessages.message("dispatchDescription"),
+      argumentHint: prismMessages.message("dispatchHint"),
       context: "agent",
       onSubmit: async ({ agent, args, paseo }) => {
         if (!getLatestCompanionPreferences().enableMatterBoard) {
-          throw new Error("已在「设置 → 插件 → 棱镜工作台」中关闭任务看板与子智能体派发。");
+          throw new Error(i18n.t(prismMessages, "boardDisabled"));
         }
-        const task = args.trim() || "请将当前待推进的独立子任务拆解并派发给可见子智能体并行执行";
+        const task = args.trim() || i18n.t(prismMessages, "dispatchDefaultTask");
         await paseo.agents.ref(agent.id).send(
           [
-            `请按「智能分流 + 任务看板」规范执行派发：`,
-            `1. 如可用，先调用 \`matter_get_config\` 获取当前主机 L1/L2 模型与并发上限配置；`,
-            `2. 将以下任务拆解为独立的可见子智能体，调用 Paseo \`create_agent\`（保持默认 attached + subscribe，打标 \`labels: { "matter.role": "lead", "matter.root_agent_id": "${agent.id}" }\`）立即启动并行执行，你在主会话负责跟踪与最终汇总验收：`,
+            i18n.t(prismMessages, "dispatchIntro"),
+            i18n.t(prismMessages, "dispatchReadConfig"),
+            i18n.t(prismMessages, "dispatchDelegate", { agentId: agent.id }),
             task,
           ].join("\n"),
         );
@@ -442,17 +424,10 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addAction({
       id: "companion.open-aside",
-      title: "新建主线分叉旁聊",
+      title: prismMessages.message("newSideChat"),
       icon: companionIcons.sideChat,
       context: "agent",
-      run: async ({ workspaceLayout, agent, paseo }) => {
-        const aside = await createForkedSideChat({
-          paseo,
-          parentAgentId: agent.id,
-          workspaceId: agent.workspaceId,
-        });
-        openSideChatInExplorer(workspaceLayout, aside.id);
-      },
+      run: (context) => launchSideChat(context),
     }),
   );
   cleanups.push(
@@ -465,21 +440,10 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addAction({
       id: "companion.run-review",
-      title: "独立 AI 审阅当前改动",
+      title: prismMessages.message("reviewChanges"),
       icon: companionIcons.aiReview,
       context: "agent",
-      run: async ({ agent, workspace, paseo, rpc }) => {
-        await runInlineReview({
-          agentId: agent.id,
-          workspaceId: workspace.id,
-          scope: "uncommitted",
-          providerModel: null,
-          modelLabel: `${agent.provider}（同主模型）`,
-          paseo,
-          fetchDiff: (input) => rpc(workspaceDiffRpc, input),
-          publishCard: (input) => rpc(publishReviewCardRpc, input),
-        });
-      },
+      run: (context) => launchReview(context),
     }),
   );
   cleanups.push(

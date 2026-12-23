@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   useAgent,
   usePaseo,
+  useTranslation,
   useWorkspaceLayout,
   type PluginClientContext,
   type PluginTimelineItemProps,
@@ -13,9 +14,10 @@ import { companionIcons } from "../icons";
 import { openMatterAgentInMainPane } from "../matter/open-agent";
 import { CompactButton, StatusPill, captionStyle, headingStyle } from "../ui-kit";
 import { formatFindingLocation, formatFixPrompt, severityMeta } from "./model";
+import { resolveReviewError, resolveReviewSummary, reviewMessages, type ReviewTranslation } from "./messages";
 import { cancelActiveReview } from "./store";
 
-export function createInlineReviewCard(composers: PluginClientContext["composers"]) {
+export function createInlineReviewCard(composers: PluginClientContext["composers"], i18n?: PluginClientContext["i18n"]) {
   return function InlineReviewCard({
     agentId,
     item,
@@ -23,6 +25,9 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
     layout,
   }: PluginTimelineItemProps<ReviewResultPayload>) {
     const paseo = usePaseo();
+    const { t } = useTranslation(reviewMessages);
+    const translate: ReviewTranslation["t"] = (key, ...args) =>
+      i18n ? i18n.t(reviewMessages, key, ...args) : t(key, ...args);
     const toast = useToast();
     const workspaceId = useAgent(agentId, (a) => a.workspaceId) ?? "";
     const workspaceLayout = useWorkspaceLayout(workspaceId);
@@ -63,7 +68,7 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
       try {
         openMatterAgentInMainPane(workspaceLayout, data.reviewerAgentId);
       } catch {
-        toast.error("暂时无法打开审阅原对话。");
+        toast.error(translate("openReviewerFailed"));
       }
     }
 
@@ -81,8 +86,11 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
 
     const scopeLabel =
       data.scope === "branch"
-        ? `全分支${data.baseRef ? `（相对 ${data.baseRef}）` : ""}`
-        : "未提交改动";
+        ? data.baseRef ? t("branchVs", { base: data.baseRef }) : t("branch")
+        : t("uncommitted");
+    const fileCountLabel = t("fileCount", { count: data.fileCount });
+    const modelLabel = data.mainProvider ? t("sameMainModel", { provider: data.mainProvider }) : data.modelLabel;
+    const localizedSummary = resolveReviewSummary(t, data.summaryMessage, data.findings.length);
 
     if (data.status === "running") {
       return (
@@ -96,14 +104,14 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
           <Loading />
           <View style={styles.grow}>
             <Text numberOfLines={1} style={{ fontSize: 12.5, fontWeight: "600", color: theme.colors.foreground }}>
-              正在用 {data.modelLabel} 独立审阅{scopeLabel}（{data.fileCount} 文件）…
+              {t("runningCard", { model: modelLabel, scope: scopeLabel, files: fileCountLabel })}
             </Text>
             <Text numberOfLines={1} style={captionStyle(theme)}>
-              后台干净上下文扫描中，不污染 subagent，你可随时切去处理其他任务
+              {localizedSummary ?? t("runningCardHint")}
             </Text>
           </View>
           <CompactButton
-            label="取消"
+            label={t("cancel")}
             theme={theme}
             compact={compact}
             onPress={() => cancelActiveReview(agentId)}
@@ -113,6 +121,7 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
     }
 
     if (data.status === "error") {
+      const detail = resolveReviewError(t, data.errorMessage) ?? (data.error || (localizedSummary ? "" : data.summary));
       return (
         <View
           style={[
@@ -124,13 +133,15 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
           <Icon icon={companionIcons.alert} size={15} color={theme.colors.statusDanger} />
           <View style={styles.grow}>
             <Text style={{ fontSize: 12.5, fontWeight: "600", color: theme.colors.statusDanger }}>
-              独立审阅未完成（{data.modelLabel}）
+              {localizedSummary
+                ? t("errorStateWithModel", { state: localizedSummary, model: modelLabel })
+                : t("unfinished", { model: modelLabel })}
             </Text>
-            <Text style={captionStyle(theme)}>{data.error || data.summary}</Text>
+            {detail ? <Text style={captionStyle(theme)}>{detail}</Text> : null}
           </View>
           {data.reviewerAgentId && workspaceId ? (
             <CompactButton
-              label="查看原对话"
+              label={t("openReviewer")}
               theme={theme}
               compact={compact}
               onPress={openReviewerChat}
@@ -142,35 +153,35 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
     }
 
     function attachFixChip() {
-      const fixPrompt = formatFixPrompt(selectedFindings);
+      const fixPrompt = formatFixPrompt(selectedFindings, translate);
       if (!fixPrompt) {
-        toast.show("请先勾选至少一条需要修复的问题。", { variant: "info" });
+        toast.show(translate("selectFinding"), { variant: "info" });
         return;
       }
       const [composer] = composers({ agentId });
       if (!composer) {
-        toast.error("主会话输入框暂不可用。");
+        toast.error(translate("composerUnavailable"));
         return;
       }
       const hasExisting = composer.prompt.trim().length > 0;
       composer.insertText(`${hasExisting ? "\n\n" : ""}${fixPrompt.trim()}\n\n`);
-      toast.show(`已将 ${selectedFindings.length} 项审阅问题插入主草稿（未自动发送）`, { variant: "success" });
+      toast.show(translate("fixInserted", { count: selectedFindings.length }), { variant: "success" });
       void composer.focus().catch(() => {});
     }
 
     async function sendFixNow() {
       if (sendingFix) return;
-      const fixPrompt = formatFixPrompt(selectedFindings);
+      const fixPrompt = formatFixPrompt(selectedFindings, translate);
       if (!fixPrompt) {
-        toast.show("请先勾选至少一条需要修复的问题。", { variant: "info" });
+        toast.show(translate("selectFinding"), { variant: "info" });
         return;
       }
       setSendingFix(true);
       try {
         await paseo.agents.ref(agentId).send(fixPrompt.trim());
-        toast.show(`已派主会话修复 ${selectedFindings.length} 项审阅问题`, { variant: "success" });
+        toast.show(translate("fixSent", { count: selectedFindings.length }), { variant: "success" });
       } catch {
-        toast.error("发送修复指令失败。");
+        toast.error(translate("sendFixFailed"));
       } finally {
         setSendingFix(false);
       }
@@ -190,10 +201,14 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
         >
           <Icon icon={companionIcons.aiReview} size={15} color={theme.colors.statusSuccess} />
           <Text numberOfLines={1} style={[styles.grow, { fontSize: 12.5, fontWeight: "600", color: theme.colors.statusSuccess }]}>
-            独立审阅通过 · {data.modelLabel}（{scopeLabel} {data.fileCount} 文件 · 0 高/中危
-            {data.findings.length > 0 ? ` · ${data.findings.length} 条建议` : ""}）
+            {t("passed", {
+              model: modelLabel,
+              scope: scopeLabel,
+              files: fileCountLabel,
+              suggestions: data.findings.length ? t("suggestionCount", { count: data.findings.length }) : "",
+            })}
           </Text>
-          <Text style={captionStyle(theme)}>展开</Text>
+          <Text style={captionStyle(theme)}>{t("expand")}</Text>
           <Icon icon={companionIcons.chevronDown} size={14} color={theme.colors.foregroundMuted} />
         </Pressable>
       );
@@ -222,14 +237,14 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
           />
           <View style={styles.grow}>
             <Text numberOfLines={1} style={headingStyle(theme)}>
-              独立审阅结果 · {data.modelLabel}
+              {t("resultTitle", { model: modelLabel })}
             </Text>
             <Text numberOfLines={1} style={captionStyle(theme)}>
-              {scopeLabel} · {data.fileCount} 文件 · {data.summary}
+              {t("resultSubtitle", { scope: scopeLabel, files: fileCountLabel, summary: localizedSummary ?? data.summary })}
             </Text>
           </View>
-          {highCount > 0 ? <StatusPill label={`${highCount} 高危`} color="statusDanger" theme={theme} /> : null}
-          {medCount > 0 ? <StatusPill label={`${medCount} 中危`} color="statusWarning" theme={theme} /> : null}
+          {highCount > 0 ? <StatusPill label={t("highCount", { count: highCount })} color="statusDanger" theme={theme} /> : null}
+          {medCount > 0 ? <StatusPill label={t("mediumCount", { count: medCount })} color="statusWarning" theme={theme} /> : null}
           <Icon
             icon={collapsed ? companionIcons.chevronDown : companionIcons.chevronUp}
             size={14}
@@ -241,7 +256,7 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
           <>
             <View style={styles.cardBody}>
               {data.findings.length === 0 ? (
-                <Text style={captionStyle(theme)}>未检出明显问题，可以放心继续或提交。</Text>
+                <Text style={captionStyle(theme)}>{t("clean")}</Text>
               ) : (
                 data.findings.map((finding) => {
                   const checked = isChecked(finding.id);
@@ -267,7 +282,7 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
                       />
                       <View style={styles.grow}>
                         <View style={styles.findingTitleLine}>
-                          <StatusPill label={sev.label} color={sev.color} theme={theme} />
+                          <StatusPill label={t(finding.severity)} color={sev.color} theme={theme} />
                           <Text
                             numberOfLines={compact ? 2 : 1}
                             style={[styles.findingTitle, { color: theme.colors.foreground }]}
@@ -296,12 +311,12 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
             {data.findings.length > 0 || (data.reviewerAgentId && workspaceId) ? (
               <View style={[styles.cardFoot, { borderTopColor: theme.colors.border }]}>
                 <Text style={captionStyle(theme)}>
-                  {data.findings.length > 0 ? `已勾 ${selectedFindings.length} 项` : "独立审阅会话"}
+                  {data.findings.length > 0 ? t("selected", { count: selectedFindings.length }) : t("independentSession")}
                 </Text>
                 <View style={styles.footActions}>
                   {data.reviewerAgentId && workspaceId ? (
                     <CompactButton
-                      label="查看原对话"
+                      label={t("openReviewer")}
                       theme={theme}
                       compact={compact}
                       onPress={openReviewerChat}
@@ -311,7 +326,7 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
                   {data.findings.length > 0 ? (
                     <>
                       <CompactButton
-                        label="插入主草稿"
+                        label={t("insertFix")}
                         icon={companionIcons.insertDraft}
                         disabled={selectedFindings.length === 0}
                         theme={theme}
@@ -320,7 +335,7 @@ export function createInlineReviewCard(composers: PluginClientContext["composers
                         testID="inline-review-chip-btn"
                       />
                       <CompactButton
-                        label={sendingFix ? "发送中…" : `一键修这 ${selectedFindings.length} 项`}
+                        label={sendingFix ? t("sendingFix") : t("fixSelected", { count: selectedFindings.length })}
                         icon={companionIcons.fix}
                         primary
                         disabled={selectedFindings.length === 0 || sendingFix}

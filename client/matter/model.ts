@@ -1,8 +1,11 @@
 import type {
   MatterCard,
+  MatterGeneratedMessage,
   WorkspaceBoardSnapshot,
 } from "../../shared/matter-contracts.ts";
 import type { LiveStatusKey } from "../status/model.ts";
+import { translateMatterGeneratedMessage } from "./generated-message.ts";
+import type { MatterTranslate } from "./messages";
 
 export interface MatterPillPresentation {
   readonly label: string;
@@ -36,11 +39,12 @@ export interface MatterPillFormatOptions {
  */
 export function formatMatterPillPresentation(
   snapshot: WorkspaceBoardSnapshot | null,
-  liveCounts?: MatterLiveAgentCounts | null,
-  options?: MatterPillFormatOptions,
+  liveCounts: MatterLiveAgentCounts | null | undefined,
+  options: MatterPillFormatOptions | undefined,
+  t: MatterTranslate,
 ): MatterPillPresentation {
   const compact = Boolean(options?.compact);
-  const baseName = compact ? "看板" : "任务看板";
+  const baseName = t(compact ? "pillShort" : "taskBoard");
   const visible = snapshot ? snapshot.matters.filter((m) => !m.hidden && !m.archived) : [];
   const snapPermission = visible.filter((m) => m.status === "waiting_user").length;
   const snapError = visible.filter((m) => m.status === "error").length;
@@ -55,7 +59,7 @@ export function formatMatterPillPresentation(
 
   if (permissionCount > 0) {
     return {
-      label: `${baseName} · ${permissionCount} 待审批`,
+      label: t("pillPermission", { board: baseName, count: permissionCount }),
       tone: "permission",
       attentionCount: permissionCount + errorCount,
       workingCount,
@@ -64,7 +68,7 @@ export function formatMatterPillPresentation(
   }
   if (errorCount > 0) {
     return {
-      label: `${baseName} · ${errorCount} 出错`,
+      label: t("pillError", { board: baseName, count: errorCount }),
       tone: "error",
       attentionCount: errorCount,
       workingCount,
@@ -73,7 +77,9 @@ export function formatMatterPillPresentation(
   }
   if (workingCount > 0) {
     return {
-      label: compact ? `${baseName} · ${workingCount}` : `${baseName} · ${workingCount} 运行中`,
+      label: compact
+        ? t("counted", { label: baseName, count: workingCount })
+        : t("pillRunning", { board: baseName, count: workingCount }),
       tone: "running",
       attentionCount: 0,
       workingCount,
@@ -82,7 +88,7 @@ export function formatMatterPillPresentation(
   }
   if (reviewCount > 0) {
     return {
-      label: `${baseName} · ${reviewCount} 新回复`,
+      label: t("pillUnread", { board: baseName, count: reviewCount }),
       tone: "unread",
       attentionCount: 0,
       workingCount: 0,
@@ -90,7 +96,7 @@ export function formatMatterPillPresentation(
     };
   }
   return {
-    label: totalNonArchived > 0 ? `${baseName} · ${totalNonArchived}` : baseName,
+    label: totalNonArchived > 0 ? t("counted", { label: baseName, count: totalNonArchived }) : baseName,
     tone: "idle",
     attentionCount: 0,
     workingCount: 0,
@@ -107,23 +113,41 @@ export function mapMatterCardToLiveStatus(card: MatterCard): LiveStatusKey {
   return "idle";
 }
 
-export function formatElapsedZh(elapsedMs: number): string {
+export function formatElapsed(elapsedMs: number, t: MatterTranslate): string {
   const sec = Math.max(1, Math.floor(elapsedMs / 1000));
-  if (sec < 60) return `${sec} 秒`;
+  if (sec < 60) return t("seconds", { count: sec });
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min} 分钟`;
+  if (min < 60) return t("minutes", { count: min });
   const hr = Math.floor(min / 60);
   const remMin = min % 60;
-  return remMin > 0 ? `${hr} 小时 ${remMin} 分` : `${hr} 小时`;
+  return remMin > 0 ? t("hoursMinutes", { hours: hr, minutes: remMin }) : t("hours", { count: hr });
 }
 
-export function formatMatterProgress(card: MatterCard): {
+export function formatMatterRelativeTime(input: string | null, t: MatterTranslate, nowMs = Date.now()): string {
+  const ts = input ? Date.parse(input) : NaN;
+  if (!Number.isFinite(ts)) return t("justNow");
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 45) return t("justNow");
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return t("minutesAgo", { count: diffMin });
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return t("hoursAgo", { count: diffHour });
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay === 1) return t("yesterday");
+  if (diffDay < 30) return t("daysAgo", { count: diffDay });
+  return t("monthsAgo", { count: Math.floor(diffDay / 30) });
+}
+
+export function formatMatterProgress(card: MatterCard, t?: MatterTranslate, locale?: string): {
   readonly pct: number;
   readonly label: string;
 } | null {
   if (typeof card.progress === "number" && Number.isFinite(card.progress)) {
     const pct = Math.max(0, Math.min(100, Math.round(card.progress)));
-    return { pct, label: `${pct}%` };
+    return {
+      pct,
+      label: locale ? new Intl.NumberFormat(locale, { style: "percent" }).format(pct / 100) : `${pct}%`,
+    };
   }
   if (card.subagents.length > 0) {
     const total = card.subagents.length;
@@ -132,25 +156,25 @@ export function formatMatterProgress(card: MatterCard): {
     ).length;
     return {
       pct: Math.round((done / total) * 100),
-      label: `${done}/${total}`,
+      label: t ? t("ratio", { current: done, total }) : `${done}/${total}`,
     };
   }
   return null;
 }
 
-export function matterStatusLabelZh(card: MatterCard): string {
-  if (card.archived) return "已归档";
+export function matterStatusLabel(card: MatterCard, t: MatterTranslate): string {
+  if (card.archived) return t("archived");
   switch (card.status) {
     case "waiting_user":
-      return "待审批";
+      return t("awaitingApproval");
     case "error":
-      return "出错";
+      return t("error");
     case "working":
-      return "进行中";
+      return t("inProgress");
     case "review":
-      return "待验收";
+      return t("awaitingReview");
     case "done":
-      return "已完结";
+      return t("done");
   }
 }
 
@@ -172,6 +196,24 @@ export function sanitizeMatterSummary(summary: string | null | undefined): strin
   const text = (summary ?? "").trim();
   if (!text || GENERIC_MATTER_SUMMARY_RE.test(text)) return null;
   return text;
+}
+
+export function formatMatterActivitySummary(
+  summary: string | null | undefined,
+  message: MatterGeneratedMessage | undefined,
+  t: MatterTranslate,
+): string | null {
+  switch (message?.key) {
+    case "summaryArchived":
+    case "summaryReview":
+    case "summaryDone":
+    case "summaryWorking":
+    case "summaryRunning":
+    case "completedSummary":
+      return null;
+    default:
+      return translateMatterGeneratedMessage(message, t) ?? sanitizeMatterSummary(summary);
+  }
 }
 
 export interface BatchChildCandidate {

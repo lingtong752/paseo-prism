@@ -1,6 +1,7 @@
 import { memo, useMemo, useState } from "react";
 import {
   useRpc,
+  useTranslation,
   useWorkspaceLayout,
   type PluginClientContext,
   type PluginWorkspacePanelProps,
@@ -18,7 +19,6 @@ import {
   type MatterCard,
   type MatterSortMode,
 } from "../../shared/matter-contracts";
-import { formatRelativeTimeZh } from "../companion/model";
 import { companionIcons } from "../icons";
 import { CometCardFrame, isDarkTheme, statusSurfaceColors } from "../status/comet-border";
 import { useSidebarDisplayPrefs } from "../status/display-prefs";
@@ -29,10 +29,14 @@ import {
   filterDoneMatters,
   type MatterTimeRangePreset,
 } from "./done-filter";
+import { formatMatterActionFailure, translateMatterGeneratedMessage } from "./generated-message";
+import { matterMessages, type MatterTranslate } from "./messages";
 import {
+  formatMatterActivitySummary,
   formatMatterProgress,
+  formatMatterRelativeTime,
   mapMatterCardToLiveStatus,
-  matterStatusLabelZh,
+  matterStatusLabel,
   sanitizeMatterSummary,
   shortenModelLabel,
 } from "./model";
@@ -76,22 +80,35 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
   onArchive(): void;
   onUnarchive(): void;
 }) {
+  const { locale, t } = useTranslation(matterMessages);
   const [hovered, setHovered] = useState(false);
   const liveStatus = mapMatterCardToLiveStatus(card);
   const surface = statusSurfaceColors(liveStatus, theme, false, hovered);
-  const progress = formatMatterProgress(card);
-  const statusLabel = matterStatusLabelZh(card);
-  const relTime = formatRelativeTimeZh(card.lastActivityAt);
+  const progress = formatMatterProgress(card, t, locale);
+  const statusLabel = matterStatusLabel(card, t);
+  const relTime = formatMatterRelativeTime(card.lastActivityAt, t);
+  const statusAndTime = t("statusAndTime", { status: statusLabel, time: relTime });
 
-  const cleanSummary = sanitizeMatterSummary(card.summary);
+  const title = translateMatterGeneratedMessage(card.titleMessage, t) ?? card.title;
+  const primaryAttention = card.attentions[0];
+  const attentionSummary = translateMatterGeneratedMessage(primaryAttention?.summaryMessage, t) ?? primaryAttention?.summary;
+  const attentionHint =
+    translateMatterGeneratedMessage(primaryAttention?.recommendationMessage, t) ??
+    primaryAttention?.recommendation ??
+    translateMatterGeneratedMessage(primaryAttention?.detailMessage, t) ??
+    primaryAttention?.detail ??
+    undefined;
+  const cardHint = translateMatterGeneratedMessage(card.recommendationMessage, t) ?? card.recommendation ?? undefined;
+  const cleanSummary = formatMatterActivitySummary(card.summary, card.summaryMessage, t);
   const cleanStage = sanitizeMatterSummary(card.stage);
   const summaryLine =
+    translateMatterGeneratedMessage(card.needsUserReasonMessage, t) ||
     card.needsUserReason?.trim() ||
     cleanSummary ||
     cleanStage ||
-    (card.attentions[0]?.summary ?? null) ||
+    attentionSummary ||
     (card.hasRunningDescendant
-      ? `下属 ${card.subagents.filter((s) => s.status === "running").length} 个子智能体运行中…`
+      ? t("subagentsRunning", { count: card.subagents.filter((s) => s.status === "running").length })
       : null);
 
   const dark = isDarkTheme(theme);
@@ -131,7 +148,9 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
       <View style={styles.cardInner} testID={`matter-board-card-${card.agentId}`}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`打开事项：${card.title}`}
+          accessibilityLabel={t("openMatter", { title })}
+          accessibilityHint={cardHint}
+          accessibilityValue={{ text: statusAndTime }}
           onHoverIn={() => setHovered(true)}
           onHoverOut={() => setHovered(false)}
           onPress={() => onOpenAgent(card.agentId)}
@@ -150,9 +169,10 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                 },
               ]}
             >
-              {card.title}
+              {title}
             </Text>
             <Text
+              numberOfLines={1}
               style={[
                 styles.cardStatus,
                 {
@@ -161,7 +181,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                 },
               ]}
             >
-              {statusLabel} · {relTime}
+              {statusAndTime}
             </Text>
           </View>
 
@@ -194,10 +214,15 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
         </Pressable>
 
         {/* Direct L2 / Permission Attention Callout with 1-click jump */}
-        {!card.archived && card.attentions.length > 0 ? (
+        {!card.archived && primaryAttention ? (
           <Pressable
             accessibilityRole="button"
-            onPress={() => onOpenAgent(card.attentions[0].agentId)}
+            accessibilityLabel={t("openMatter", {
+              title: translateMatterGeneratedMessage(primaryAttention.agentTitleMessage, t) ?? primaryAttention.agentTitle,
+            })}
+            accessibilityValue={{ text: attentionSummary }}
+            accessibilityHint={attentionHint}
+            onPress={() => onOpenAgent(primaryAttention.agentId)}
             style={[
               styles.attentionBanner,
               {
@@ -212,10 +237,10 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
           >
             <Icon icon={companionIcons.alert} size={12} color={theme.colors.statusWarning} />
             <Text numberOfLines={1} style={[styles.attentionText, { color: theme.colors.foreground }]}>
-              {card.attentions[0].summary}
+              {attentionSummary}
             </Text>
             <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusWarning, flexShrink: 0 }}>
-              直达处理 →
+              {t("handleAttention")}
             </Text>
           </Pressable>
         ) : null}
@@ -226,6 +251,8 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
             {card.subagents.length > 0 ? (
               <Pressable
                 accessibilityRole="button"
+                accessibilityLabel={t(expandedL2 ? "collapseL2" : "expandL2")}
+                accessibilityState={{ expanded: expandedL2 }}
                 onPress={onToggleL2}
                 style={styles.microBtn}
               >
@@ -234,13 +261,14 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                   size={11}
                   color={theme.colors.foregroundMuted}
                 />
-                <Text style={captionStyle(theme)}>L2 · {card.subagents.length}</Text>
+                <Text style={captionStyle(theme)}>{t("counted", { label: "L2", count: card.subagents.length })}</Text>
               </Pressable>
             ) : null}
             {!card.archived ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={promptOpen ? "收起追问输入框" : `追问事项：${card.title}`}
+                accessibilityLabel={promptOpen ? t("collapsePrompt") : t("followUpMatter", { title })}
+                accessibilityState={{ expanded: promptOpen }}
                 onPress={onTogglePrompt}
                 style={({ pressed }) => [
                   styles.microBtn,
@@ -259,7 +287,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                     promptOpen && { color: theme.colors.accent, fontWeight: "600" },
                   ]}
                 >
-                  {promptOpen ? "收起" : "追问"}
+                  {t(promptOpen ? "collapse" : "followUp")}
                 </Text>
               </Pressable>
             ) : null}
@@ -275,7 +303,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
               >
                 <Icon icon={companionIcons.checkCircle} size={12} color={theme.colors.statusWarning} />
                 <Text style={{ fontSize: 11, color: theme.colors.statusWarning, fontWeight: "600" }}>
-                  清提醒
+                  {t("clearAttention")}
                 </Text>
               </Pressable>
             ) : null}
@@ -288,7 +316,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                 style={({ pressed }) => [styles.microBtn, pressed && { backgroundColor: pressedTint }]}
               >
                 <Icon icon={companionIcons.checkCircle} size={12} color={theme.colors.foregroundMuted} />
-                <Text style={captionStyle(theme)}>完结</Text>
+                <Text style={captionStyle(theme)}>{t("markDone")}</Text>
               </Pressable>
             ) : null}
 
@@ -299,12 +327,12 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                 onPress={onUnarchive}
                 style={({ pressed }) => [styles.microBtn, pressed && { backgroundColor: pressedTint }]}
               >
-                <Text style={{ fontSize: 11, color: theme.colors.accent, fontWeight: "500" }}>恢复</Text>
+                <Text style={{ fontSize: 11, color: theme.colors.accent, fontWeight: "500" }}>{t("restore")}</Text>
               </Pressable>
             ) : (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`归档事项：${card.title}`}
+                accessibilityLabel={t("archiveMatter", { title })}
                 disabled={busy}
                 onPress={onArchive}
                 style={({ pressed }) => [
@@ -335,14 +363,14 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
               const subErr = sub.status === "error" || Boolean(sub.lastError);
               const subRun = sub.status === "running" || sub.status === "initializing";
               const subStatusText = subWarn
-                ? "待审批"
+                ? t("awaitingApproval")
                 : subErr
-                  ? "出错"
+                  ? t("error")
                   : subRun
-                    ? "运行中"
+                    ? t("running")
                     : sub.archived
-                      ? "已归档"
-                      : "空闲";
+                      ? t("archived")
+                      : t("idle");
               const subStatusColor = subWarn
                 ? theme.colors.statusWarning
                 : subErr
@@ -363,7 +391,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                     {idx === card.subagents.length - 1 ? "└" : "├"}
                   </Text>
                   <Text numberOfLines={1} style={[styles.l2Title, { color: theme.colors.foreground }]}>
-                    {sub.title}
+                    {translateMatterGeneratedMessage(sub.titleMessage, t) ?? sub.title}
                     {modelTag ? ` (${modelTag})` : ""}
                   </Text>
                   <Text style={{ fontSize: 10.5, color: subStatusColor, fontWeight: subWarn || subErr || subRun ? "600" : "400" }}>
@@ -381,7 +409,8 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
             <TextInput
               value={promptDraft}
               onChangeText={onPromptChange}
-              placeholder="输入追问指令…"
+              accessibilityLabel={t("followUpPlaceholder")}
+              placeholder={t("followUpPlaceholder")}
               placeholderTextColor={theme.colors.foregroundMuted}
               returnKeyType="send"
               onSubmitEditing={onSendPrompt}
@@ -396,7 +425,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
             />
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="发送追问指令"
+              accessibilityLabel={t("sendFollowUp")}
               disabled={busy || !hasDraft}
               onPress={onSendPrompt}
               style={[
@@ -426,7 +455,9 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
  * T3 high-density Matter Board panel mounted in Paseo's right Explorer (`matter-board`).
  */
 export function createMatterBoardPanel(client: PluginClientContext) {
+  const translateAction: MatterTranslate = (key, ...args) => client.i18n.t(matterMessages, key, ...args);
   return function MatterBoardPanel({ workspaceId, theme, layout }: PluginWorkspacePanelProps) {
+    const { t } = useTranslation(matterMessages);
     const toast = useToast();
     const displayPrefs = useSidebarDisplayPrefs();
     const setSortModeRpc = useRpc(boardSetSortModeRpc);
@@ -521,7 +552,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
           });
         }
       } catch {
-        toast.error("切换主线视角失败。");
+        toast.error(client.i18n.t(matterMessages, "switchRootError"));
       }
     }
 
@@ -530,7 +561,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
       try {
         await setSortModeRpc({ workspaceId, sortMode: next });
       } catch {
-        toast.error("切换排序失败。");
+        toast.error(client.i18n.t(matterMessages, "switchSortError"));
       }
     }
 
@@ -547,14 +578,14 @@ export function createMatterBoardPanel(client: PluginClientContext) {
       try {
         const res = await sendMessageRpc({ workspaceId, agentId, message });
         if (!res.ok) {
-          toast.error(res.error || "发送消息失败。");
+          toast.error(res.error || client.i18n.t(matterMessages, "sendError"));
           return;
         }
         setPromptDrafts((prev) => ({ ...prev, [agentId]: "" }));
         setPromptOpenId(null);
-        toast.show("已路由追问至该事项会话", { variant: "success" });
+        toast.show(client.i18n.t(matterMessages, "sent"), { variant: "success" });
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "发送消息失败。");
+        toast.error((err instanceof Error && err.message) || client.i18n.t(matterMessages, "sendError"));
       } finally {
         setBusyId(null);
       }
@@ -565,9 +596,9 @@ export function createMatterBoardPanel(client: PluginClientContext) {
       setBusyId(agentId);
       try {
         await clearAttentionRpc({ workspaceId, agentId });
-        toast.show("已清除待处理提醒", { variant: "info" });
+        toast.show(client.i18n.t(matterMessages, "clearedAttention"), { variant: "info" });
       } catch {
-        toast.error("清除提醒失败。");
+        toast.error(client.i18n.t(matterMessages, "clearAttentionError"));
       } finally {
         setBusyId(null);
       }
@@ -578,9 +609,9 @@ export function createMatterBoardPanel(client: PluginClientContext) {
       setBusyId(agentId);
       try {
         await completeMatterRpc({ workspaceId, agentId });
-        toast.show("已标记事项完结", { variant: "success" });
+        toast.show(client.i18n.t(matterMessages, "markedDone"), { variant: "success" });
       } catch {
-        toast.error("标记完结失败。");
+        toast.error(client.i18n.t(matterMessages, "markDoneError"));
       } finally {
         setBusyId(null);
       }
@@ -589,19 +620,24 @@ export function createMatterBoardPanel(client: PluginClientContext) {
     async function handleArchive(card: MatterCard) {
       if (busyId) return;
       if (card.status === "working" || card.hasRunningDescendant) {
-        toast.show("该事项或其子智能体仍在运行中，请等待结束后再归档。", { variant: "info" });
+        toast.show(client.i18n.t(matterMessages, "archiveRunning"), { variant: "info" });
         return;
       }
       if (card.status === "waiting_user") {
-        toast.show("该事项有待审批或待处理提醒，请先处理后再归档。", { variant: "info" });
+        toast.show(client.i18n.t(matterMessages, "archiveAttention"), { variant: "info" });
         return;
       }
       setBusyId(card.agentId);
       try {
-        await archiveMatterRpc({ workspaceId, agentId: card.agentId });
-        toast.show(`已按深度联动归档「${card.title}」`, { variant: "info" });
+        const result = await archiveMatterRpc({ workspaceId, agentId: card.agentId });
+        if ("issue" in result) {
+          toast.error(formatMatterActionFailure(result, "archive", translateAction));
+          return;
+        }
+        const title = translateMatterGeneratedMessage(card.titleMessage, translateAction) ?? card.title;
+        toast.show(translateAction("archivedMatter", { title }), { variant: "info" });
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "归档受阻：请先等待运行中或待审批的子任务结束。");
+        toast.error((err instanceof Error && err.message) || client.i18n.t(matterMessages, "archiveError"));
       } finally {
         setBusyId(null);
       }
@@ -611,10 +647,15 @@ export function createMatterBoardPanel(client: PluginClientContext) {
       if (busyId) return;
       setBusyId(card.agentId);
       try {
-        await unarchiveMatterRpc({ workspaceId, agentId: card.agentId });
-        toast.show(`已恢复「${card.title}」`, { variant: "success" });
+        const result = await unarchiveMatterRpc({ workspaceId, agentId: card.agentId });
+        if ("issue" in result) {
+          toast.error(formatMatterActionFailure(result, "restore", translateAction));
+          return;
+        }
+        const title = translateMatterGeneratedMessage(card.titleMessage, translateAction) ?? card.title;
+        toast.show(translateAction("restoredMatter", { title }), { variant: "success" });
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "恢复归档失败。");
+        toast.error((err instanceof Error && err.message) || client.i18n.t(matterMessages, "restoreError"));
       } finally {
         setBusyId(null);
       }
@@ -622,12 +663,13 @@ export function createMatterBoardPanel(client: PluginClientContext) {
 
     const timeLabel =
       timePreset === "1d"
-        ? "今日"
+        ? t("today")
         : timePreset === "7d"
-          ? "7天"
+          ? t("daysShort", { count: 7 })
           : timePreset === "30d"
-            ? "30天"
-            : "全部";
+            ? t("daysShort", { count: 30 })
+            : t("all");
+    const sortLabel = t(sortMode === "created" ? "sortTime" : sortMode === "manual" ? "sortManual" : "sortPriority");
 
     const runningCount = snapshot?.summary.workingCount ?? 0;
     const totalNonArchived = (snapshot?.summary.totalCount ?? 0) - (snapshot?.summary.archivedCount ?? 0);
@@ -642,10 +684,17 @@ export function createMatterBoardPanel(client: PluginClientContext) {
     const activeChipText = dark ? "#60a5fa" : "#2563eb";
 
     const rootCandidates = snapshot?.rootCandidates ?? [];
+    const activeRoot = rootCandidates.find((candidate) => candidate.agentId === snapshot?.selectedRootAgentId);
     const activeRootLabel =
       snapshot?.viewMode === "all_top_level"
-        ? "全部主线"
-        : rootCandidates.find((c) => c.agentId === snapshot?.selectedRootAgentId)?.title || "当前主线";
+        ? t("allRoots")
+        : (
+          translateMatterGeneratedMessage(activeRoot?.titleMessage, t) ||
+          translateMatterGeneratedMessage(snapshot?.effectiveRootTitleMessage, t) ||
+          activeRoot?.title ||
+          snapshot?.effectiveRootTitle ||
+          t("currentRoot")
+        );
 
     return (
       <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]} testID="paseo-matter-board-panel">
@@ -655,7 +704,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
           <View style={styles.headerLeft}>
             <Icon icon={companionIcons.kanban} size={13} color={theme.colors.foregroundMuted} />
             <Text numberOfLines={1} style={[headingStyle(theme), { flexShrink: 1 }]}>
-              任务{totalNonArchived > 0 ? ` · ${totalNonArchived}` : ""}
+              {totalNonArchived > 0 ? t("counted", { label: t("tasks"), count: totalNonArchived }) : t("tasks")}
             </Text>
             {runningCount > 0 ? (
               <View
@@ -668,7 +717,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                 ]}
               >
                 <Text numberOfLines={1} style={[styles.runningBadgeText, { color: activeChipText }]}>
-                  {runningCount} 运行中
+                  {t("runningCount", { count: runningCount })}
                 </Text>
               </View>
             ) : null}
@@ -677,7 +726,8 @@ export function createMatterBoardPanel(client: PluginClientContext) {
             {rootCandidates.length > 1 ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="切换主线视角"
+                accessibilityLabel={t("cycleRoot")}
+                accessibilityValue={{ text: activeRootLabel }}
                 onPress={() => void handleCycleRootView()}
                 style={({ pressed }) => [
                   styles.chipBtn,
@@ -694,7 +744,8 @@ export function createMatterBoardPanel(client: PluginClientContext) {
             ) : null}
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="切换事项排序方式（点击轮换）"
+              accessibilityLabel={t("cycleSort")}
+              accessibilityValue={{ text: sortLabel }}
               onPress={() => void handleCycleSort()}
               style={({ pressed }) => [
                 styles.chipBtn,
@@ -712,12 +763,13 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                   sortMode !== "default" && { color: activeChipText, fontWeight: "600" },
                 ]}
               >
-                {sortMode === "created" ? "按时间" : sortMode === "manual" ? "手动" : "优先级"}
+                {sortLabel}
               </Text>
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="切换时间筛选范围（点击轮换）"
+              accessibilityLabel={t("cycleTime")}
+              accessibilityValue={{ text: timeLabel }}
               onPress={handleCycleTimePreset}
               style={({ pressed }) => [
                 styles.chipBtn,
@@ -755,7 +807,8 @@ export function createMatterBoardPanel(client: PluginClientContext) {
             <TextInput
               value={searchQuery}
               onChangeText={setSearchQuery}
-              placeholder="搜索事项、阶段或子智能体…"
+              accessibilityLabel={t("search")}
+              placeholder={t("search")}
               placeholderTextColor={theme.colors.foregroundMuted}
               returnKeyType="search"
               style={[
@@ -766,7 +819,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
             {searchQuery.length > 0 ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="清空搜索"
+                accessibilityLabel={t("clearSearch")}
                 onPress={() => setSearchQuery("")}
                 style={styles.searchClearBtn}
               >
@@ -788,13 +841,13 @@ export function createMatterBoardPanel(client: PluginClientContext) {
               ]}
             >
               <Icon icon={companionIcons.alert} size={20} color={theme.colors.statusDanger} />
-              <Text style={[headingStyle(theme), { fontSize: 13 }]}>事项看板暂不可用</Text>
+              <Text style={[headingStyle(theme), { fontSize: 13 }]}>{t("boardUnavailable")}</Text>
               <Text style={[captionStyle(theme), { textAlign: "center", lineHeight: 18 }]}>
-                {boardError || "主机离线或同步连接中断，请确认主机在线后重试。"}
+                {typeof boardError === "string" ? boardError : t(boardError?.key ?? "boardOffline")}
               </Text>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="重新同步事项看板"
+                accessibilityLabel={t("resyncBoard")}
                 onPress={retryBoard}
                 style={({ pressed }) => [
                   styles.resetFilterBtn,
@@ -808,7 +861,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                 testID="matter-board-retry-btn"
               >
                 <Text style={{ fontSize: 12, fontWeight: "600", color: activeChipText }}>
-                  重新同步
+                  {t("resync")}
                 </Text>
               </Pressable>
             </View>
@@ -816,7 +869,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
         ) : !snapshot ? (
           <View style={styles.centerBox}>
             <Loading />
-            <Text style={captionStyle(theme)}>正在同步工作区事项树…</Text>
+            <Text style={captionStyle(theme)}>{t("syncingBoard")}</Text>
           </View>
         ) : !hasAnyMatters ? (
           <View style={styles.centerBox}>
@@ -830,15 +883,15 @@ export function createMatterBoardPanel(client: PluginClientContext) {
               ]}
             >
               <Icon icon={companionIcons.kanban} size={20} color={theme.colors.foregroundMuted} />
-              <Text style={[headingStyle(theme), { fontSize: 13 }]}>暂无子智能体事项</Text>
+              <Text style={[headingStyle(theme), { fontSize: 13 }]}>{t("boardEmpty")}</Text>
               <Text style={[captionStyle(theme), { textAlign: "center", lineHeight: 18 }]}>
-                主会话派发子智能体后会自动归集到这里（旁聊与 AI 审阅已自动隔离）。
+                {t("boardEmptyHint")}
               </Text>
             </View>
           </View>
         ) : !hasVisibleCards ? (
           <View style={styles.centerBox}>
-            <Text style={captionStyle(theme)}>当前筛选条件下没有匹配的事项</Text>
+            <Text style={captionStyle(theme)}>{t("noMatches")}</Text>
             {hasActiveFilter ? (
               <Pressable
                 accessibilityRole="button"
@@ -855,7 +908,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                 ]}
               >
                 <Text style={{ fontSize: 12, fontWeight: "600", color: activeChipText }}>
-                  清空筛选条件
+                  {t("clearFilters")}
                 </Text>
               </Pressable>
             ) : null}
@@ -868,9 +921,9 @@ export function createMatterBoardPanel(client: PluginClientContext) {
           >
             {(
               [
-                { key: "active", label: `进行中 ${groups.active.length}`, items: groups.active },
-                { key: "done", label: `已完结 ${groups.done.length}`, items: groups.done },
-                { key: "archived", label: `已归档 ${groups.archived.length}`, items: groups.archived },
+                { key: "active", label: t("sectionActive", { count: groups.active.length }), items: groups.active },
+                { key: "done", label: t("sectionDone", { count: groups.done.length }), items: groups.done },
+                { key: "archived", label: t("sectionArchived", { count: groups.archived.length }), items: groups.archived },
               ] as const
             ).map((section) => {
               if (section.items.length === 0) return null;
@@ -879,6 +932,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                 <View key={section.key} style={styles.sectionBlock}>
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityState={{ expanded: !isCollapsed }}
                     onPress={() =>
                       setCollapsedGroups((prev) => ({ ...prev, [section.key]: !prev[section.key] }))
                     }
@@ -1029,7 +1083,7 @@ const styles = StyleSheet.create({
   cardTop: { flexDirection: "row", alignItems: "center", gap: 7, minHeight: 20 },
   accentBar: { width: 3, height: 14, borderRadius: 999, flexShrink: 0 },
   cardTitle: { flex: 1, minWidth: 0, fontSize: 13 },
-  cardStatus: { fontSize: 11, flexShrink: 0 },
+  cardStatus: { fontSize: 11, flexShrink: 0, maxWidth: "52%" },
   cardSummary: { fontSize: 12, lineHeight: 17, paddingLeft: 10 },
   attentionBanner: {
     flexDirection: "row",

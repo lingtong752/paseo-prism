@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 import {
   migrateSidebarDisplayPrefs,
   sidebarDisplaySettings,
@@ -12,11 +13,27 @@ import {
 import { buildOpaqueActivePillTokens, isNeutralGrayColor } from "../client/pill-harmony.ts";
 import {
   classifyAgentLiveStatus,
+  formatCompactAge,
   formatReviewPillPresentation,
   formatSideChatPillPresentation,
   formatWorkspaceStatusBadge,
 } from "../client/status/model.ts";
-import { extractWorkspaceRuntime } from "../client/status/runtime-parser.ts";
+import { statusMessages } from "../client/status/messages.ts";
+import {
+  extractWorkspaceRuntime,
+  formatWorkspaceChecks,
+  formatWorkspacePr,
+  formatWorkspaceServices,
+} from "../client/status/runtime-parser.ts";
+
+function withStatusTranslations(locale, check) {
+  const i18n = new PluginTranslationRuntime({ getLocale: () => locale, subscribe: () => () => {} });
+  try {
+    check((key, values) => i18n.t(statusMessages, key, values));
+  } finally {
+    i18n.dispose();
+  }
+}
 
 const idleAgent = {
   id: "a1",
@@ -38,62 +55,54 @@ test("classifyAgentLiveStatus 准确反映运行中、待审批、出错与本�
 });
 
 test("formatSideChatPillPresentation 与 formatReviewPillPresentation 按优先级输出胶囊状态", () => {
-  assert.deepEqual(
-    formatSideChatPillPresentation({ total: 4, permission: 0, error: 0, running: 0, unread: 0 }),
-    { label: "旁聊 · 4", dotColor: null, tone: "idle" },
-  );
-  assert.equal(
-    formatSideChatPillPresentation({ total: 4, permission: 0, error: 0, running: 1, unread: 0 }).label,
-    "旁聊 · 1/4 运行中",
-  );
-  assert.equal(
-    formatSideChatPillPresentation({ total: 4, permission: 1, error: 0, running: 1, unread: 0 }).dotColor,
-    "statusWarning",
-  );
-  assert.equal(
-    formatSideChatPillPresentation({ total: 2, permission: 0, error: 0, running: 0, unread: 1 }).label,
-    "旁聊 2 · 1 新回复",
-  );
-
-  assert.equal(formatReviewPillPresentation({ running: 1, error: 0 }).label, "审阅中…");
-  assert.equal(formatReviewPillPresentation({ running: 0, error: 1 }).dotColor, "statusDanger");
-  assert.equal(formatReviewPillPresentation({ running: 0, error: 0 }).dotColor, null);
+  const empty = { total: 0, permission: 0, error: 0, running: 0, unread: 0 };
+  const cases = [
+    [{}, "idle", null, "旁聊", "Side chat"],
+    [{ total: 1 }, "idle", null, "旁聊 · 1", "Side chat · 1"],
+    [{ total: 4 }, "idle", null, "旁聊 · 4", "Side chats · 4"],
+    [{ total: 4, running: 1, unread: 1 }, "running", "accent", "旁聊 · 1/4 运行中", "Side chats · 1/4 running"],
+    [{ total: 4, permission: 1, error: 1, running: 1 }, "permission", "statusWarning", "旁聊 4 · 1 待审批", "Side chats 4 · 1 pending"],
+    [{ total: 1, error: 1, running: 1 }, "error", "statusDanger", "旁聊 · 出错", "Side chat · Failed"],
+    [{ total: 2, unread: 1 }, "unread", "statusSuccess", "旁聊 2 · 1 新回复", "Side chats 2 · 1 new reply"],
+    [{ total: 1234, unread: 2 }, "unread", "statusSuccess", "旁聊 1,234 · 2 新回复", "Side chats 1,234 · 2 new replies"],
+  ];
+  for (const locale of ["zh-CN", "en"]) {
+    withStatusTranslations(locale, (t) => {
+      for (const [counts, tone, dotColor, zh, en] of cases) {
+        assert.deepEqual(formatSideChatPillPresentation({ ...empty, ...counts }, t), {
+          label: locale === "en" ? en : zh, dotColor, tone,
+        });
+      }
+      assert.deepEqual(formatReviewPillPresentation({ running: 1, error: 1 }, t), {
+        label: locale === "en" ? "Reviewing…" : "审阅中…",
+        dotColor: "accent",
+        tone: "running",
+      });
+      assert.equal(formatReviewPillPresentation({ running: 0, error: 1 }, t).dotColor, "statusDanger");
+      assert.equal(formatReviewPillPresentation({ running: 0, error: 0 }, t).dotColor, null);
+    });
+  }
 });
 
 test("formatWorkspaceStatusBadge 仅在有活跃/异常/新回复时展示，空闲返回 null", () => {
-  assert.equal(
-    formatWorkspaceStatusBadge({
-      asidePermission: 0,
-      asideError: 0,
-      asideRunning: 0,
-      asideUnread: 0,
-      reviewRunning: 0,
-      reviewError: 0,
-    }),
-    null,
-  );
-  assert.equal(
-    formatWorkspaceStatusBadge({
-      asidePermission: 0,
-      asideError: 0,
-      asideRunning: 1,
-      asideUnread: 0,
-      reviewRunning: 0,
-      reviewError: 0,
-    })?.label,
-    "旁聊运行中",
-  );
-  assert.equal(
-    formatWorkspaceStatusBadge({
-      asidePermission: 1,
-      asideError: 1,
-      asideRunning: 1,
-      asideUnread: 1,
-      reviewRunning: 1,
-      reviewError: 0,
-    })?.tone,
-    "warning",
-  );
+  const empty = { asidePermission: 0, asideError: 0, asideRunning: 0, asideUnread: 0, reviewRunning: 0, reviewError: 0 };
+  const cases = [
+    [{ asideRunning: 1 }, "info", "旁聊运行中", "Side chat running"],
+    [{ asideRunning: 1, reviewRunning: 1 }, "info", "旁聊与审阅运行中", "Side chat & review running"],
+    [{ asidePermission: 2, asideError: 1, asideRunning: 1, asideUnread: 1, reviewRunning: 1 }, "warning", "旁聊 2 待审批", "2 chats need approval"],
+    [{ reviewError: 1, reviewRunning: 1 }, "danger", "AI 审阅出错", "AI review failed"],
+    [{ asideUnread: 1 }, "success", "旁聊新回复", "New side chat reply"],
+  ];
+  for (const locale of ["zh-CN", "en"]) {
+    withStatusTranslations(locale, (t) => {
+      assert.equal(formatWorkspaceStatusBadge(empty, t), null);
+      for (const [counts, tone, zh, en] of cases) {
+        const badge = formatWorkspaceStatusBadge({ ...empty, ...counts }, t);
+        assert.equal(badge?.tone, tone);
+        assert.equal(badge?.label, locale === "en" ? en : zh);
+      }
+    });
+  }
 });
 
 test("extractWorkspaceRuntime 准确解析守护进程下发的 PR、CI 检查、服务、等待数与心跳", () => {
@@ -123,11 +132,41 @@ test("extractWorkspaceRuntime 准确解析守护进程下发的 PR、CI 检查�
 
   assert.equal(parsed.waitingOn, 2);
   assert.equal(parsed.heartbeatCount, 1);
-  assert.equal(parsed.pr?.label, "#142");
+  assert.equal(parsed.pr?.number, 142);
+  assert.equal(parsed.pr?.state, "OPEN");
   assert.equal(parsed.checks?.status, "failure");
-  assert.equal(parsed.checks?.label, "1 失败");
-  assert.equal(parsed.services?.label, ":5173");
+  assert.equal(parsed.checks?.failedCount, 1);
+  assert.equal(parsed.services?.firstPort, 5173);
   assert.equal(parsed.services?.runningCount, 1);
+
+  for (const locale of ["zh-CN", "en"]) {
+    withStatusTranslations(locale, (t) => {
+      assert.equal(formatWorkspacePr(parsed.pr, t), "#142");
+      assert.equal(formatWorkspacePr({ ...parsed.pr, number: 1234, isDraft: true }, t), locale === "en" ? "#1234 draft" : "#1234 草稿");
+      assert.equal(formatWorkspacePr({ ...parsed.pr, isMerged: true }, t), locale === "en" ? "#142 merged" : "#142 已合并");
+      assert.equal(formatWorkspaceChecks(parsed.checks, t), locale === "en" ? "1 failed" : "1 失败");
+      assert.equal(formatWorkspaceServices(parsed.services, t), ":5173");
+      assert.equal(formatWorkspaceServices({ ...parsed.services, firstPort: null, firstName: "dev-联调" }, t), "dev-联调");
+      assert.equal(formatWorkspaceServices({ ...parsed.services, runningCount: 1234 }, t), locale === "en" ? "1,234 services" : "1,234 个服务");
+    });
+  }
+});
+
+test("相对时间、分页数量及可访问性包装随宿主语言变化，保留用户标题", () => {
+  const timestamp = "2026-12-20T00:00:00Z";
+  const now = Date.parse(timestamp);
+  for (const locale of ["zh-CN", "en"]) {
+    withStatusTranslations(locale, (t) => {
+      assert.equal(formatCompactAge(null, t, now), "");
+      assert.equal(formatCompactAge("invalid", t, now), "");
+      assert.equal(formatCompactAge(timestamp, t, now - 1000), locale === "en" ? "now" : "刚刚");
+      assert.equal(formatCompactAge(timestamp, t, now + 9 * 60_000), locale === "en" ? "9m" : "9 分钟");
+      assert.equal(formatCompactAge(timestamp, t, now + 60 * 60_000), locale === "en" ? "1h" : "1 小时");
+      assert.equal(formatCompactAge(timestamp, t, now + 2 * 86400_000), locale === "en" ? "2d" : "2 天");
+      assert.equal(t("sidebar.showMore", { count: 1234 }), locale === "en" ? "Show 1,234 more" : "再显示 1,234 个");
+      assert.equal(t("sidebar.moreActions", { title: "修复 <alpha> 🚀" }), locale === "en" ? "More actions for 修复 <alpha> 🚀" : "更多操作：修复 <alpha> 🚀");
+    });
+  }
 });
 
 test("sampleRoundedRectPerimeter 与 buildShiftedTrack 保持等速闭合轨迹与单调切线角", () => {

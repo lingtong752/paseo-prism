@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   useAgent,
+  useTranslation,
   useAgents,
   usePaseo,
   type AgentRef,
@@ -15,10 +16,12 @@ import { companionIcons } from "../icons";
 import { useCompanionPreferences } from "../settings";
 import { isDarkTheme } from "../status/comet-border";
 import { useSharedWorkspaceBoard } from "./board-store";
+import { translateMatterGeneratedMessage } from "./generated-message";
+import { matterMessages, type MatterTranslate } from "./messages";
 import {
   createRunStartTracker,
-  formatElapsedZh,
-  sanitizeMatterSummary,
+  formatElapsed,
+  formatMatterActivitySummary,
   selectCurrentBatchChildIds,
   shortenModelLabel,
   type BatchChildCandidate,
@@ -27,18 +30,16 @@ import { openMatterAgentInMainPane } from "./open-agent";
 
 type RunStartTracker = ReturnType<typeof createRunStartTracker>;
 
-function pickRealActivityText(
-  cardHint: MatterCard | null,
-  isPermission: boolean,
-  isError: boolean,
-): string | null {
-  const candidates = [cardHint?.needsUserReason, cardHint?.summary, cardHint?.stage];
-  for (const raw of candidates) {
-    const clean = sanitizeMatterSummary(raw);
-    if (clean) return clean;
+function pickRealActivityText(cardHint: MatterCard | null, t: MatterTranslate): string | null {
+  const candidates = [
+    [cardHint?.needsUserReason, cardHint?.needsUserReasonMessage],
+    [cardHint?.summary, cardHint?.summaryMessage],
+    [cardHint?.stage, undefined],
+  ] as const;
+  for (const [raw, message] of candidates) {
+    const summary = formatMatterActivitySummary(raw, message, t);
+    if (summary) return summary;
   }
-  if (isPermission) return "等待你的权限审批";
-  if (isError) return "运行异常，点击查看详情";
   return null;
 }
 
@@ -71,11 +72,12 @@ function SubagentTreeRow({
   onToggleExpand(agentId: string): void;
   onSelect(agentId: string): void;
 }) {
+  const { t } = useTranslation(matterMessages);
   const [hovered, setHovered] = useState(false);
   const [startMs, setStartMs] = useState<number | null>(null);
   const agent = useAgent(reference, (a) => ({
     id: a.id,
-    title: a.title?.trim() || "子智能体",
+    title: a.title?.trim(),
     status: a.status,
     provider: a.provider,
     model: a.model,
@@ -116,30 +118,33 @@ function SubagentTreeRow({
 
   const elapsed =
     isRunning && startMs !== null
-      ? formatElapsedZh(Math.max(1000, nowMs - startMs))
+      ? formatElapsed(Math.max(1000, nowMs - startMs), t)
       : "";
   const doneDuration = (() => {
     if (!isDone) return "";
     const startAnchor = parseMs(cardHint?.lastTurnStartedAt) || parseMs(agent.createdAt);
     const endAnchor = parseMs(cardHint?.completedAt) || parseMs(agent.updatedAt);
     if (startAnchor > 0 && endAnchor > startAnchor) {
-      return formatElapsedZh(Math.max(1000, endAnchor - startAnchor));
+      return formatElapsed(Math.max(1000, endAnchor - startAnchor), t);
     }
     return "";
   })();
 
-  const activityText = pickRealActivityText(cardHint, isPermission, isError);
+  const activityText = pickRealActivityText(cardHint, t) || (
+    isPermission ? t("permissionDetail") : isError ? t("treeErrorDetail") : null
+  );
+  const title = agent?.title || translateMatterGeneratedMessage(cardHint?.titleMessage, t) || t("subagent");
   const statusText = isPermission
-    ? "待审批"
+    ? t("awaitingApproval")
     : isError
-      ? "出错"
+      ? t("error")
       : isDone
         ? doneDuration
-          ? `完成 · ${doneDuration}`
-          : "已完成"
+          ? t("withDuration", { label: t("completed"), duration: doneDuration })
+          : t("completed")
         : elapsed
-          ? `运行中 · ${elapsed}`
-          : "运行中";
+          ? t("withDuration", { label: t("running"), duration: elapsed })
+          : t("running");
 
   const statusColor = isPermission
     ? theme.colors.statusWarning
@@ -180,7 +185,12 @@ function SubagentTreeRow({
     <View>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={isDone ? `展开已完成子智能体摘要：${agent.title}` : `查看子智能体：${agent.title}`}
+        accessibilityLabel={t(
+          isDone ? (expanded ? "collapseCompletedSubagent" : "expandCompletedSubagent") : "viewSubagent",
+          { title },
+        )}
+        accessibilityState={isDone ? { expanded } : undefined}
+        accessibilityValue={{ text: statusText }}
         onHoverIn={() => setHovered(true)}
         onHoverOut={() => setHovered(false)}
         onPress={handleRowPress}
@@ -229,7 +239,7 @@ function SubagentTreeRow({
         <View style={styles.rowBody}>
           <View style={styles.rowMain}>
             <Text numberOfLines={1} style={[styles.rowTitle, { color: theme.colors.foreground }]}>
-              {agent.title}
+              {title}
             </Text>
             {modelShort && !compact ? (
               <View
@@ -270,7 +280,7 @@ function SubagentTreeRow({
           ) : null}
         </View>
 
-        <View style={styles.rowStatusWrap}>
+        <View style={[styles.rowStatusWrap, compact && styles.rowStatusCompact]}>
           <Text
             numberOfLines={1}
             style={[
@@ -301,7 +311,7 @@ function SubagentTreeRow({
           ]}
         >
           <Text style={[styles.inlineDetailText, { color: theme.colors.foregroundMuted }]}>
-            {activityText || "该子智能体已完成当前任务，点击下方按钮查看完整执行过程。"}
+            {activityText || t("completedDetail")}
           </Text>
           <View style={styles.inlineDetailFooter}>
             <Pressable
@@ -318,7 +328,7 @@ function SubagentTreeRow({
             >
               <Icon icon={companionIcons.subagent} size={11.5} color={theme.colors.foreground} />
               <Text style={[styles.inlineOpenBtnText, { color: theme.colors.foreground }]}>
-                打开完整子会话
+                {t("openFullSession")}
               </Text>
             </Pressable>
             {compact && modelShort ? (
@@ -356,6 +366,7 @@ export function createMatterSubagentTreeFooter(client: PluginClientContext) {
     theme,
     layout,
   }: PluginChatFooterItemProps) {
+    const { t } = useTranslation(matterMessages);
     const preferences = useCompanionPreferences();
     const paseo = usePaseo();
     const toast = useToast();
@@ -567,15 +578,15 @@ export function createMatterSubagentTreeFooter(client: PluginClientContext) {
 
     const headerTitle =
       aggregateTone === "permission"
-        ? `${permCount} 个子智能体待审批`
+        ? t("treeApprovals", { count: permCount })
         : aggregateTone === "error"
-          ? `${errCount} 个子智能体出错`
+          ? t("treeErrors", { count: errCount })
           : doneCount > 0
-            ? "子智能体进度"
-            : `正在等待 ${activeCount} 个子智能体`;
+            ? t("treeProgress")
+            : t("treeWaiting", { count: activeCount });
 
-    const progressChipText =
-      doneCount > 0 ? `已完成 ${doneCount}/${totalCount}` : `${activeCount}/${totalCount}`;
+    const ratio = t("ratio", { current: doneCount > 0 ? doneCount : activeCount, total: totalCount });
+    const progressChipText = doneCount > 0 ? t("treeCompleted", { ratio }) : ratio;
 
     async function handleStopAll() {
       if (stopping) return;
@@ -599,9 +610,9 @@ export function createMatterSubagentTreeFooter(client: PluginClientContext) {
           }),
         );
         if (failed === 0) {
-          toast.show(`已中断 ${stopped} 个运行中的子智能体`, { variant: "info" });
+          toast.show(client.i18n.t(matterMessages, "stopped", { count: stopped }), { variant: "info" });
         } else {
-          toast.show(`已中断 ${stopped} 个子智能体（${failed} 个未能中断）`, { variant: "info" });
+          toast.show(client.i18n.t(matterMessages, "stopPartial", { count: stopped, failed }), { variant: "info" });
         }
       } finally {
         setStopping(false);
@@ -633,6 +644,9 @@ export function createMatterSubagentTreeFooter(client: PluginClientContext) {
           <View style={styles.header}>
             <Pressable
               accessibilityRole="button"
+              accessibilityLabel={t(collapsed ? "expandTree" : "collapseTree")}
+              accessibilityValue={{ text: headerTitle }}
+              accessibilityState={{ expanded: !collapsed }}
               onPress={() => setCollapsed((v) => !v)}
               style={styles.headerLeft}
             >
@@ -665,6 +679,7 @@ export function createMatterSubagentTreeFooter(client: PluginClientContext) {
             <View style={styles.headerActions}>
               <Pressable
                 accessibilityRole="button"
+                accessibilityState={{ disabled: stopping }}
                 hitSlop={6}
                 disabled={stopping}
                 onPress={() => void handleStopAll()}
@@ -687,12 +702,13 @@ export function createMatterSubagentTreeFooter(client: PluginClientContext) {
                     { color: confirmStop ? "#ffffff" : theme.colors.statusDanger },
                   ]}
                 >
-                  {stopping ? "停止中" : confirmStop ? "确认停止" : "停止"}
+                  {t(stopping ? "stopping" : confirmStop ? "confirmStop" : "stop")}
                 </Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={collapsed ? "展开子智能体列表" : "折叠子智能体列表"}
+                accessibilityLabel={t(collapsed ? "expandTree" : "collapseTree")}
+                accessibilityState={{ expanded: !collapsed }}
                 hitSlop={6}
                 onPress={() => setCollapsed((v) => !v)}
                 style={({ pressed }) => [
@@ -942,9 +958,12 @@ const styles = StyleSheet.create({
     gap: 3,
     flexShrink: 0,
   },
+  rowStatusCompact: {
+    maxWidth: "45%",
+  },
   rowStatus: {
     fontSize: 11.5,
-    flexShrink: 0,
+    flexShrink: 1,
   },
   inlineDetailBox: {
     marginLeft: 24,

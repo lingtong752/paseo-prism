@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   usePaseo,
+  useTranslation,
   type PluginClientContext,
   type PluginComposerPillItemProps,
   type PluginComposerPillPopoverProps,
@@ -10,6 +11,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { companionIcons } from "../icons";
 import { statusPillPalette } from "../status/status-pill";
 import { CompactButton, captionStyle, headingStyle } from "../ui-kit";
+import { companionMessages } from "./messages";
 import {
   clearPendingQuotes,
   getPendingQuotes,
@@ -77,6 +79,7 @@ function createQuotePopover(
   sendWithQuotes: (explicitText?: string) => Promise<boolean>,
 ) {
   return function PendingQuotePopover({ theme, layout, close }: PluginComposerPillPopoverProps) {
+    const { t } = useTranslation(companionMessages);
     const quotes = usePendingQuotes(agentId);
     const toast = useToast();
     const compact = layout.compact;
@@ -91,7 +94,7 @@ function createQuotePopover(
       if (currentQuotes.length === 0) return;
       const [composer] = composers({ agentId });
       if (!composer) {
-        toast.error("输入框暂不可用，可直接点「带引用发送」。");
+        toast.error(t("composerUnavailable"));
         return;
       }
       const formatted = formatPendingQuotesForSend(currentQuotes, "");
@@ -114,12 +117,12 @@ function createQuotePopover(
         <View style={[styles.popoverHead, { borderBottomColor: theme.colors.border }]}>
           <View style={styles.popoverTitleRow}>
             <Icon icon={companionIcons.quote} size={14} color={theme.colors.accent} />
-            <Text style={headingStyle(theme)}>待发送引用（{quotes.length}）</Text>
+            <Text style={headingStyle(theme)}>{t("pendingQuotes", { count: quotes.length })}</Text>
           </View>
           <Text style={captionStyle(theme)}>
             {isWeb
-              ? "在输入框打完字按 Enter 即自动合并发送"
-              : "点下方按钮插入输入框，或直接带引用发送"}
+              ? t("pendingEnterHint")
+              : t("pendingInsertHint")}
           </Text>
         </View>
 
@@ -138,11 +141,13 @@ function createQuotePopover(
             >
               <View style={styles.popoverCardTop}>
                 <Text numberOfLines={1} style={[styles.popoverSource, { color: theme.colors.accent }]}>
-                  {entry.note ? "批注引用" : entry.sourceLabel || "引用片段"}
+                  {entry.note
+                    ? t("annotatedQuote")
+                    : entry.sourceLabel || t(entry.sourceKind === "side-chat" ? "sideChatReply" : "quoteExcerpt")}
                 </Text>
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="移除此引用"
+                  accessibilityLabel={t("removeQuote")}
                   onPress={() => removePendingQuote(agentId, entry.id)}
                   style={styles.removeIconBtn}
                 >
@@ -158,7 +163,7 @@ function createQuotePopover(
               </Text>
               {entry.note ? (
                 <Text style={[styles.popoverNote, { color: theme.colors.foregroundMuted }]}>
-                  批注：{entry.note}
+                  {t("noteLine", { note: entry.note })}
                 </Text>
               ) : null}
             </View>
@@ -167,7 +172,7 @@ function createQuotePopover(
 
         <View style={[styles.popoverFooter, { borderTopColor: theme.colors.border }]}>
           <CompactButton
-            label="清空"
+            label={t("clearQuotes")}
             icon={companionIcons.trash}
             danger
             theme={theme}
@@ -180,7 +185,7 @@ function createQuotePopover(
           <View style={styles.popoverFooterRight}>
             {!isWeb ? (
               <CompactButton
-                label="插入到输入框"
+                label={t("insertQuotes")}
                 icon={companionIcons.insertDraft}
                 theme={theme}
                 compact={compact}
@@ -189,7 +194,7 @@ function createQuotePopover(
               />
             ) : null}
             <CompactButton
-              label="带引用发送"
+              label={t("sendQuotes")}
               icon={companionIcons.send}
               primary
               theme={theme}
@@ -208,13 +213,16 @@ function createQuotePopover(
   };
 }
 
-export function createPendingQuotesPill(composers: PluginClientContext["composers"]) {
+export function createPendingQuotesPill(composers: PluginClientContext["composers"], i18n?: PluginClientContext["i18n"]) {
   return function PendingQuotesPill({
     agentId,
     theme,
     layout,
     openPopover,
   }: PluginComposerPillItemProps) {
+    const { t } = useTranslation(companionMessages);
+    const translateRef = useRef(t);
+    translateRef.current = t;
     const quotes = usePendingQuotes(agentId);
     const paseo = usePaseo();
     const toast = useToast();
@@ -247,13 +255,17 @@ export function createPendingQuotesPill(composers: PluginClientContext["composer
           if (composer && userText) {
             composer.setPrompt(userText);
           }
-          toast.error("带引用发送失败，已为你保留内容。");
+          toast.error(i18n?.t(companionMessages, "sendQuotesFailed") ?? translateRef.current("sendQuotesFailed"));
           return false;
         } finally {
           sendingRef.current = false;
         }
       },
       [agentId, composers, paseo, toast],
+    );
+    const PopoverContent = useMemo(
+      () => createQuotePopover(agentId, composers, sendWithQuotes),
+      [agentId, composers, sendWithQuotes],
     );
 
     // On Desktop / Web, transparently merge pending quotes when pressing Enter or clicking Send
@@ -330,8 +342,7 @@ export function createPendingQuotesPill(composers: PluginClientContext["composer
 
     const latest = quotes[quotes.length - 1];
     const snippet = singleLineQuotePreview(latest.quote, 22);
-    const suffix = quotes.length > 1 ? ` (+${quotes.length - 1})` : latest.note ? " · 批注" : "";
-    const PopoverContent = createQuotePopover(agentId, composers, sendWithQuotes);
+    const suffix = quotes.length > 1 ? ` (+${quotes.length - 1})` : latest.note ? t("noteSuffix") : "";
     const quotePalette = statusPillPalette("running", theme);
 
     const webHoverProps =
@@ -357,7 +368,7 @@ export function createPendingQuotesPill(composers: PluginClientContext["composer
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`查看待发送引用：${snippet}`}
+          accessibilityLabel={t("viewPendingQuote", { snippet })}
           onPress={() => openPopover(PopoverContent)}
           style={({ pressed }) => [styles.pillMain, pressed && { opacity: 0.78 }]}
         >
@@ -372,7 +383,7 @@ export function createPendingQuotesPill(composers: PluginClientContext["composer
         </Pressable>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={quotes.length > 1 ? "清空全部待发送引用" : "移除待发送引用"}
+          accessibilityLabel={t(quotes.length > 1 ? "clearAllPending" : "removePending")}
           onPress={() => {
             if (quotes.length === 1) {
               removePendingQuote(agentId, latest.id);

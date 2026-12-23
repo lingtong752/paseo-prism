@@ -1,5 +1,5 @@
 import { defineSettings } from "@getpaseo/plugin";
-import type { PluginPaseoApi } from "@getpaseo/plugin/client";
+import type { PluginI18n, PluginPaseoApi } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
 import { z } from "zod";
 import {
@@ -10,6 +10,7 @@ import {
   type ReviewResultPayload,
 } from "../../shared/contracts";
 import { extractAssistantReplies, normalizeProviderModel } from "../companion/model";
+import { reviewMessages, type ReviewErrorMessage, type ReviewSummaryMessage, type ReviewTranslation } from "./messages";
 import { buildReviewPrompt, parseReviewFindings, reviewSourceKey } from "./model";
 
 export const reviewPreferencesSchema = z.object({
@@ -70,6 +71,8 @@ export interface RunInlineReviewInput {
   readonly providerModel: string | null;
   readonly modelLabel: string;
   readonly paseo: PluginPaseoApi;
+  readonly i18n?: PluginI18n;
+  readonly translation?: ReviewTranslation;
   readonly fetchDiff: (
     input: z.input<typeof workspaceDiffRpc.input>,
   ) => Promise<z.output<typeof workspaceDiffRpc.output>>;
@@ -79,41 +82,57 @@ export interface RunInlineReviewInput {
 }
 
 export async function runInlineReview(input: RunInlineReviewInput): Promise<void> {
-  const { agentId, workspaceId, scope, providerModel, modelLabel, paseo, fetchDiff, publishCard } = input;
+  const { agentId, workspaceId, scope, providerModel, modelLabel, paseo, fetchDiff, publishCard, i18n, translation } = input;
+  const t: ReviewTranslation["t"] | undefined = i18n
+    ? (key, ...args) => i18n.t(reviewMessages, key, ...args)
+    : translation?.t;
+  const fallback = reviewMessages.resources.en;
   if (activeReviews.has(agentId)) {
-    throw new Error("当前会话已有进行中的 AI 审阅。");
+    throw new Error(t?.("alreadyRunning") ?? fallback.alreadyRunning);
   }
 
   const diffData = await fetchDiff({ workspaceId, scope });
   if (!diffData.isGitRepo) {
-    throw new Error("当前工作区不是 Git 仓库，无法自动读取 Diff。");
+    const key = diffData.workspaceMissing ? "workspaceMissing" : "diffUnavailable";
+    throw new Error(t?.(key) ?? fallback[key]);
   }
   if (!diffData.diff.trim()) {
-    throw new Error(
-      scope === "branch"
-        ? "当前分支相对基线没有差异改动需要审阅。"
-        : "当前工作区没有未提交改动；如果已 commit，请切换到「全分支」再审阅。",
-    );
+    const key = scope === "branch" ? "branchNoDiff" : "noDiff";
+    throw new Error(t?.(key) ?? fallback[key]);
   }
 
   const sourceRef = await paseo.agents.ref(agentId).refresh();
   const sourceAgent = sourceRef?.agent;
   if (!sourceAgent || sourceAgent.archivedAt || sourceAgent.status === "closed") {
-    throw new Error("主会话当前不可用。");
+    throw new Error(t?.("mainUnavailable") ?? fallback.mainUnavailable);
   }
 
   const useCrossModel = Boolean(providerModel);
   const resolvedProviderSpec =
     providerModel ||
     normalizeProviderModel(sourceAgent.provider, sourceAgent.model, sourceAgent.runtimeInfo?.model);
-  const resolvedModelLabel = useCrossModel ? modelLabel : `${sourceAgent.provider}（同主模型）`;
+  const resolvedModelLabel = useCrossModel
+    ? modelLabel
+    : t?.("sameMainModel", { provider: sourceAgent.provider }) ?? sourceAgent.provider;
 
   const cardId = `review-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
   const state = { cardId, reviewerId: undefined as string | undefined, cancelled: false };
   activeReviews.set(agentId, state);
   emitChange();
 
-  const publish = (data: ReviewResultPayload) => publishCard({ agentId, id: cardId, data });
+  const publish = (data: ReviewResultPayload) => publishCard({
+    agentId,
+    id: cardId,
+    data: useCrossModel ? data : { ...data, mainProvider: sourceAgent.provider },
+  });
+  const withSummary = (key: Exclude<ReviewSummaryMessage, "summaryCount">) => ({
+    summaryMessage: key,
+    summary: t?.(key) ?? fallback[key],
+  });
+  const withError = (key: ReviewErrorMessage) => ({
+    errorMessage: key,
+    error: t?.(key) ?? fallback[key],
+  });
 
   try {
     await publish({
@@ -123,7 +142,7 @@ export async function runInlineReview(input: RunInlineReviewInput): Promise<void
       baseRef: diffData.baseRef,
       fileCount: diffData.fileCount,
       modelLabel: resolvedModelLabel,
-      summary: "独立审阅员正在扫描 Diff…",
+      ...withSummary("scanning"),
       findings: [],
     });
 
@@ -140,7 +159,9 @@ export async function runInlineReview(input: RunInlineReviewInput): Promise<void
               options: sourceAgent.options,
             }),
       },
-      title: `AI 审阅 · ${diffData.branch ?? "当前变更"}`,
+      title: t?.("reviewAgentTitle", {
+        branch: diffData.branch ?? t("currentChanges"),
+      }) ?? `AI review · ${diffData.branch ?? fallback.currentChanges}`,
       metadata: { [reviewSourceKey]: agentId },
     });
     state.reviewerId = reviewer.id;
@@ -155,9 +176,9 @@ export async function runInlineReview(input: RunInlineReviewInput): Promise<void
         fileCount: diffData.fileCount,
         modelLabel: resolvedModelLabel,
         reviewerAgentId: reviewer.id,
-        summary: "已取消本次审阅",
+        ...withSummary("cancelled"),
         findings: [],
-        error: "用户已手动取消本次独立审阅。",
+        ...withError("cancelledDetail"),
       });
       return;
     }
@@ -169,6 +190,7 @@ export async function runInlineReview(input: RunInlineReviewInput): Promise<void
       stat: diffData.stat,
       diff: diffData.diff,
       truncated: diffData.truncated,
+      locale: i18n?.locale ?? translation?.locale ?? "en",
     });
     await reviewer.send(prompt);
 
@@ -190,9 +212,9 @@ export async function runInlineReview(input: RunInlineReviewInput): Promise<void
           fileCount: diffData.fileCount,
           modelLabel: resolvedModelLabel,
           reviewerAgentId: reviewer.id,
-          summary: "已取消本次审阅",
+          ...withSummary("cancelled"),
           findings: [],
-          error: "用户已手动取消本次独立审阅。",
+          ...withError("cancelledDetail"),
         });
         return;
       }
@@ -212,9 +234,9 @@ export async function runInlineReview(input: RunInlineReviewInput): Promise<void
           fileCount: diffData.fileCount,
           modelLabel: resolvedModelLabel,
           reviewerAgentId: reviewer.id,
-          summary: "审阅会话执行异常",
+          ...withSummary("sessionError"),
           findings: [],
-          error: "审阅会话提前出错或关闭，可点击查看原对话排查。",
+          ...withError("sessionErrorDetail"),
         });
         return;
       }
@@ -225,7 +247,7 @@ export async function runInlineReview(input: RunInlineReviewInput): Promise<void
           .catch(() => null);
         const [latest] = timeline && !timeline.error ? extractAssistantReplies(timeline.entries) : [];
         if (latest) {
-          const parsed = parseReviewFindings(latest.text);
+          const parsed = parseReviewFindings(latest.text, t);
           await publish({
             status: "completed",
             scope: diffData.scope,
@@ -235,6 +257,7 @@ export async function runInlineReview(input: RunInlineReviewInput): Promise<void
             modelLabel: resolvedModelLabel,
             reviewerAgentId: reviewer.id,
             summary: parsed.summary,
+            ...(parsed.summaryMessage ? { summaryMessage: parsed.summaryMessage } : {}),
             findings: [...parsed.findings],
           });
           settled = true;
@@ -250,9 +273,9 @@ export async function runInlineReview(input: RunInlineReviewInput): Promise<void
             fileCount: diffData.fileCount,
             modelLabel: resolvedModelLabel,
             reviewerAgentId: reviewer.id,
-            summary: "审阅员未返回有效结果",
+            ...withSummary("noResult"),
             findings: [],
-            error: "审阅会话已回到空闲状态但未输出审阅内容，可点击查看原对话排查。",
+            ...withError("noResultDetail"),
           });
           return;
         }
@@ -270,13 +293,12 @@ export async function runInlineReview(input: RunInlineReviewInput): Promise<void
         fileCount: diffData.fileCount,
         modelLabel: resolvedModelLabel,
         reviewerAgentId: state.reviewerId,
-        summary: "审阅超时",
+        ...withSummary("timeout"),
         findings: [],
-        error: "审阅超过 3 分钟仍未完成，可点查看原对话继续跟踪。",
+        ...withError("timeoutDetail"),
       });
     }
   } catch (err) {
-    const message = err instanceof Error && err.message ? err.message : "独立审阅执行发生异常。";
     await publish({
       status: "error",
       scope: diffData.scope,
@@ -285,9 +307,9 @@ export async function runInlineReview(input: RunInlineReviewInput): Promise<void
       fileCount: diffData.fileCount,
       modelLabel: resolvedModelLabel,
       reviewerAgentId: state.reviewerId,
-      summary: "独立审阅执行失败",
+      ...withSummary("failed"),
       findings: [],
-      error: message,
+      ...(err instanceof Error && err.message ? { error: err.message } : withError("unexpectedError")),
     }).catch(() => {});
   } finally {
     if (activeReviews.get(agentId) === state) {

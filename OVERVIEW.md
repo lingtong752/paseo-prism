@@ -20,8 +20,9 @@ Prism runs a lightweight server module alongside its React Native client bundle:
 ## Setup
 
 - **Requirements**: Paseo `>= 0.22.1` and `git` available on the host `PATH` for code review diff collection and branch metadata.
+- **Language**: Prism's interface follows Paseo's language setting and supports English and Simplified Chinese. It does not translate existing conversations, custom content, or agent output.
 - **No separate accounts or API keys**: Prism reuses the agent providers and credentials already configured in your Paseo host.
-- **Switching the sidebar view**: Use Command Center (`Switch status sidebar / native sidebar`) on desktop or **Settings -> Sidebar -> Sidebar view** on mobile to opt into or out of the Prism status sidebar.
+- **Switching the sidebar view**: Use the Command Center (`Switch between status and default sidebars`) on desktop or **Settings → Sidebar → Sidebar view** on mobile to opt into or out of the Prism status sidebar.
 - **Optional companion skill**: Prism bundles a `matter-board` agent skill (`skills/matter-board/`) for L0/L1/L2 orchestration. On startup the plugin only updates copies that were previously installed by the plugin; installing the skill into `~/.agents/skills`, `~/.claude/skills`, or `~/.gemini/config/skills` requires clicking the explicit install button in **Settings -> Plugins -> Prism**. Existing user-authored skills with the same name are never overwritten.
 
 ## Capabilities, data access, and limitations

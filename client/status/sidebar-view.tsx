@@ -7,6 +7,7 @@ import {
   useProject,
   useProjects,
   useSettings,
+  useTranslation,
   useWorkspace,
   useWorkspaces,
   type PluginSidebarViewProps,
@@ -32,11 +33,14 @@ import {
   sidebarDisplaySettings,
   type SidebarDisplayPrefs,
 } from "./display-prefs";
+import { statusMessages } from "./messages";
 import {
   classifyAgentLiveStatus,
+  formatCompactAge,
   formatWorkspaceStatusBadge,
   type LiveStatusKey,
 } from "./model";
+import { formatWorkspaceChecks, formatWorkspacePr, formatWorkspaceServices } from "./runtime-parser";
 import { isSideChatUnread, useSideChatUnreadVersion } from "./unread-tracker";
 import {
   useWorkspaceRuntimeMap,
@@ -47,18 +51,6 @@ export { sidebarDisplaySettings };
 
 const COMPACT_HIT_SLOP = { top: 6, bottom: 6, left: 6, right: 6 } as const;
 const MONO_FONT_FAMILY = Platform.select({ ios: "Menlo", default: "monospace" });
-
-function formatCompactAge(iso: string | null): string {
-  if (!iso) return "";
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return "";
-  const diffMin = Math.max(0, Math.floor((Date.now() - ms) / 60_000));
-  if (diffMin < 1) return "now";
-  if (diffMin < 60) return `${diffMin}m`;
-  const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour}h`;
-  return `${Math.floor(diffHour / 24)}d`;
-}
 
 function mapIndicatorToLiveStatus(indicator: string): LiveStatusKey {
   switch (indicator) {
@@ -123,6 +115,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
   onOpenMenu(target: WorkspaceActionTarget): void;
 }) {
   const { theme, layout } = view;
+  const { t } = useTranslation(statusMessages);
   const [hovered, setHovered] = useState(false);
   const unreadVersion = useSideChatUnreadVersion();
   void unreadVersion;
@@ -187,11 +180,12 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
         asideUnread,
         reviewRunning,
         reviewError,
-      })
+      }, t)
     : null;
 
   const displayTitle = prefs.titleMode === "title" ? ws.title : ws.name;
-  const ageText = prefs.lastActivity ? formatCompactAge(ws.lastPromptAt ?? ws.createdAt) : "";
+  const ageText = prefs.lastActivity ? formatCompactAge(ws.lastPromptAt ?? ws.createdAt, t, Date.now()) : "";
+  const prLabel = runtime?.pr ? formatWorkspacePr(runtime.pr, t) : "";
   const showActions = hovered;
   const dark = isDarkTheme(theme);
   const btnPressBg = dark ? "rgba(255, 255, 255, 0.10)" : "rgba(15, 23, 42, 0.07)";
@@ -247,22 +241,22 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
 
         <View style={styles.wsTrailingCluster}>
           {prefs.waiting && runtime && runtime.waitingOn > 0 ? (
-            <View style={styles.titleCountChip}>
+            <View accessible accessibilityLabel={t("runtime.waiting", { count: runtime.waitingOn })} style={styles.titleCountChip}>
               <Icon icon={companionIcons.waiting} size={11} color={theme.colors.foregroundMuted} />
-              <Text style={[styles.wsAge, { color: theme.colors.foregroundMuted }]}>{runtime.waitingOn}</Text>
+              <Text style={[styles.wsAge, { color: theme.colors.foregroundMuted }]}>{t("runtime.number", { value: runtime.waitingOn })}</Text>
             </View>
           ) : null}
           {prefs.heartbeat && runtime && runtime.heartbeatCount > 0 ? (
-            <View style={styles.titleCountChip}>
+            <View accessible accessibilityLabel={t("runtime.heartbeat", { count: runtime.heartbeatCount })} style={styles.titleCountChip}>
               <Icon icon={companionIcons.heartbeat} size={11} color={theme.colors.foregroundMuted} />
-              <Text style={[styles.wsAge, { color: theme.colors.foregroundMuted }]}>{runtime.heartbeatCount}</Text>
+              <Text style={[styles.wsAge, { color: theme.colors.foregroundMuted }]}>{t("runtime.number", { value: runtime.heartbeatCount })}</Text>
             </View>
           ) : null}
 
           {layout.compact ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`更多操作 ${displayTitle}`}
+              accessibilityLabel={t("sidebar.moreActions", { title: displayTitle })}
               hitSlop={COMPACT_HIT_SLOP}
               onPress={(e) => {
                 e.stopPropagation();
@@ -289,7 +283,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
               >
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`归档 ${displayTitle}`}
+                  accessibilityLabel={t("sidebar.archiveNamed", { title: displayTitle })}
                   onPress={(e) => {
                     e.stopPropagation();
                     onAskArchive(actionTarget);
@@ -303,7 +297,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`更多操作 ${displayTitle}`}
+                  accessibilityLabel={t("sidebar.moreActions", { title: displayTitle })}
                   onPress={(e) => {
                     e.stopPropagation();
                     onOpenMenu(actionTarget);
@@ -344,7 +338,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
         {prefs.pr && runtime?.pr ? (
           <Pressable
             accessibilityRole="link"
-            accessibilityLabel={`打开拉取请求 ${runtime.pr.label}`}
+            accessibilityLabel={t("sidebar.openPr", { reference: prLabel })}
             onPress={(e) => {
               e.stopPropagation();
               void openExternalUrl(runtime.pr!.url).catch(() => {});
@@ -366,7 +360,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
                 },
               ]}
             >
-              {runtime.pr.label}
+              {prLabel}
             </Text>
           </Pressable>
         ) : null}
@@ -394,7 +388,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
                 },
               ]}
             >
-              {runtime.services.label}
+              {formatWorkspaceServices(runtime.services, t)}
             </Text>
           </View>
         ) : null}
@@ -432,7 +426,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
                 },
               ]}
             >
-              {runtime.checks.label}
+              {formatWorkspaceChecks(runtime.checks, t)}
             </Text>
           </View>
         ) : null}
@@ -462,8 +456,8 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
         ) : null}
         {prefs.diffStat && ws.diffStat && (ws.diffStat.additions > 0 || ws.diffStat.deletions > 0) ? (
           <Text style={{ fontSize: 11, fontFamily: MONO_FONT_FAMILY }}>
-            <Text style={{ color: theme.colors.statusSuccess }}>+{ws.diffStat.additions} </Text>
-            <Text style={{ color: theme.colors.statusDanger }}>-{ws.diffStat.deletions}</Text>
+            <Text style={{ color: theme.colors.statusSuccess }}>{t("runtime.additions", { value: ws.diffStat.additions })} </Text>
+            <Text style={{ color: theme.colors.statusDanger }}>{t("runtime.deletions", { value: ws.diffStat.deletions })}</Text>
           </Text>
         ) : null}
       </View>
@@ -486,6 +480,7 @@ function ProjectSectionHeader({
   view: PluginSidebarViewProps;
 }) {
   const { theme } = view;
+  const { t } = useTranslation(statusMessages);
   const project = useProject(projectRef ?? ({ hostId: "", id: "", key: "" } as ProjectRef));
   const [hovered, setHovered] = useState(false);
   const displayName = project?.displayName || fallbackName;
@@ -495,6 +490,7 @@ function ProjectSectionHeader({
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityState={{ expanded: !collapsed }}
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       onPress={onToggle}
@@ -510,7 +506,7 @@ function ProjectSectionHeader({
         {projectRef ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`在 ${displayName} 新建工作区`}
+            accessibilityLabel={t("sidebar.addWorkspace", { project: displayName })}
             accessibilityElementsHidden={!showAddButton}
             disabled={!showAddButton}
             hitSlop={COMPACT_HIT_SLOP}
@@ -543,6 +539,7 @@ function ProjectSectionHeader({
 export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promise<void>) {
   return function StatusFlowSidebarView(view: PluginSidebarViewProps) {
     const { theme, layout } = view;
+    const { t } = useTranslation(statusMessages);
     const paseo = usePaseo();
     const toast = useToast();
     const displaySettings = useSettings(sidebarDisplaySettings);
@@ -557,12 +554,9 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
     const [busy, setBusy] = useState(false);
 
     function openArchiveDialog(target: WorkspaceActionTarget) {
-      const initialWarnings = target.running
-        ? ["工作区存在运行中的任务（归档将中断当前会话）"]
-        : [];
       setArchiveTarget({
         ...target,
-        warnings: initialWarnings,
+        warnings: [],
         requireForce: false,
       });
     }
@@ -586,13 +580,13 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
         );
         if (!ok) {
           await displaySettings.reset();
-          toast.error("设置状态异常，已尝试重置，请再点一次。");
+          toast.error(t("sidebar.settingsReset"));
         }
         return;
       }
       if (displaySettings.status === "error") {
         await displaySettings.reload();
-        toast.error("设置加载失败，已尝试重新加载。");
+        toast.error(t("sidebar.settingsReloaded"));
       }
     }
 
@@ -631,25 +625,18 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
       where: (ws) => matchesFilters(ws) && !ws.pinnedAt,
       orderBy: prefs.sortMode === "activity" ? ["lastPromptAt", "desc"] : ["createdAt", "desc"],
       groupBy: (ws) => {
-        if (prefs.groupMode === "none") return { key: "__all__", title: "全部工作区" };
+        if (prefs.groupMode === "none") return { key: "__all__", title: t("sidebar.allWorkspaces") };
         if (prefs.groupMode === "host") {
-          const label = hostLabels.get(ws.hostId) || ws.hostId || "本机";
+          const label = hostLabels.get(ws.hostId) || ws.hostId || t("sidebar.local");
           return { key: `host:${ws.hostId}`, title: label };
         }
         if (prefs.groupMode === "status") {
           const st = mapIndicatorToLiveStatus(ws.indicator);
-          const labels: Record<LiveStatusKey, string> = {
-            permission: "待审批",
-            error: "出错",
-            running: "进行中",
-            unread: "待查看",
-            idle: "空闲",
-          };
-          return { key: st, title: labels[st] };
+          return { key: st, title: t(`sidebar.${st}`) };
         }
         return ws.project
-          ? { key: ws.project.key, title: ws.projectDisplayName || "项目" }
-          : { key: "__no_project__", title: "无项目" };
+          ? { key: ws.project.key, title: ws.projectDisplayName || t("sidebar.project") }
+          : { key: "__no_project__", title: t("sidebar.noProject") };
       },
     });
 
@@ -658,8 +645,8 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
       where: (ws) => !ws.archivingAt && (prefs.showBackgroundWorkspaces || !ws.background),
       groupBy: (ws) =>
         ws.project
-          ? { key: ws.project.key, title: ws.projectDisplayName || "项目" }
-          : { key: "__no_project__", title: "无项目" },
+          ? { key: ws.project.key, title: ws.projectDisplayName || t("sidebar.project") }
+          : { key: "__no_project__", title: t("sidebar.noProject") },
     });
 
     async function togglePin(target: WorkspaceActionTarget) {
@@ -667,10 +654,10 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
       setBusy(true);
       try {
         await paseo.workspaces.ref(target.ref).setPinned(!target.pinned);
-        toast.show(target.pinned ? `已取消置顶「${target.title}」` : `已置顶「${target.title}」`, { variant: "info" });
+        toast.show(t(target.pinned ? "actions.unpinned" : "actions.pinned", { title: target.title }), { variant: "info" });
         setMenuTarget(null);
       } catch {
-        toast.error("更新置顶状态失败。");
+        toast.error(t("actions.pinError"));
       } finally {
         setBusy(false);
       }
@@ -691,7 +678,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
             prev
               ? {
                   ...prev,
-                  warnings: msgs.length > 0 ? msgs : ["守护进程检测到未完成或未提交的风险，需二次确认强制归档。"],
+                  warnings: msgs,
                   requireForce: true,
                 }
               : null,
@@ -699,13 +686,13 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
           return;
         }
         if (res?.error) {
-          toast.error(res.error);
+          toast.error(t("actions.archiveErrorDetail", { message: res.error }));
           return;
         }
-        toast.show(`已归档「${archiveTarget.title}」`, { variant: "info" });
+        toast.show(t("actions.archived", { title: archiveTarget.title }), { variant: "info" });
         setArchiveTarget(null);
       } catch {
-        toast.error("归档失败，请确认工作区无阻碍后重试。");
+        toast.error(t("actions.archiveError"));
       } finally {
         setBusy(false);
       }
@@ -718,15 +705,20 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
       setBusy(true);
       try {
         await paseo.workspaces.ref(renameTarget.ref).setTitle(clean);
-        toast.show("已重命名工作区", { variant: "success" });
+        toast.show(t("actions.renamed"), { variant: "success" });
         setRenameTarget(null);
       } catch {
-        toast.error("重命名失败。");
+        toast.error(t("actions.renameError"));
       } finally {
         setBusy(false);
       }
     }
 
+    const archiveWarnings = !archiveTarget
+      ? []
+      : archiveTarget.requireForce
+        ? (archiveTarget.warnings.length > 0 ? archiveTarget.warnings : [t("actions.archiveForceWarning")])
+        : (archiveTarget.running ? [t("actions.archiveRunningWarning")] : []);
     const activeKey = view.active.workspace?.key ?? null;
     const hasActiveFilter = prefs.hostFilter !== "all" || prefs.projFilter !== "all";
     const isEmpty = pinnedRefs.length === 0 && projectGroups.length === 0;
@@ -748,11 +740,11 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
             { borderBottomColor: theme.colors.border },
           ]}
         >
-          <Text style={headingStyle(theme)}>工作区</Text>
+          <Text style={[headingStyle(theme), styles.grow]}>{t("sidebar.workspaces")}</Text>
           <View style={styles.topBarActions}>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="显示设置"
+              accessibilityLabel={t("sidebar.displaySettings")}
               hitSlop={COMPACT_HIT_SLOP}
               onPress={() => setDisplayOpen(true)}
               style={styles.miniIconBtn}
@@ -762,7 +754,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="切回 Paseo 原生侧栏"
+              accessibilityLabel={t("sidebar.useNativeSidebar")}
               hitSlop={COMPACT_HIT_SLOP}
               onPress={() => void onSwitchDefault()}
               style={styles.miniIconBtn}
@@ -781,11 +773,11 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
             <View style={styles.emptyState}>
               <Icon icon={companionIcons.folder} size={20} color={theme.colors.foregroundMuted} />
               <Text style={[styles.emptyStateText, { color: theme.colors.foregroundMuted }]}>
-                {hasActiveFilter ? "当前筛选条件下暂无工作区" : "暂无工作区"}
+                {t(hasActiveFilter ? "sidebar.emptyFiltered" : "sidebar.empty")}
               </Text>
               {hasActiveFilter ? (
                 <CompactButton
-                  label="清除筛选"
+                  label={t("sidebar.clearFilters")}
                   theme={theme}
                   compact={layout.compact}
                   onPress={() => void patchDisplay({ hostFilter: "all", projFilter: "all" })}
@@ -797,7 +789,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
             <View style={styles.groupBlock}>
               <View style={styles.sectionTitleRow}>
                 <Icon icon={companionIcons.pin} size={12} color={theme.colors.foregroundMuted} />
-                <Text style={captionStyle(theme)}>已置顶 · {pinnedRefs.length}</Text>
+                <Text style={captionStyle(theme)}>{t("sidebar.pinnedCount", { count: pinnedRefs.length })}</Text>
               </View>
               {pinnedRefs.map((ref) => (
                 <SidebarWorkspaceCard
@@ -826,7 +818,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                 {prefs.groupMode !== "none" ? (
                   <ProjectSectionHeader
                     projectRef={projectRefLookup.get(group.key) ?? null}
-                    fallbackName={group.title || "工作区"}
+                    fallbackName={group.title || t("sidebar.workspaces")}
                     collapsed={collapsed}
                     onToggle={() => setCollapsedProjects((prev) => ({ ...prev, [group.key]: !prev[group.key] }))}
                     view={view}
@@ -854,7 +846,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                         onPress={() => setExpandedMore((prev) => ({ ...prev, [group.key]: true }))}
                         style={styles.showMoreBtn}
                       >
-                        <Text style={captionStyle(theme)}>再显示 {hiddenCount} 个</Text>
+                        <Text style={captionStyle(theme)}>{t("sidebar.showMore", { count: hiddenCount })}</Text>
                       </Pressable>
                     ) : null}
                   </>
@@ -865,17 +857,17 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
         </ScrollView>
 
         {/* Display Settings Modal (matching Paseo's SlidersHorizontal menu + Running Effect + Filters) */}
-        <Modal title="工作区显示设置" open={displayOpen} onOpenChange={setDisplayOpen}>
+        <Modal title={t("sidebar.workspaceDisplay")} open={displayOpen} onOpenChange={setDisplayOpen}>
           <Modal.Content contentContainerStyle={styles.modalList}>
             <View style={styles.optionBlock}>
-                <Text style={headingStyle(theme)}>分组</Text>
+                <Text style={headingStyle(theme)}>{t("sidebar.groupBy")}</Text>
                 <View style={styles.optionBtns}>
                   {(
                     [
-                      ["project", "项目"],
-                      ["host", "主机"],
-                      ["status", "状态"],
-                      ["none", "无"],
+                      ["project", t("sidebar.project")],
+                      ["host", t("sidebar.host")],
+                      ["status", t("sidebar.status")],
+                      ["none", t("sidebar.none")],
                     ] as const
                   ).map(([val, lbl]) => (
                     <CompactButton
@@ -891,17 +883,17 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
               </View>
 
               <View style={styles.optionBlock}>
-                <Text style={headingStyle(theme)}>排序</Text>
+                <Text style={headingStyle(theme)}>{t("sidebar.sortBy")}</Text>
                 <View style={styles.optionBtns}>
                   <CompactButton
-                    label="创建时间"
+                    label={t("sidebar.created")}
                     active={prefs.sortMode === "created"}
                     theme={theme}
                     compact={layout.compact}
                     onPress={() => void patchDisplay({ sortMode: "created" })}
                   />
                   <CompactButton
-                    label="最近活动"
+                    label={t("sidebar.lastActivity")}
                     active={prefs.sortMode === "activity"}
                     theme={theme}
                     compact={layout.compact}
@@ -911,17 +903,17 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
               </View>
 
               <View style={styles.optionBlock}>
-                <Text style={headingStyle(theme)}>标题</Text>
+                <Text style={headingStyle(theme)}>{t("sidebar.title")}</Text>
                 <View style={styles.optionBtns}>
                   <CompactButton
-                    label="标题"
+                    label={t("sidebar.title")}
                     active={prefs.titleMode === "title"}
                     theme={theme}
                     compact={layout.compact}
                     onPress={() => void patchDisplay({ titleMode: "title" })}
                   />
                   <CompactButton
-                    label="名称"
+                    label={t("sidebar.name")}
                     active={prefs.titleMode === "name"}
                     theme={theme}
                     compact={layout.compact}
@@ -931,13 +923,13 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
               </View>
 
               <View style={styles.optionBlock}>
-                <Text style={headingStyle(theme)}>运行态流光偏好</Text>
+                <Text style={headingStyle(theme)}>{t("sidebar.runningEffect")}</Text>
                 <View style={styles.optionBtns}>
                   {(
                     [
-                      ["comet", "边框流光"],
-                      ["subtle", "柔和流光"],
-                      ["breathe", "柔和呼吸"],
+                      ["comet", t("sidebar.comet")],
+                      ["subtle", t("sidebar.subtle")],
+                      ["breathe", t("sidebar.breathe")],
                     ] as const
                   ).map(([val, lbl]) => (
                     <CompactButton
@@ -954,10 +946,10 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
 
               {hosts.length > 1 ? (
                 <View style={styles.optionBlock}>
-                  <Text style={headingStyle(theme)}>按主机筛选</Text>
+                  <Text style={headingStyle(theme)}>{t("sidebar.filterHost")}</Text>
                   <View style={styles.optionBtns}>
                     <CompactButton
-                      label="全部"
+                      label={t("sidebar.all")}
                       active={prefs.hostFilter === "all"}
                       theme={theme}
                       compact={layout.compact}
@@ -979,10 +971,10 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
 
               {projectFilterOptions.length > 1 ? (
                 <View style={styles.optionBlock}>
-                  <Text style={headingStyle(theme)}>按项目筛选</Text>
+                  <Text style={headingStyle(theme)}>{t("sidebar.filterProject")}</Text>
                   <View style={styles.optionBtns}>
                     <CompactButton
-                      label="全部"
+                      label={t("sidebar.all")}
                       active={prefs.projFilter === "all"}
                       theme={theme}
                       compact={layout.compact}
@@ -991,7 +983,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                     {projectFilterOptions.map((g) => (
                       <CompactButton
                         key={g.key}
-                        label={g.title || "项目"}
+                        label={g.title || t("sidebar.project")}
                         active={prefs.projFilter === g.key}
                         theme={theme}
                         compact={layout.compact}
@@ -1006,15 +998,15 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
 
               {(
                 [
-                  ["branch", "分支", companionIcons.branch],
-                  ["project", "项目", companionIcons.folder],
-                  ["host", "主机", companionIcons.host],
-                  ["pr", "拉取请求", companionIcons.pr],
-                  ["service", "服务", companionIcons.service],
-                  ["labels", "标签", companionIcons.tag],
-                  ["waiting", "等待数量", companionIcons.waiting],
-                  ["heartbeat", "心跳", companionIcons.heartbeat],
-                  ["checks", "检查（CI）", companionIcons.checkCircle],
+                  ["branch", t("sidebar.branch"), companionIcons.branch],
+                  ["project", t("sidebar.project"), companionIcons.folder],
+                  ["host", t("sidebar.host"), companionIcons.host],
+                  ["pr", t("sidebar.pr"), companionIcons.pr],
+                  ["service", t("sidebar.service"), companionIcons.service],
+                  ["labels", t("sidebar.labels"), companionIcons.tag],
+                  ["waiting", t("sidebar.waiting"), companionIcons.waiting],
+                  ["heartbeat", t("sidebar.heartbeat"), companionIcons.heartbeat],
+                  ["checks", t("sidebar.checks"), companionIcons.checkCircle],
                 ] as const
               ).map(([key, label, icon]) => {
                 const checked = Boolean(prefs[key]);
@@ -1041,10 +1033,10 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
 
               {(
                 [
-                  ["companionStatus", "旁聊与 AI 审阅运行状态", companionIcons.sideChat],
-                  ["diffStat", "差异统计", companionIcons.diff],
-                  ["lastActivity", "最近活动", companionIcons.clock],
-                  ["showBackgroundWorkspaces", "显示后台工作区", companionIcons.host],
+                  ["companionStatus", t("sidebar.companionStatus"), companionIcons.sideChat],
+                  ["diffStat", t("sidebar.diffStat"), companionIcons.diff],
+                  ["lastActivity", t("sidebar.lastActivity"), companionIcons.clock],
+                  ["showBackgroundWorkspaces", t("sidebar.showBackground"), companionIcons.host],
                 ] as const
               ).map(([key, label, icon]) => {
                 const checked = Boolean(prefs[key]);
@@ -1071,7 +1063,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
 
         {/* Row Actions Modal (Pin, Rename, Copy Path, Copy Branch, Archive) */}
         <Modal
-          title={menuTarget?.title || "工作区操作"}
+          title={menuTarget?.title || t("actions.title")}
           open={Boolean(menuTarget)}
           onOpenChange={(open) => !open && setMenuTarget(null)}
         >
@@ -1093,7 +1085,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                 >
                   <Icon icon={companionIcons.pin} size={15} color={theme.colors.foregroundMuted} />
                   <Text style={[styles.actionSheetText, { color: theme.colors.foreground }]}>
-                    {menuTarget.pinned ? "取消置顶" : "置顶工作区"}
+                    {t(menuTarget.pinned ? "actions.unpin" : "actions.pin")}
                   </Text>
                 </Pressable>
                 <Pressable
@@ -1113,14 +1105,14 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                   ]}
                 >
                   <Icon icon={companionIcons.note} size={15} color={theme.colors.foregroundMuted} />
-                  <Text style={[styles.actionSheetText, { color: theme.colors.foreground }]}>重命名工作区</Text>
+                  <Text style={[styles.actionSheetText, { color: theme.colors.foreground }]}>{t("actions.rename")}</Text>
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
                   onPress={() => {
                     const dir = menuTarget.directory;
                     setMenuTarget(null);
-                    void copyText(dir).then(() => toast.show("已复制工作区路径", { variant: "success" })).catch(() => {});
+                    void copyText(dir).then(() => toast.show(t("actions.copiedPath"), { variant: "success" })).catch(() => {});
                   }}
                   style={({ pressed }) => [
                     styles.actionSheetRow,
@@ -1132,7 +1124,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                   ]}
                 >
                   <Icon icon={companionIcons.copy} size={15} color={theme.colors.foregroundMuted} />
-                  <Text style={[styles.actionSheetText, { color: theme.colors.foreground }]}>复制工作区路径</Text>
+                  <Text style={[styles.actionSheetText, { color: theme.colors.foreground }]}>{t("actions.copyPath")}</Text>
                 </Pressable>
                 {menuTarget.branch ? (
                   <Pressable
@@ -1140,7 +1132,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                     onPress={() => {
                       const br = menuTarget.branch!;
                       setMenuTarget(null);
-                      void copyText(br).then(() => toast.show("已复制分支名", { variant: "success" })).catch(() => {});
+                      void copyText(br).then(() => toast.show(t("actions.copiedBranch"), { variant: "success" })).catch(() => {});
                     }}
                     style={({ pressed }) => [
                       styles.actionSheetRow,
@@ -1153,7 +1145,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                   >
                     <Icon icon={companionIcons.branch} size={15} color={theme.colors.foregroundMuted} />
                     <Text numberOfLines={1} style={[styles.actionSheetText, { color: theme.colors.foreground }]}>
-                      复制分支名（{menuTarget.branch}）
+                      {t("actions.copyBranch", { branch: menuTarget.branch })}
                     </Text>
                   </Pressable>
                 ) : null}
@@ -1178,7 +1170,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                   ]}
                 >
                   <Icon icon={companionIcons.archive} size={15} color={theme.colors.statusDanger} />
-                  <Text style={[styles.actionSheetText, { color: theme.colors.statusDanger }]}>归档工作区</Text>
+                  <Text style={[styles.actionSheetText, { color: theme.colors.statusDanger }]}>{t("actions.archive")}</Text>
                 </Pressable>
               </View>
             ) : null}
@@ -1186,7 +1178,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
         </Modal>
 
         {/* Rename Modal */}
-        <Modal title="重命名工作区" open={Boolean(renameTarget)} onOpenChange={(open) => !open && setRenameTarget(null)}>
+        <Modal title={t("actions.rename")} open={Boolean(renameTarget)} onOpenChange={(open) => !open && setRenameTarget(null)}>
           <Modal.Content>
             <View style={styles.modalList}>
               <TextInput
@@ -1195,7 +1187,8 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                 onSubmitEditing={() => void submitRename()}
                 value={renameTarget?.draft ?? ""}
                 onChangeText={(v) => setRenameTarget((prev) => (prev ? { ...prev, draft: v } : null))}
-                placeholder="输入新的工作区标题"
+                placeholder={t("actions.renamePlaceholder")}
+                accessibilityLabel={t("sidebar.title")}
                 placeholderTextColor={theme.colors.foregroundMuted}
                 style={[
                   styles.input,
@@ -1220,7 +1213,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                     },
                   ]}
                 >
-                  <Text style={[styles.sheetBtnText, { color: theme.colors.foreground }]}>取消</Text>
+                  <Text style={[styles.sheetBtnText, { color: theme.colors.foreground }]}>{t("actions.cancel")}</Text>
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
@@ -1236,7 +1229,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                     },
                   ]}
                 >
-                  <Text style={[styles.sheetBtnText, { color: "#ffffff" }]}>{busy ? "保存中…" : "保存"}</Text>
+                  <Text style={[styles.sheetBtnText, { color: "#ffffff" }]}>{t(busy ? "actions.saving" : "actions.save")}</Text>
                 </Pressable>
               </View>
             </View>
@@ -1245,7 +1238,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
 
         {/* Archive Confirmation Modal (Summary Card + Live Risk Warnings + Equal-Width 44px CTA) */}
         <Modal
-          title={archiveTarget && archiveTarget.warnings.length > 0 ? "存在风险 · 确认归档工作区" : "确认归档工作区"}
+          title={t(archiveWarnings.length > 0 ? "actions.archiveRisk" : "actions.confirmArchive")}
           open={Boolean(archiveTarget)}
           onOpenChange={(open) => !open && setArchiveTarget(null)}
         >
@@ -1280,13 +1273,13 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                     {archiveTarget.running ? (
                       <View style={styles.metaChip}>
                         <Icon icon={companionIcons.sideChat} size={11} color={theme.colors.accent} />
-                        <Text numberOfLines={1} style={[styles.metaChipText, { fontSize: 11, fontWeight: "600", color: theme.colors.accent }]}>运行中</Text>
+                        <Text numberOfLines={1} style={[styles.metaChipText, { fontSize: 11, fontWeight: "600", color: theme.colors.accent }]}>{t("sidebar.running")}</Text>
                       </View>
                     ) : null}
                   </View>
                 </View>
 
-                {archiveTarget.warnings.length > 0 ? (
+                {archiveWarnings.length > 0 ? (
                   <View
                     style={[
                       styles.archiveWarnBox,
@@ -1303,10 +1296,10 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                     <View style={styles.archiveWarnHead}>
                       <Icon icon={companionIcons.alert} size={14} color={theme.colors.statusWarning} />
                       <Text style={[styles.archiveWarnTitle, { color: theme.colors.statusWarning }]}>
-                        归档前请确认以下影响
+                        {t("actions.archiveWarning")}
                       </Text>
                     </View>
-                    {archiveTarget.warnings.map((msg, idx) => (
+                    {archiveWarnings.map((msg, idx) => (
                       <Text key={idx} style={[styles.archiveWarnLine, { color: theme.colors.foreground }]}>
                         • {msg}
                       </Text>
@@ -1315,7 +1308,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                 ) : null}
 
                 <Text style={[styles.archiveHint, { color: theme.colors.foregroundMuted }]}>
-                  归档后会移出默认工作区列表，随时可在原生「已归档」中查看或恢复。
+                  {t("actions.archiveHint")}
                 </Text>
 
                 <View style={styles.sheetActionRow}>
@@ -1332,7 +1325,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                       },
                     ]}
                   >
-                    <Text style={[styles.sheetBtnText, { color: theme.colors.foreground }]}>取消</Text>
+                    <Text style={[styles.sheetBtnText, { color: theme.colors.foreground }]}>{t("actions.cancel")}</Text>
                   </Pressable>
                   <Pressable
                     accessibilityRole="button"
@@ -1350,11 +1343,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                   >
                     <Icon icon={companionIcons.archive} size={14} color="#ffffff" />
                     <Text style={[styles.sheetBtnText, { color: "#ffffff" }]}>
-                      {busy
-                        ? "归档中…"
-                        : archiveTarget.requireForce || archiveTarget.warnings.length > 0
-                          ? "忽略风险并归档"
-                          : "确认归档"}
+                      {t(busy ? "actions.archiving" : archiveWarnings.length > 0 ? "actions.forceArchive" : "actions.confirmArchive")}
                     </Text>
                   </Pressable>
                 </View>
@@ -1536,6 +1525,7 @@ const styles = StyleSheet.create({
   archiveWarnTitle: {
     fontSize: 12.5,
     fontWeight: "600",
+    flexShrink: 1,
   },
   archiveWarnLine: {
     fontSize: 12,
@@ -1553,7 +1543,9 @@ const styles = StyleSheet.create({
   },
   sheetBtn: {
     flex: 1,
-    height: 38,
+    minHeight: 38,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
     borderRadius: 10,
     borderWidth: 1,
     flexDirection: "row",
@@ -1562,11 +1554,13 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   sheetBtnCompact: {
-    height: 44,
+    minHeight: 44,
   },
   sheetBtnText: {
     fontSize: 13.5,
     fontWeight: "600",
+    flexShrink: 1,
+    textAlign: "center",
   },
   optionBlock: { gap: 6 },
   optionBtns: { flexDirection: "row", flexWrap: "wrap", gap: 6 },

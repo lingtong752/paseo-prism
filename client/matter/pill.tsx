@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import {
   useAgent,
   useAgents,
+  useTranslation,
   type PluginClientContext,
   type PluginComposerPillItemProps,
 } from "@getpaseo/plugin/client";
@@ -14,6 +15,7 @@ import { useSidebarDisplayPrefs } from "../status/display-prefs";
 import { classifyAgentLiveStatus } from "../status/model";
 import { StatusComposerPill } from "../status/status-pill";
 import { useSharedWorkspaceBoard } from "./board-store";
+import { matterMessages } from "./messages";
 import { formatMatterPillPresentation } from "./model";
 
 function ActiveMatterBoardPill({
@@ -25,6 +27,7 @@ function ActiveMatterBoardPill({
   layout,
 }: PluginComposerPillItemProps & { client: PluginClientContext }) {
   const displayPrefs = useSidebarDisplayPrefs();
+  const { t } = useTranslation(matterMessages);
   const { snapshot, driver } = useSharedWorkspaceBoard(workspaceId, agentId);
 
   // Zero-latency live status from Paseo's client agent store (same fast path as subagent-tree),
@@ -62,6 +65,7 @@ function ActiveMatterBoardPill({
       total: liveTotal,
     },
     { compact: layout.platform !== "web" },
+    t,
   );
 
   function handleOpenBoard() {
@@ -76,7 +80,7 @@ function ActiveMatterBoardPill({
       <StatusComposerPill
         icon={companionIcons.kanban}
         label={presentation.label}
-        title="打开右侧高密度任务看板，查看多子智能体进度、待审批冒泡与归档管理"
+        title={t("pillHint")}
         status={presentation.tone}
         effectMode={displayPrefs.runningEffect}
         platform={layout.platform}

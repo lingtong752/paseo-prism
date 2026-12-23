@@ -22,11 +22,19 @@ function isSameWorkspaceRuntime(
   return (
     a.waitingOn === b.waitingOn &&
     a.heartbeatCount === b.heartbeatCount &&
-    a.pr?.label === b.pr?.label &&
+    a.pr?.number === b.pr?.number &&
     a.pr?.url === b.pr?.url &&
+    a.pr?.state === b.pr?.state &&
+    a.pr?.isMerged === b.pr?.isMerged &&
+    a.pr?.isDraft === b.pr?.isDraft &&
     a.checks?.status === b.checks?.status &&
-    a.checks?.label === b.checks?.label &&
-    a.services?.label === b.services?.label &&
+    a.checks?.failedCount === b.checks?.failedCount &&
+    a.checks?.pendingCount === b.checks?.pendingCount &&
+    a.checks?.passedCount === b.checks?.passedCount &&
+    a.checks?.totalCount === b.checks?.totalCount &&
+    a.services?.firstPort === b.services?.firstPort &&
+    a.services?.firstName === b.services?.firstName &&
+    a.services?.totalCount === b.services?.totalCount &&
     a.services?.runningCount === b.services?.runningCount
   );
 }

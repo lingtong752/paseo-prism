@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "../paseo-types.ts";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   boardArchiveMatterRpc,
@@ -21,6 +21,7 @@ import {
   boardUpdateMatterRpc,
   subagentResultKind,
   subagentResultVersion,
+  type MatterGeneratedMessage,
   type SubagentBatchEntry,
   type WorkspaceBoardSnapshot,
 } from "../../shared/matter-contracts.ts";
@@ -33,7 +34,9 @@ import {
 import {
   extractCompletionConclusion,
   RunningActivityProbe,
+  type LiveActivity,
 } from "./activity-probe.ts";
+import { MatterActionError } from "./action-error.ts";
 import { archiveMatterWithPaseo, unarchiveMatterWithPaseo } from "./archive-linkage.ts";
 import {
   buildWorkspaceBoardSnapshot,
@@ -65,6 +68,15 @@ interface WorkspaceSubscriber {
   push(snapshot: WorkspaceBoardSnapshot): Promise<void>;
   signal: AbortSignal;
   lastDigest: string | null;
+}
+
+async function reportActionFailure<Output>(action: () => Promise<Output>) {
+  try {
+    return await action();
+  } catch (error) {
+    if (error instanceof MatterActionError) return error.failure;
+    throw error;
+  }
 }
 
 function digestSnapshot(snapshot: WorkspaceBoardSnapshot): string {
@@ -158,7 +170,7 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
     if (disposed) return;
     const primaryPaseo = targets[0].paseo;
     let agents;
-    let liveActivities: ReadonlyMap<string, string>;
+    let liveActivities: ReadonlyMap<string, LiveActivity>;
     try {
       agents = await fetchWorkspaceAgents(primaryPaseo, workspaceId);
       if (disposed) return;
@@ -369,21 +381,21 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
     return snapshot;
   });
 
-  server.handle(boardArchiveMatterRpc, async ({ workspaceId, agentId }, { paseo }) => {
+  server.handle(boardArchiveMatterRpc, ({ workspaceId, agentId }, { paseo }) => reportActionFailure(async () => {
     await store.ensureLoaded();
     await archiveMatterWithPaseo({ paseo, workspaceId, agentId, store });
     const snapshot = await computeSnapshot(paseo, workspaceId, null);
     scheduleWorkspacePush(workspaceId);
     return snapshot;
-  });
+  }));
 
-  server.handle(boardUnarchiveMatterRpc, async ({ workspaceId, agentId }, { paseo }) => {
+  server.handle(boardUnarchiveMatterRpc, ({ workspaceId, agentId }, { paseo }) => reportActionFailure(async () => {
     await store.ensureLoaded();
     await unarchiveMatterWithPaseo({ paseo, workspaceId, agentId, store });
     const snapshot = await computeSnapshot(paseo, workspaceId, null);
     scheduleWorkspacePush(workspaceId);
     return snapshot;
-  });
+  }));
 
   server.handle(boardUpdateMatterRpc, async (input, { paseo }) => {
     await store.ensureLoaded();
@@ -410,7 +422,7 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
   });
 
   server.handle(boardSkillStatusRpc, async () => getSkillStatus());
-  server.handle(boardSkillInstallRpc, async ({ mode }) => installOrUpdateSkill(mode));
+  server.handle(boardSkillInstallRpc, ({ mode }) => reportActionFailure(() => installOrUpdateSkill(mode)));
   server.handle(boardSkillReadRpc, async () => readBundledSkillMarkdown());
 
   // 2. Lifecycle hooks (explicitly ignoring companion side chats & AI reviewers)
@@ -529,17 +541,20 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
             ? Math.max(1000, nowMs - durationAnchorMs)
             : null;
 
-          const headline =
-            conclusion?.headline ||
-            (outcome.kind === "failed"
-              ? failMsg || "子智能体执行遇到异常，点击查看详情。"
-              : "子智能体已完成当前任务。");
+          const failed = outcome.kind === "failed";
+          const realHeadline = conclusion?.headline || (failed ? failMsg : "");
+          const headline = realHeadline || (failed ? "子智能体执行遇到异常，点击查看详情。" : "子智能体已完成当前任务。");
+          const headlineMessage: MatterGeneratedMessage | undefined = realHeadline
+            ? undefined
+            : { key: failed ? "failedSummary" : "completedSummary" };
           const excerpt = conclusion?.excerpt || headline;
+          const title = agent.title?.trim();
 
           const entry: SubagentBatchEntry = {
             agentId: agent.id,
             workspaceId: agent.workspaceId ?? "",
-            title: agent.title?.trim() || "子智能体",
+            title: title || "子智能体",
+            ...(!title && { titleMessage: { key: "subagentTitle" } }),
             provider: agent.provider ?? "",
             model:
               (agent as { model?: string | null }).model ??
@@ -547,7 +562,9 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
               null,
             outcome: outcome.kind,
             headline,
+            ...(headlineMessage && { headlineMessage }),
             excerpt,
+            ...(!conclusion?.excerpt && headlineMessage && { excerptMessage: headlineMessage }),
             durationMs,
             finishedAt,
           };
@@ -595,21 +612,29 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
                 nowMs - cUpdated <= 1_800_000
               ) {
                 const siblingMatter = store.getMatter(candidate.id);
-                const siblingSummary = siblingMatter?.summary?.trim() || "子智能体已完成当前任务。";
+                const siblingSummary = siblingMatter?.summary?.trim();
+                const siblingTitle = candidate.title?.trim();
+                const siblingFailed = candidate.status === "error";
+                const fallbackSummary = siblingFailed
+                  ? "子智能体执行遇到异常，点击查看详情。"
+                  : "子智能体已完成当前任务。";
+                const siblingMessage = { key: siblingFailed ? "failedSummary" : "completedSummary" };
                 batch.entries.set(candidate.id, {
                   createdAtMs: cCreated,
                   entry: {
                     agentId: candidate.id,
                     workspaceId: candidate.workspaceId ?? agent.workspaceId ?? "",
-                    title: candidate.title?.trim() || "子智能体",
+                    title: siblingTitle || "子智能体",
+                    ...(!siblingTitle && { titleMessage: { key: "subagentTitle" } }),
                     provider: candidate.provider ?? "",
                     model:
                       (candidate as { model?: string | null }).model ??
                       store.getAgentSessionMeta(candidate.id)?.model ??
                       null,
-                    outcome: candidate.status === "error" ? "failed" : "completed",
-                    headline: siblingSummary,
-                    excerpt: siblingSummary,
+                    outcome: siblingFailed ? "failed" : "completed",
+                    headline: siblingSummary || fallbackSummary,
+                    excerpt: siblingSummary || fallbackSummary,
+                    ...(!siblingSummary && { headlineMessage: siblingMessage, excerptMessage: siblingMessage }),
                     durationMs:
                       !Number.isNaN(cUpdated) && cUpdated > cCreated
                         ? Math.max(1000, cUpdated - cCreated)
@@ -646,17 +671,12 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
             kind: subagentResultKind,
             version: subagentResultVersion,
             data: {
-              agentId: primaryEntry.agentId,
-              workspaceId: primaryEntry.workspaceId,
-              title:
-                orderedEntries.length > 1
-                  ? `${orderedEntries.length} 个子智能体`
-                  : primaryEntry.title,
-              provider: primaryEntry.provider,
-              model: primaryEntry.model,
+              ...primaryEntry,
+              ...(orderedEntries.length > 1 && {
+                title: `${orderedEntries.length} 个子智能体`,
+                titleMessage: { key: "batchTitle", values: { count: orderedEntries.length } },
+              }),
               outcome: hasAnyFailed ? "failed" : "completed",
-              headline: primaryEntry.headline,
-              excerpt: primaryEntry.excerpt,
               durationMs: totalDurationMs > 0 ? totalDurationMs : primaryEntry.durationMs ?? null,
               finishedAt,
               batchId,

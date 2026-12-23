@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import {
   useAgent,
   useAgents,
+  useTranslation,
   type PluginClientContext,
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
@@ -14,8 +15,21 @@ import type {
 import { companionIcons } from "../icons";
 import { useCompanionPreferences } from "../settings";
 import { isDarkTheme } from "../status/comet-border";
-import { formatElapsedZh, shortenModelLabel } from "./model";
+import { translateMatterGeneratedMessage } from "./generated-message";
+import { matterMessages, type MatterTranslate } from "./messages";
+import { formatElapsed, shortenModelLabel } from "./model";
 import { openMatterAgentInMainPane } from "./open-agent";
+
+function completionSummary(
+  result: SubagentResultPayload | SubagentBatchEntry,
+  expanded: boolean,
+  t: MatterTranslate,
+): string {
+  const headline = translateMatterGeneratedMessage(result.headlineMessage, t) ?? result.headline;
+  return expanded
+    ? (translateMatterGeneratedMessage(result.excerptMessage, t) ?? result.excerpt) || headline
+    : headline;
+}
 
 function BatchTreeCard({
   client,
@@ -30,6 +44,7 @@ function BatchTreeCard({
   theme: PluginTimelineItemProps<SubagentResultPayload>["theme"];
   compact: boolean;
 }) {
+  const { t } = useTranslation(matterMessages);
   const failedCount = entries.filter((e) => e.outcome === "failed").length;
   const hasFailed = failedCount > 0;
   // Scheme A: default collapsed to 1 clean row when all succeeded; auto-expanded if any failed.
@@ -77,21 +92,22 @@ function BatchTreeCard({
   const maxDurationMs =
     data.durationMs ??
     entries.reduce((max, e) => Math.max(max, e.durationMs ?? 0), 0);
-  const durationLabel = maxDurationMs > 0 ? formatElapsedZh(maxDurationMs) : "";
+  const durationLabel = maxDurationMs > 0 ? formatElapsed(maxDurationMs, t) : "";
+  const ratio = t("ratio", { current: okCount, total: totalCount });
 
   const headerTitle =
     totalCount === 1
-      ? entries[0].title
+      ? translateMatterGeneratedMessage(entries[0].titleMessage, t) ?? entries[0].title
       : hasFailed
-        ? `${totalCount} 个子智能体完成（${failedCount} 个异常）`
-        : `${totalCount} 个子智能体已全部完成`;
+        ? t("completedBatchWithErrors", { count: totalCount, failed: failedCount })
+        : t("completedBatch", { count: totalCount });
 
   const chipText =
     totalCount > 1
       ? durationLabel
-        ? `${okCount}/${totalCount} · ${durationLabel}`
-        : `${okCount}/${totalCount}`
-      : durationLabel || (hasFailed ? "异常" : "已完成");
+        ? t("withDuration", { label: ratio, duration: durationLabel })
+        : ratio
+      : durationLabel || t(hasFailed ? "failed" : "completed");
 
   function handleOpenChild(entry: SubagentBatchEntry) {
     const wsId = entry.workspaceId || data.workspaceId;
@@ -112,6 +128,7 @@ function BatchTreeCard({
     >
       <Pressable
         accessibilityRole="button"
+        accessibilityState={{ expanded: treeExpanded }}
         onPress={() => setTreeExpanded((v) => !v)}
         style={styles.batchHeader}
       >
@@ -175,7 +192,7 @@ function BatchTreeCard({
                 entries.length === 1 ? true : expandedRowId === entry.agentId;
               const entryDur =
                 entry.durationMs && entry.durationMs > 0
-                  ? formatElapsedZh(entry.durationMs)
+                  ? formatElapsed(entry.durationMs, t)
                   : "";
               const modelTag = shortenModelLabel(entry.provider, entry.model);
 
@@ -183,6 +200,7 @@ function BatchTreeCard({
                 <View key={entry.agentId}>
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityState={entries.length > 1 ? { expanded: isRowExpanded } : undefined}
                     onPress={() => {
                       if (entries.length === 1) {
                         handleOpenChild(entry);
@@ -218,7 +236,7 @@ function BatchTreeCard({
                       numberOfLines={1}
                       style={[styles.batchRowTitle, { color: theme.colors.foreground }]}
                     >
-                      {entry.title}
+                      {translateMatterGeneratedMessage(entry.titleMessage, t) ?? entry.title}
                     </Text>
                     {!compact && modelTag ? (
                       <View
@@ -237,7 +255,7 @@ function BatchTreeCard({
                       </View>
                     ) : null}
                     <Text style={[styles.batchRowMeta, { color: rowAccent }]}>
-                      {isEntryFailed ? "异常" : entryDur || "完成"}
+                      {isEntryFailed ? t("failed") : entryDur || t("completed")}
                     </Text>
                     {entries.length > 1 ? (
                       <Icon
@@ -264,7 +282,7 @@ function BatchTreeCard({
                           { color: theme.colors.foregroundMuted },
                         ]}
                       >
-                        {entry.excerpt || entry.headline}
+                        {completionSummary(entry, true, t)}
                       </Text>
                       <View style={styles.rowDetailFooter}>
                         <Pressable
@@ -292,7 +310,7 @@ function BatchTreeCard({
                               color: theme.colors.foreground,
                             }}
                           >
-                            打开完整子会话
+                            {t("openFullSession")}
                           </Text>
                         </Pressable>
                         {compact && modelTag ? (
@@ -336,6 +354,7 @@ export function createSubagentResultCard(client: PluginClientContext) {
     theme,
     layout,
   }: PluginTimelineItemProps<SubagentResultPayload>) {
+    const { t } = useTranslation(matterMessages);
     const preferences = useCompanionPreferences();
     const [expanded, setExpanded] = useState(false);
     const data = item.data;
@@ -404,6 +423,7 @@ export function createSubagentResultCard(client: PluginClientContext) {
       >
         <Pressable
           accessibilityRole="button"
+          accessibilityState={{ expanded }}
           onPress={() => setExpanded((v) => !v)}
           style={styles.topRow}
         >
@@ -413,7 +433,7 @@ export function createSubagentResultCard(client: PluginClientContext) {
             color={accent}
           />
           <Text numberOfLines={1} style={[styles.title, { color: theme.colors.foreground }]}>
-            {data.title}
+            {translateMatterGeneratedMessage(data.titleMessage, t) ?? data.title}
           </Text>
           {!compact && modelTag ? (
             <View
@@ -427,7 +447,7 @@ export function createSubagentResultCard(client: PluginClientContext) {
           ) : null}
           {isFailed || !compact ? (
             <Text style={[styles.statusTag, { color: accent }]}>
-              {isFailed ? "失败" : "已完成"}
+              {t(isFailed ? "failed" : "completed")}
             </Text>
           ) : null}
           <Icon
@@ -441,7 +461,7 @@ export function createSubagentResultCard(client: PluginClientContext) {
           numberOfLines={expanded ? undefined : 2}
           style={[styles.headline, { color: theme.colors.foregroundMuted }]}
         >
-          {expanded ? data.excerpt || data.headline : data.headline}
+          {completionSummary(data, expanded, t)}
         </Text>
 
         {expanded ? (
@@ -459,7 +479,7 @@ export function createSubagentResultCard(client: PluginClientContext) {
             >
               <Icon icon={companionIcons.subagent} size={12} color={theme.colors.foreground} />
               <Text style={{ fontSize: 11.5, fontWeight: "500", color: theme.colors.foreground }}>
-                在主区域查看完整子会话
+                {t("openFullSessionInMain")}
               </Text>
             </Pressable>
             {compact && modelTag ? (

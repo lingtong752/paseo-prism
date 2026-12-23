@@ -1,5 +1,6 @@
-import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoApi } from "../paseo-types.ts";
 import { execCommand } from "@getpaseo/plugin/server";
+import { MatterActionError } from "./action-error.ts";
 import { extractParentId, fetchWorkspaceAgents } from "./board-engine";
 import type { MatterBoardStore } from "./store";
 
@@ -60,17 +61,16 @@ function formatErrorMessage(error: unknown): string {
     if (msg) return msg;
   }
   const text = String(error ?? "").trim();
-  return text || "未知错误";
+  return text || "Unknown error";
 }
 
-function resolveAgentTitle(agent: PaseoAgent, store: MatterBoardStore): string {
+function resolveAgentTitle(agent: PaseoAgent, store: MatterBoardStore): string | undefined {
   const persisted = store.getMatter(agent.id);
   const labels = agent.labels ?? {};
   return (
     nonEmptyString(persisted?.title) ??
     nonEmptyString(labels[MATTER_TITLE_LABEL]) ??
-    nonEmptyString(agent.title) ??
-    `会话 ${agent.id.slice(0, 8)}`
+    nonEmptyString(agent.title) ?? undefined
   );
 }
 
@@ -190,27 +190,20 @@ function assertSafeToArchive(
   descendants: Array<{ agent: PaseoAgent; depth: number }>,
   store: MatterBoardStore,
 ): void {
-  const candidates: Array<{ agent: PaseoAgent; isLead: boolean }> = [
-    { agent: lead, isLead: true },
-    ...descendants.map((item) => ({ agent: item.agent, isLead: false })),
-  ];
+  const candidates = [lead, ...descendants.map((item) => item.agent)];
 
   // Check pending permissions first so user sees actionable permission blocker before running status
-  for (const { agent, isLead } of candidates) {
+  for (const agent of candidates) {
     if (agent.archivedAt) continue;
     if (hasPendingPermissions(agent, store)) {
-      const title = resolveAgentTitle(agent, store);
-      const roleLabel = isLead ? "事项主会话" : "子会话";
-      throw new Error(`${roleLabel}「${title}」存在待审批权限，请先处理权限后再归档`);
+      throw new MatterActionError({ issue: "pendingApproval", title: resolveAgentTitle(agent, store) });
     }
   }
 
-  for (const { agent, isLead } of candidates) {
+  for (const agent of candidates) {
     if (agent.archivedAt) continue;
     if (agent.status === "running" || agent.status === "initializing") {
-      const title = resolveAgentTitle(agent, store);
-      const roleLabel = isLead ? "事项主会话" : "子会话";
-      throw new Error(`${roleLabel}「${title}」仍在执行中，请先等待结束或手动停止后再归档`);
+      throw new MatterActionError({ issue: "stillRunning", title: resolveAgentTitle(agent, store) });
     }
   }
 }
@@ -276,9 +269,7 @@ export async function defaultRunCliReloadFallback(
   try {
     inspectData = JSON.parse(inspectResult.stdout);
   } catch (parseError) {
-    throw new Error(
-      `解析 paseo agent inspect 输出失败：${formatErrorMessage(parseError)}`,
-    );
+    throw new Error("Invalid paseo agent inspect output", { cause: parseError });
   }
 
   if (!isAgentArchivedInCliJson(inspectData)) {
@@ -308,13 +299,13 @@ export async function archiveMatterWithPaseo(
     }
 
     if (!refreshedLead) {
-      throw new Error("未找到该事项对应的 Paseo 会话，无法归档");
+      throw new MatterActionError({ issue: "sessionMissing" });
     }
 
     agents = [...agents, refreshedLead];
     ({ lead, descendants } = buildAgentSubtree(agents, agentId));
     if (!lead) {
-      throw new Error("未找到该事项对应的 Paseo 会话，无法归档");
+      throw new MatterActionError({ issue: "sessionMissing" });
     }
   }
 
@@ -351,10 +342,11 @@ export async function archiveMatterWithPaseo(
         continue;
       }
 
-      const subTitle = resolveAgentTitle(sub, store);
-      throw new Error(
-        `归档子会话「${subTitle}」失败：${formatErrorMessage(archiveError)}`,
-      );
+      throw new MatterActionError({
+        issue: "actionFailed",
+        title: resolveAgentTitle(sub, store),
+        details: [formatErrorMessage(archiveError)],
+      });
     }
   }
 
@@ -377,10 +369,11 @@ export async function archiveMatterWithPaseo(
       }
 
       if (!refreshedArchivedAt) {
-        const leadTitle = resolveAgentTitle(lead, store);
-        throw new Error(
-          `归档事项主会话「${leadTitle}」失败：${formatErrorMessage(archiveError)}`,
-        );
+        throw new MatterActionError({
+          issue: "actionFailed",
+          title: resolveAgentTitle(lead, store),
+          details: [formatErrorMessage(archiveError)],
+        });
       }
       resolvedArchivedAt = refreshedArchivedAt;
       archivedAgentIds.push(lead.id);
@@ -409,7 +402,7 @@ export async function unarchiveMatterWithPaseo(
   const currentAgent = await resolveAgentForUnarchive(paseo, workspaceId, agentId);
 
   if (!currentAgent) {
-    throw new Error("未找到该 Paseo 会话（可能已被删除），无法恢复");
+    throw new MatterActionError({ issue: "sessionMissing" });
   }
 
   // Legacy board-only archive: Paseo session is already active/unarchived.
@@ -448,13 +441,13 @@ export async function unarchiveMatterWithPaseo(
         paseoCli: resolveCliBinary(),
       });
     } catch (cliError) {
-      const reason = sdkError
-        ? `SDK 失败（${formatErrorMessage(sdkError)}），CLI 兜底失败（${formatErrorMessage(cliError)}）`
-        : formatErrorMessage(cliError);
-      throw new Error(`取消归档 Paseo 会话失败：${reason}`);
+      throw new MatterActionError({
+        issue: "actionFailed",
+        details: [sdkError, cliError].filter(Boolean).map(formatErrorMessage),
+      });
     }
   } else if (sdkError) {
-    throw new Error(`取消归档 Paseo 会话失败：${formatErrorMessage(sdkError)}`);
+    throw new MatterActionError({ issue: "actionFailed", details: [formatErrorMessage(sdkError)] });
   }
 
   // Verify via refresh() that Paseo session is genuinely unarchived before mutating store
@@ -463,13 +456,11 @@ export async function unarchiveMatterWithPaseo(
     const refreshed = await paseo.agents.ref(agentId).refresh();
     verifiedAgent = refreshed?.agent ?? null;
   } catch (refreshError) {
-    throw new Error(
-      `取消归档 Paseo 会话失败：刷新校验会话状态出错（${formatErrorMessage(refreshError)}）`,
-    );
+    throw new MatterActionError({ issue: "restoreNotConfirmed", details: [formatErrorMessage(refreshError)] });
   }
 
   if (!verifiedAgent || verifiedAgent.archivedAt) {
-    throw new Error("取消归档 Paseo 会话失败：会话仍处于归档状态，请稍后重试或直接在 Paseo 中恢复");
+    throw new MatterActionError({ issue: "restoreNotConfirmed" });
   }
 
   // Only unarchive L1 in store (keep historical L2+ subagents archived as designed)

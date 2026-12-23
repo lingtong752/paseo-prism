@@ -1,5 +1,5 @@
 import { defineAgentTool, execCommand, type PluginServerContext } from "@getpaseo/plugin/server";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./server/paseo-types.ts";
 import { z } from "zod";
 import {
   citeSearchRpc,
@@ -11,6 +11,7 @@ import {
   publishVisualRpc,
   reviewResultKind,
   reviewResultVersion,
+  sideChatLocaleKey,
   sideChatSourceKey,
   visualReplyKind,
   visualReplyVersion,
@@ -20,6 +21,7 @@ import {
   buildThreePartForkContext,
   formatParentUpdatesSince,
   searchParentHistoryEntries,
+  type ForkLocale,
   type TimelineEntryLike,
 } from "./server/fork-context.ts";
 import {
@@ -162,7 +164,7 @@ const renderVisualTool = defineAgentTool({
   },
 });
 
-function createParentHistoryTools(parentAgentId: string, defaultSinceSeq: number) {
+function createParentHistoryTools(parentAgentId: string, defaultSinceSeq: number, locale: ForkLocale) {
   const readParentHistoryTool = defineAgentTool({
     name: "read_parent_history",
     title: "Read Parent Conversation History",
@@ -176,7 +178,7 @@ function createParentHistoryTools(parentAgentId: string, defaultSinceSeq: number
     }),
     async execute(input, { paseo }) {
       const entries = await fetchParentTimelineEntries(paseo, parentAgentId, 6);
-      const text = searchParentHistoryEntries(entries, input);
+      const text = searchParentHistoryEntries(entries, { ...input, locale });
       return { text };
     },
   });
@@ -197,7 +199,7 @@ function createParentHistoryTools(parentAgentId: string, defaultSinceSeq: number
     async execute(input, { paseo }) {
       const entries = await fetchParentTimelineEntries(paseo, parentAgentId, 3);
       const since = typeof input.sinceSeq === "number" ? input.sinceSeq : defaultSinceSeq;
-      const text = formatParentUpdatesSince(entries, since);
+      const text = formatParentUpdatesSince(entries, since, undefined, locale);
       return { text };
     },
   });
@@ -226,6 +228,7 @@ export default function contribute(server: PluginServerContext) {
 
     if (parentAgentId) {
       try {
+        const locale = request.metadata[sideChatLocaleKey] === "en" ? "en" : "zh-CN";
         const rawForkSeq = request.metadata[forkSeqKey];
         const forkUpToSeq =
           typeof rawForkSeq === "number" && Number.isFinite(rawForkSeq) ? rawForkSeq : null;
@@ -245,6 +248,7 @@ export default function contribute(server: PluginServerContext) {
           quote,
           branch: branchOut?.trim() || null,
           gitStatus: statusOut?.trim() || null,
+          locale,
         });
 
         if (request.capabilities.appendSystemPrompt && forkResult.systemPrompt) {
@@ -252,7 +256,7 @@ export default function contribute(server: PluginServerContext) {
         }
 
         if (canTools) {
-          const parentTools = createParentHistoryTools(parentAgentId, forkResult.maxSeq);
+          const parentTools = createParentHistoryTools(parentAgentId, forkResult.maxSeq, locale);
           for (const t of parentTools) {
             if (!disabledTools.has(t.name) && !tools.some((existing) => existing.name === t.name)) {
               tools.push(t);
@@ -309,11 +313,8 @@ export default function contribute(server: PluginServerContext) {
   // RPC: Fetch uncommitted or full-branch Git diff for independent AI Code Review (#3).
   server.handle(workspaceDiffRpc, async ({ workspaceId, scope }, { paseo }) => {
     const workspace = await paseo.workspaces.ref(workspaceId).refresh();
-    if (!workspace?.workspaceDirectory) {
-      throw new Error("工作区目录不可用。");
-    }
-    const cwd = workspace.workspaceDirectory;
-    const insideRepo = await runGit(cwd, ["rev-parse", "--is-inside-work-tree"]);
+    const cwd = workspace?.workspaceDirectory ?? "";
+    const insideRepo = cwd ? await runGit(cwd, ["rev-parse", "--is-inside-work-tree"]) : null;
     if (insideRepo?.trim() !== "true") {
       return {
         cwd,
@@ -321,6 +322,7 @@ export default function contribute(server: PluginServerContext) {
         baseRef: null,
         scope,
         isGitRepo: false,
+        ...(!cwd && { workspaceMissing: true }),
         stat: "",
         diff: "",
         fileCount: 0,
@@ -403,7 +405,7 @@ export default function contribute(server: PluginServerContext) {
   // RPC: Publish inline visual card into timeline (#5).
   server.handle(publishVisualRpc, async (input, { paseo }) => {
     if (byteLength(input.html) > maxVisualHtmlBytes) {
-      throw new Error(`可视化内容超过 ${maxVisualHtmlBytes} 字节限制。`);
+      throw new Error(`HTML payload exceeds ${maxVisualHtmlBytes} bytes.`);
     }
     const rowId = input.id?.trim() || `visual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
     await paseo.agents.ref(input.agentId).timeline.append({
@@ -441,8 +443,8 @@ export default function contribute(server: PluginServerContext) {
         if (entry.item.type !== "assistant_message") continue;
         const text = entry.item.text?.trim();
         if (!text) continue;
-        const agentTitle = agent.title?.trim() || "会话";
-        if (needle && !text.toLowerCase().includes(needle) && !agentTitle.toLowerCase().includes(needle)) {
+        const agentTitle = agent.title?.trim();
+        if (needle && !text.toLowerCase().includes(needle) && !agentTitle?.toLowerCase().includes(needle)) {
           continue;
         }
         const firstLine = text.split(/\r?\n/).find((l) => l.trim())?.trim() ?? text;
@@ -451,12 +453,12 @@ export default function contribute(server: PluginServerContext) {
         const seqId = entry.seqEnd ?? i;
         items.push({
           id: `cite-${agent.id}-${seqId}`,
-          identifier: "引用",
+          identifier: "❝",
           title: preview + (firstLine.length > 56 ? "…" : ""),
-          subtitle: agentTitle,
+          ...(agentTitle ? { subtitle: agentTitle } : {}),
           url: `https://paseo.local/companion/cite/${encodeURIComponent(agent.id)}/${seqId}`,
           resourceType: "quote",
-          text: `引用来自「${agentTitle}」：\n${quoted
+          text: `${agentTitle ? `${agentTitle}\n\n` : ""}${quoted
             .split(/\r?\n/)
             .map((line) => `> ${line}`)
             .join("\n")}`,

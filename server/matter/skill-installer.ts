@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { SkillTargetState, SkillTargetStatus } from "../../shared/matter-contracts";
+import { MatterActionError } from "./action-error.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -404,7 +405,7 @@ async function copySkillIntoTarget(
 ): Promise<void> {
   const sourceExists = await pathExistsAsDirectory(sourceDir);
   if (!sourceExists) {
-    throw new Error(`未找到内置 Skill 目录：${sourceDir}`);
+    throw new MatterActionError({ issue: "skillMissing" });
   }
 
   const parentDir = path.dirname(targetPath);

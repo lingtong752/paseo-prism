@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import {
   useAgents,
+  useTranslation,
   useWorkspaceLayout,
   type PluginWorkspaceRowBadgeItemProps,
 } from "@getpaseo/plugin/client";
@@ -8,6 +9,7 @@ import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { isReviewAgent, sideChatSource } from "../companion/model";
 import { companionIcons } from "../icons";
 import { useCompanionPreferences } from "../settings";
+import { statusMessages } from "./messages";
 import { classifyAgentLiveStatus, formatWorkspaceStatusBadge } from "./model";
 import { isSideChatUnread, observeSideChatStatus, useSideChatUnreadVersion } from "./unread-tracker";
 
@@ -16,6 +18,7 @@ export function CompanionWorkspaceStatusBadge({
   host,
 }: PluginWorkspaceRowBadgeItemProps) {
   const preferences = useCompanionPreferences();
+  const { t } = useTranslation(statusMessages);
   const unreadVersion = useSideChatUnreadVersion();
 
   const activeExplorerAgentId = useWorkspaceLayout(workspaceId, (state) => {
@@ -77,7 +80,7 @@ export function CompanionWorkspaceStatusBadge({
     asideUnread: count("aside_unread"),
     reviewRunning: count("review_running"),
     reviewError: count("review_error"),
-  });
+  }, t);
 
   if (!badge) return null;
   const resolvedIcon =

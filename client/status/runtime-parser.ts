@@ -1,10 +1,11 @@
+import type { StatusTranslate } from "./messages";
+
 export interface WorkspacePrSummary {
   readonly number: number | null;
   readonly url: string;
   readonly state: string;
   readonly isMerged: boolean;
   readonly isDraft: boolean;
-  readonly label: string;
 }
 
 export interface WorkspaceChecksSummary {
@@ -13,7 +14,6 @@ export interface WorkspaceChecksSummary {
   readonly passedCount: number;
   readonly pendingCount: number;
   readonly totalCount: number;
-  readonly label: string;
 }
 
 export interface WorkspaceServiceSummary {
@@ -21,7 +21,6 @@ export interface WorkspaceServiceSummary {
   readonly totalCount: number;
   readonly firstPort: number | null;
   readonly firstName: string | null;
-  readonly label: string;
 }
 
 export interface WorkspaceRuntimeExtras {
@@ -74,15 +73,12 @@ export function extractWorkspaceRuntime(raw: RawWorkspaceLike): WorkspaceRuntime
     const isMerged = Boolean(rawPr.isMerged);
     const isDraft = Boolean(rawPr.isDraft);
     const state = typeof rawPr.state === "string" ? rawPr.state : "OPEN";
-    const numText = num !== null ? `#${num}` : "PR";
-    const suffix = isMerged ? " 已合并" : isDraft ? " 草稿" : "";
     pr = {
       number: num,
       url: rawPr.url,
       state,
       isMerged,
       isDraft,
-      label: `${numText}${suffix}`,
     };
 
     const rawChecks = Array.isArray(rawPr.checks) ? rawPr.checks : [];
@@ -105,23 +101,12 @@ export function extractWorkspaceRuntime(raw: RawWorkspaceLike): WorkspaceRuntime
             : null;
 
     if (status) {
-      const label =
-        status === "failure"
-          ? failedCount > 0
-            ? `${failedCount} 失败`
-            : "CI 失败"
-          : status === "pending"
-            ? pendingCount > 0
-              ? `${pendingCount} 检查中`
-              : "CI 检查中"
-            : "CI 通过";
       checks = {
         status,
         failedCount,
         passedCount,
         pendingCount,
         totalCount: rawChecks.length,
-        label,
       };
     }
   }
@@ -137,24 +122,41 @@ export function extractWorkspaceRuntime(raw: RawWorkspaceLike): WorkspaceRuntime
     const withPort = active.find((s) => typeof s.port === "number" && s.port > 0);
     const firstPort = withPort?.port ?? null;
     const firstName = active[0]?.scriptName ?? null;
-    const label =
-      running.length > 1
-        ? `${running.length} 服务`
-        : running.length === 1 && firstPort
-          ? `:${firstPort}`
-          : running.length === 1 && firstName
-            ? firstName
-            : firstPort
-              ? `:${firstPort}`
-              : `${serviceScripts.length} 服务`;
     services = {
       runningCount: running.length,
       totalCount: serviceScripts.length,
       firstPort,
       firstName,
-      label,
     };
   }
 
   return { waitingOn, heartbeatCount, pr, checks, services };
+}
+
+export function formatWorkspacePr(pr: WorkspacePrSummary, t: StatusTranslate): string {
+  const reference = pr.number !== null ? `#${pr.number}` : t("runtime.pr");
+  if (pr.isMerged) return t("runtime.prMerged", { reference });
+  if (pr.isDraft) return t("runtime.prDraft", { reference });
+  return reference;
+}
+
+export function formatWorkspaceChecks(checks: WorkspaceChecksSummary, t: StatusTranslate): string {
+  if (checks.status === "failure") {
+    return checks.failedCount > 0
+      ? t("runtime.checksFailedCount", { count: checks.failedCount })
+      : t("runtime.checksFailed");
+  }
+  if (checks.status === "pending") {
+    return checks.pendingCount > 0
+      ? t("runtime.checksPendingCount", { count: checks.pendingCount })
+      : t("runtime.checksPending");
+  }
+  return t("runtime.checksPassed");
+}
+
+export function formatWorkspaceServices(services: WorkspaceServiceSummary, t: StatusTranslate): string {
+  if (services.runningCount > 1) return t("runtime.services", { count: services.runningCount });
+  if (services.firstPort) return `:${services.firstPort}`;
+  if (services.runningCount === 1 && services.firstName) return services.firstName;
+  return t("runtime.services", { count: services.totalCount });
 }

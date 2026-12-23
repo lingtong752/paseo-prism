@@ -1,0 +1,62 @@
+import { defineTranslations } from "@getpaseo/plugin/client";
+
+export const visualMessages = defineTranslations({
+  resources: {
+    en: {
+      card: {
+        expand: "Expand",
+        collapse: "Collapse",
+        expandNamed: "Expand {{title}}",
+        collapseNamed: "Collapse {{title}}",
+        fullscreen: "Open visualization in a larger view",
+        frameError: "Visualization script notice: {{message}}",
+        unavailable: "This Paseo version does not support inline visualizations.",
+      },
+      demo: {
+        language: "en",
+        title: "Checkout P99 latency comparison",
+        subtitle: "Interactive sandbox card · Follows the Paseo theme",
+        description: "Checkout load test · Select a metric to compare",
+        metrics: "Chart metrics",
+        p99: "P99 latency",
+        errorRate: "Error rate",
+        latencyDrop: "API latency drop",
+        conflictRate: "Concurrency error rate",
+        throughputGain: "Throughput gain",
+        oldCheckout: "Old checkout",
+        newCheckout: "New checkout",
+        paymentCallback: "Payment callback",
+        milliseconds: "{{value, number}} ms",
+        multiplier: "{{value, number}}×",
+      },
+    },
+    "zh-CN": {
+      card: {
+        expand: "展开",
+        collapse: "收起",
+        expandNamed: "展开「{{title}}」",
+        collapseNamed: "折叠「{{title}}」",
+        fullscreen: "放大查看可视化卡片",
+        frameError: "可视化脚本提示：{{message}}",
+        unavailable: "当前 Paseo 版本暂不支持内联可视化渲染。",
+      },
+      demo: {
+        language: "zh-CN",
+        title: "结账链路 P99 延迟对比",
+        subtitle: "沙箱交互卡片 · 自动跟随 Paseo 浅/深色主题",
+        description: "结账链路压测 · 选择要对比的指标",
+        metrics: "图表指标",
+        p99: "P99 延迟",
+        errorRate: "报错率",
+        latencyDrop: "核心接口延迟降幅",
+        conflictRate: "并发冲突报错率",
+        throughputGain: "吞吐量提升",
+        oldCheckout: "旧版结账",
+        newCheckout: "新版结账",
+        paymentCallback: "支付回调",
+        milliseconds: "{{value, number}} 毫秒",
+        multiplier: "{{value, number}}×",
+      },
+    },
+  },
+});

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 import {
   buildReviewPrompt,
   formatFindingLocation,
@@ -8,6 +9,8 @@ import {
   reviewSourceKey,
 } from "../client/review/model.ts";
 import { relatedGroup } from "../client/companion/model.ts";
+import { resolveReviewError, resolveReviewSummary, reviewMessages } from "../client/review/messages.ts";
+import { reviewResultSchema } from "../shared/contracts.ts";
 
 test("parseReviewFindings 正确解析 ```json 审阅结果与严重度归一化", () => {
   const reply = [
@@ -26,6 +29,7 @@ test("parseReviewFindings 正确解析 ```json 审阅结果与严重度归一化
   const parsed = parseReviewFindings(reply);
   assert.equal(parsed.parsedAsStructured, true);
   assert.equal(parsed.summary, "发现 2 处问题");
+  assert.equal(parsed.summaryMessage, undefined);
   assert.equal(parsed.findings.length, 2);
   assert.equal(parsed.findings[0].severity, "high");
   assert.equal(formatFindingLocation(parsed.findings[0]), "src/checkout.ts:84");
@@ -34,6 +38,43 @@ test("parseReviewFindings 正确解析 ```json 审阅结果与严重度归一化
   const fix = formatFixPrompt(parsed.findings);
   assert.ok(fix.includes("[高危] src/checkout.ts:84 — 缺少版本校验"));
   assert.ok(fix.includes("[中危] src/retry.ts:41-45 — 吞掉超时异常"));
+});
+
+test("review cards switch generated status and errors with the host language", () => {
+  let locale = "en";
+  let onLocaleChange = () => {};
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => locale,
+    subscribe: (listener) => {
+      onLocaleChange = listener;
+      return () => {};
+    },
+  });
+  const t = (key, values) => runtime.t(reviewMessages, key, values);
+  try {
+    const payload = reviewResultSchema.parse({
+      status: "error",
+      scope: "uncommitted",
+      branch: null,
+      baseRef: null,
+      fileCount: 1,
+      modelLabel: "Model",
+      mainProvider: "codex",
+      summary: "旧状态",
+      summaryMessage: "timeout",
+      error: "原始诊断 {{value}}",
+    });
+    assert.equal(payload.mainProvider, "codex");
+    assert.equal(resolveReviewSummary(t, payload.summaryMessage, 0), reviewMessages.resources.en.timeout);
+    assert.equal(resolveReviewError(t, payload.errorMessage) ?? payload.error, "原始诊断 {{value}}");
+    locale = "zh-CN";
+    onLocaleChange();
+    assert.equal(resolveReviewSummary(t, payload.summaryMessage, 0), reviewMessages.resources["zh-CN"].timeout);
+    assert.equal(resolveReviewError(t, "timeoutDetail"), reviewMessages.resources["zh-CN"].timeoutDetail);
+    assert.equal(resolveReviewSummary(t, "unrecognized key", 0) ?? payload.summary, "旧状态");
+  } finally {
+    runtime.dispose();
+  }
 });
 
 test("parseReviewFindings 对非 JSON 回复优雅降级且不崩溃", () => {

@@ -1,9 +1,10 @@
 import { defineSettings } from "@getpaseo/plugin";
-import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { useSettings, useTranslation, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { ScrollView, SettingsCard, SettingsSection, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
 import { StyleSheet, Text, View } from "react-native";
 import { z } from "zod";
 import { MatterOrchestrationSettingsSection } from "./matter/settings-section";
+import { prismMessages } from "./messages";
 
 export const preferencesSchema = z.object({
   enableCompanion: z.boolean().default(true),
@@ -41,6 +42,7 @@ export function useCompanionPreferences(): CompanionPreferences {
 export function CompanionSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(preferencesSettings);
   const toast = useToast();
+  const { t } = useTranslation(prismMessages);
   const values = settings.status === "ready" ? settings.values : defaultPreferences;
   const disabled = settings.status !== "ready" || settings.saving;
 
@@ -48,7 +50,7 @@ export function CompanionSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     if (settings.status !== "ready") return;
     const ok = await settings.save({ ...settings.values, ...next }, settings.revision);
     if (!ok) {
-      toast.error(settings.saveError || "保存设置失败，请稍后重试。");
+      toast.error(settings.saveError || t("saveSettingsFailed"));
     }
   }
 
@@ -58,52 +60,52 @@ export function CompanionSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       contentContainerStyle={styles.content}
     >
       <SettingsSection
-        title="功能模块"
+        title={t("modules")}
         info={
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-            按需独立开关各协作模块；左侧栏增强视图与右侧任务看板均可随时切回 Paseo 默认布局。
+            {t("modulesHint")}
           </Text>
         }
       >
         <SettingsCard>
           <SettingsSwitch
-            label="主线分叉旁聊"
-            hint="右侧开启自带主线前情（48K 三段式 + 实时回查工具）的独立支线对话，支持 /side 与 /btw，空旁聊自动清理。"
+            label={t("sideSetting")}
+            hint={t("sideSettingHint")}
             value={values.enableCompanion}
             disabled={disabled}
             onValueChange={(value) => void patch({ enableCompanion: value })}
           />
           <SettingsSwitch
-            label="桌面 / Web 原地划词三钮浮层"
-            hint="在助手回复内拖选文字浮出「引用 / 批注 / 问旁聊」（旁聊内浮出「带回主框 / 批注带回」），按 ⌘C / Esc / 滚动即消失。"
+            label={t("selectionSetting")}
+            hint={t("selectionSettingHint")}
             value={values.enableSelectionBar}
             disabled={disabled || !values.enableCompanion}
             onValueChange={(value) => void patch({ enableSelectionBar: value })}
           />
           <SettingsSwitch
-            label="独立新鲜上下文 AI 代码审阅"
-            hint="输入框上方展示「AI 审阅」胶囊，支持未提交/全分支与跨模型交叉审阅，结果直接内联到主聊天流。"
+            label={t("reviewSetting")}
+            hint={t("reviewSettingHint")}
             value={values.enableAiReview}
             disabled={disabled}
             onValueChange={(value) => void patch({ enableAiReview: value })}
           />
           <SettingsSwitch
-            label="对话内可视化卡片（Visual Replies）"
-            hint="渲染 Agent 通过 render_visual 工具或 /visual 生成的自适应主题交互 HTML / 图表卡片，支持弹窗放大。"
+            label={t("visualSetting")}
+            hint={t("visualSettingHint")}
             value={values.enableVisualReplies}
             disabled={disabled}
             onValueChange={(value) => void patch({ enableVisualReplies: value })}
           />
           <SettingsSwitch
-            label="任务看板与多子智能体总控（一级开关）"
-            hint="输入框上方显示「任务看板」五态流光胶囊，右侧 Explorer 提供高密度任务看板、L2 权限冒泡与原生归档联动（自动隔离旁聊与审阅员）。"
+            label={t("boardSetting")}
+            hint={t("boardSettingHint")}
             value={values.enableMatterBoard}
             disabled={disabled}
             onValueChange={(value) => void patch({ enableMatterBoard: value })}
           />
           <SettingsSwitch
-            label="对话底部活跃子智能体树"
-            hint="存在并行子智能体运行时，在主输入框正上方展开实时子任务进度树与耗时（空闲自动 0px 隐身，支持一键隐藏/停止）。"
+            label={t("treeSetting")}
+            hint={t("treeSettingHint")}
             value={values.enableSubagentTree}
             disabled={disabled || !values.enableMatterBoard}
             onValueChange={(value) => void patch({ enableSubagentTree: value })}
@@ -117,7 +119,7 @@ export function CompanionSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
       {settings.status === "error" && (
         <View style={styles.errorBox}>
-          <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>读取设置失败：{settings.error}</Text>
+          <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{t("readSettingsFailed", { error: settings.error })}</Text>
         </View>
       )}
     </ScrollView>

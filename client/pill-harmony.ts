@@ -172,10 +172,10 @@ function sampleMarkAccentColor(
 }
 
 function inferStatusAccentFromText(text: string): string | null {
-  if (/审批|等待输入|permission|needs input/i.test(text)) return "#d97706";
+  if (/审批|等待输入|permission|approval|needs input/i.test(text)) return "#d97706";
   if (/出错|失败|error|failed/i.test(text)) return "#dc2626";
   if (/运行中|running|working/i.test(text)) return "#2563eb";
-  if (/新回复|完成|attention|ready/i.test(text)) return "#16a34a";
+  if (/新回复|完成|attention|ready|new repl(?:y|ies)/i.test(text)) return "#16a34a";
   return null;
 }
 

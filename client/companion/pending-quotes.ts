@@ -34,6 +34,7 @@ export function addPendingQuote(agentId: string, input: PendingQuoteInput): Pend
     quote,
     note,
     sourceLabel,
+    sourceKind: input.sourceKind,
     createdAt: Date.now(),
   };
   const current = store.get(agentId) ?? EMPTY_QUOTES;

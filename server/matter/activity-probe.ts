@@ -1,7 +1,13 @@
-import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoApi } from "../paseo-types.ts";
+import type { MatterGeneratedMessage } from "../../shared/matter-contracts";
+
+export interface LiveActivity {
+  readonly text: string;
+  readonly message?: MatterGeneratedMessage;
+}
 
 export interface ProbedActivity {
-  readonly text: string;
+  readonly activity: LiveActivity | null;
   readonly fetchedAt: number;
 }
 
@@ -10,7 +16,7 @@ const MAX_CONCURRENT_PROBES = 4;
 
 function collapseLine(raw: string, maxChars = 96): string {
   const oneLine = raw
-    .replace(/```[\s\S]*?```/g, "[代码块]")
+    .replace(/```[\s\S]*?```/g, "…")
     .replace(/\s+/g, " ")
     .trim();
   if (!oneLine) return "";
@@ -18,7 +24,7 @@ function collapseLine(raw: string, maxChars = 96): string {
   return chars.length <= maxChars ? oneLine : `${chars.slice(0, maxChars - 1).join("")}…`;
 }
 
-function summarizeToolCall(item: Record<string, unknown>): string | null {
+function summarizeToolCall(item: Record<string, unknown>): LiveActivity {
   const name =
     (typeof item.name === "string" && item.name.trim()) ||
     (typeof item.toolName === "string" && item.toolName.trim()) ||
@@ -31,22 +37,30 @@ function summarizeToolCall(item: Record<string, unknown>): string | null {
 
   if (input) {
     if (typeof input.command === "string" && input.command.trim()) {
-      return `运行 ${collapseLine(input.command, 78)}`;
+      const command = collapseLine(input.command, 78);
+      return { text: `运行 ${command}`, message: { key: "activityRun", values: { command } } };
     }
     if (typeof input.path === "string" && input.path.trim()) {
       const shortPath = input.path.split("/").slice(-2).join("/");
-      const verb = /edit|write/i.test(name) ? "编辑" : /read/i.test(name) ? "读取" : name;
-      return `${verb} ${shortPath}`;
+      if (/edit|write/i.test(name)) {
+        return { text: `编辑 ${shortPath}`, message: { key: "activityEdit", values: { path: shortPath } } };
+      }
+      if (/read/i.test(name)) {
+        return { text: `读取 ${shortPath}`, message: { key: "activityRead", values: { path: shortPath } } };
+      }
+      return { text: `${name} ${shortPath}`, message: { key: "activityFile", values: { tool: name, path: shortPath } } };
     }
     if (typeof input.query === "string" && input.query.trim()) {
-      return `搜索 ${collapseLine(input.query, 68)}`;
+      const query = collapseLine(input.query, 68);
+      return { text: `搜索 ${query}`, message: { key: "activitySearch", values: { query } } };
     }
     if (typeof input.prompt === "string" && input.prompt.trim()) {
-      return `派发 ${collapseLine(input.prompt, 68)}`;
+      const prompt = collapseLine(input.prompt, 68);
+      return { text: `派发 ${prompt}`, message: { key: "activityDelegate", values: { prompt } } };
     }
   }
 
-  return `执行 ${name}`;
+  return { text: `执行 ${name}`, message: { key: "activityTool", values: { tool: name } } };
 }
 
 /**
@@ -55,18 +69,17 @@ function summarizeToolCall(item: Record<string, unknown>): string | null {
  */
 export function extractLiveActivityFromEntries(
   entries: readonly { item?: Record<string, unknown> }[],
-): string | null {
+): LiveActivity | null {
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const item = entries[i]?.item;
     if (!item || typeof item !== "object") continue;
     const type = item.type;
     if (type === "tool_call") {
-      const summary = summarizeToolCall(item);
-      if (summary) return summary;
+      return summarizeToolCall(item);
     }
     if (type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
       const line = collapseLine(item.text, 92);
-      if (line) return line;
+      if (line) return { text: line };
     }
   }
   return null;
@@ -105,7 +118,7 @@ export function extractCompletionConclusion(
         .filter((l) => l.length > 0);
       const joinedHeadline =
         meaningfulLines.length >= 2 && meaningfulLines[0].length <= 12
-          ? `${meaningfulLines[0]}：${meaningfulLines[1]}`
+          ? `${meaningfulLines[0]}: ${meaningfulLines[1]}`
           : meaningfulLines[0] ?? cleanMarkdownInline(raw);
       const headline = collapseLine(joinedHeadline, 120).replace(/[:：]\s*$/, "").trim();
       const chars = Array.from(raw);
@@ -132,7 +145,7 @@ export class RunningActivityProbe {
     workspaceId: string,
     agents: readonly PaseoAgent[],
     nowMs = Date.now(),
-  ): Promise<ReadonlyMap<string, string>> {
+  ): Promise<ReadonlyMap<string, LiveActivity>> {
     const running = agents.filter((a) => a.status === "running" || a.status === "initializing");
     const activeIds = new Set(running.map((a) => a.id));
 
@@ -170,23 +183,19 @@ export class RunningActivityProbe {
               projection: "projected",
               limit: 4,
             });
-            const text = res.error ? null : extractLiveActivityFromEntries(res.entries as any);
-            if (text) {
-              cache.set(agent.id, { text, fetchedAt: nowMs });
-            } else {
-              cache.set(agent.id, { text: "", fetchedAt: nowMs });
-            }
+            const activity = res.error ? null : extractLiveActivityFromEntries(res.entries as any);
+            cache.set(agent.id, { activity, fetchedAt: nowMs });
           } catch {
-            cache.set(agent.id, { text: "", fetchedAt: nowMs });
+            cache.set(agent.id, { activity: null, fetchedAt: nowMs });
           }
         }),
       );
     }
 
-    const out = new Map<string, string>();
+    const out = new Map<string, LiveActivity>();
     for (const agent of running) {
-      const text = cache.get(agent.id)?.text;
-      if (text) out.set(agent.id, text);
+      const activity = cache.get(agent.id)?.activity;
+      if (activity) out.set(agent.id, activity);
     }
     return out;
   }

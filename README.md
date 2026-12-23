@@ -4,6 +4,8 @@ A unified interaction & multi-agent orchestration plugin for **Paseo (`>= 0.22.1
 
 Prism brings forked side chats, desktop inline quote & annotate, independent cross-model AI code review, theme-aware visual cards, an optional aurora status sidebar, and a high-density multi-subagent task board into one cohesive, modular Paseo plugin.
 
+Prism's interface follows **Settings → Language** in Paseo, with English and Simplified Chinese. Switching languages updates the interface without reloading the plugin. Existing messages, user content, and agent output are not translated.
+
 ## Features
 
 1. **Forked Side Chats (`/side`, `/btw`, `Mod+Alt+A`)** — 48K three-part parent context injection + `read_parent_history` / `get_parent_latest_updates` tools, opened in Paseo's native Explorer pane with `background: true` (zero pollution to native subagent counts).
@@ -22,7 +24,7 @@ paseo plugin add <owner>/paseo-prism
 
 ### From GitHub / Git
 ```bash
-paseo plugin install git:<owner>/paseo-prism
+paseo plugin install git:lingtong752/paseo-prism --ref v1.0.1
 ```
 
 ### From a Local Directory / Archive
@@ -32,7 +34,10 @@ paseo plugin install /path/to/paseo-prism
 
 ## Development & Verification
 
+Install the development dependencies from the `package.json` in this directory. They are not needed to install Prism in Paseo.
+
 ```bash
+npm install --ignore-scripts
 npm run typecheck
 npm test
 ```

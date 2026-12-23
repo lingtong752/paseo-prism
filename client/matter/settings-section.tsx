@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { useRpc, useSettings } from "@getpaseo/plugin/client";
+import { useRpc, useSettings, useTranslation } from "@getpaseo/plugin/client";
 import { Loading, SettingsCard, SettingsSection, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
@@ -19,6 +19,8 @@ import {
   type RoleAgentConfig,
 } from "../../shared/matter-settings";
 import { CompactButton, captionStyle, headingStyle, type Theme } from "../ui-kit";
+import { formatMatterActionFailure } from "./generated-message";
+import { matterMessages } from "./messages";
 
 const CONCURRENCY_OPTIONS = [0, 2, 4, 6, 8] as const;
 const INITIAL_VISIBLE_MODELS = 8;
@@ -55,6 +57,7 @@ function RoleConfigRow({
   theme: Theme;
   onChange(next: RoleAgentConfig): void;
 }) {
+  const { t } = useTranslation(matterMessages);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [selectedProv, setSelectedProv] = useState<string | null>(config.provider);
   const [models, setModels] = useState<readonly ProviderModelOption[]>([]);
@@ -89,7 +92,7 @@ function RoleConfigRow({
       .catch((err: unknown) => {
         if (!cancelled) {
           setDetailsLoading(false);
-          setDetailsError(err instanceof Error && err.message ? err.message : "加载模型与模式列表失败。");
+          setDetailsError(err instanceof Error ? err.message : "");
         }
       });
     return () => {
@@ -105,9 +108,9 @@ function RoleConfigRow({
 
   const summaryParts =
     config.strategy !== "custom"
-      ? ["继承调用方"]
+      ? [t("inherit")]
       : [
-          config.provider && config.model ? `${config.provider}/${config.model}` : config.provider || "选择模型…",
+          config.provider && config.model ? `${config.provider}/${config.model}` : config.provider || t("selectModel"),
           config.modeId || null,
           config.thinkingOptionId || null,
         ].filter(Boolean);
@@ -131,7 +134,7 @@ function RoleConfigRow({
         </View>
         <View style={styles.roleBtns}>
           <CompactButton
-            label="继承调用方"
+            label={t("inherit")}
             active={config.strategy === "inherit"}
             disabled={disabled}
             theme={theme}
@@ -149,7 +152,7 @@ function RoleConfigRow({
             }}
           />
           <CompactButton
-            label={config.strategy === "custom" ? selectedLabel : "自定义模型"}
+            label={config.strategy === "custom" ? selectedLabel : t("customModel")}
             active={config.strategy === "custom"}
             disabled={disabled}
             theme={theme}
@@ -164,15 +167,15 @@ function RoleConfigRow({
           {providersLoading && providers.length === 0 ? (
             <View style={styles.inlineStateRow}>
               <Loading />
-              <Text style={captionStyle(theme)}>正在读取可用 Provider…</Text>
+              <Text style={captionStyle(theme)}>{t("loadingProviders")}</Text>
             </View>
-          ) : providersError && providers.length === 0 ? (
+          ) : providersError !== null && providers.length === 0 ? (
             <View style={styles.inlineStateRow}>
               <Text style={[captionStyle(theme), { color: theme.colors.statusDanger, flex: 1 }]}>
-                {providersError}
+                {providersError || t("providerError")}
               </Text>
               <CompactButton
-                label="重试"
+                label={t("retry")}
                 theme={theme}
                 compact={compact}
                 onPress={onRetryProviders}
@@ -181,10 +184,10 @@ function RoleConfigRow({
           ) : providers.length === 0 ? (
             <View style={styles.inlineStateRow}>
               <Text style={[captionStyle(theme), { flex: 1 }]}>
-                未发现可用主机 Provider，请确认主机在线。
+                {t("noProviders")}
               </Text>
               <CompactButton
-                label="重试"
+                label={t("retry")}
                 theme={theme}
                 compact={compact}
                 onPress={onRetryProviders}
@@ -208,15 +211,15 @@ function RoleConfigRow({
               {detailsLoading ? (
                 <View style={styles.inlineStateRow}>
                   <Loading />
-                  <Text style={captionStyle(theme)}>正在加载 {selectedProv} 模型列表…</Text>
+                  <Text style={captionStyle(theme)}>{t("loadingModels", { provider: effectiveTargetProv ?? "" })}</Text>
                 </View>
-              ) : detailsError ? (
+              ) : detailsError !== null ? (
                 <View style={styles.inlineStateRow}>
                   <Text style={[captionStyle(theme), { color: theme.colors.statusDanger, flex: 1 }]}>
-                    {detailsError}
+                    {detailsError || t("modelError")}
                   </Text>
                   <CompactButton
-                    label="重试"
+                    label={t("retry")}
                     theme={theme}
                     compact={compact}
                     onPress={() => setDetailsRetrySeq((v) => v + 1)}
@@ -270,8 +273,8 @@ function RoleConfigRow({
                       <CompactButton
                         label={
                           showAllModels
-                            ? "收起模型列表"
-                            : `展开全部（共 ${models.length} 个模型）`
+                            ? t("collapseModels")
+                            : t("expandModels", { count: models.length })
                         }
                         theme={theme}
                         compact={compact}
@@ -285,11 +288,11 @@ function RoleConfigRow({
               {modes.length > 0 ? (
                 <View style={{ gap: 4 }}>
                   <Text style={captionStyle(theme)}>
-                    执行模式（modeId）{!hasValidModel ? " · 请先选择具体模型" : ""}
+                    {hasValidModel ? t("executionMode") : t("selectModelFirst", { label: t("executionMode") })}
                   </Text>
                   <View style={styles.modelGrid}>
                     <CompactButton
-                      label="默认"
+                      label={t("defaultOption")}
                       active={!config.modeId}
                       disabled={!hasValidModel}
                       theme={theme}
@@ -317,11 +320,11 @@ function RoleConfigRow({
               {thinkingOptions.length > 0 ? (
                 <View style={{ gap: 4 }}>
                   <Text style={captionStyle(theme)}>
-                    思考深度（thinking）{!hasValidModel ? " · 请先选择具体模型" : ""}
+                    {hasValidModel ? t("reasoningDepth") : t("selectModelFirst", { label: t("reasoningDepth") })}
                   </Text>
                   <View style={styles.modelGrid}>
                     <CompactButton
-                      label="默认"
+                      label={t("defaultOption")}
                       active={!config.thinkingOptionId}
                       disabled={!hasValidModel}
                       theme={theme}
@@ -365,6 +368,7 @@ export function MatterOrchestrationSettingsSection({
   theme: Theme;
   compact: boolean;
 }) {
+  const { locale, t } = useTranslation(matterMessages);
   const settings = useSettings(matterOrchestrationSettings);
   const fetchProviderOptions = useRpc(boardListProviderOptionsRpc);
   const fetchSkillStatus = useRpc(boardSkillStatusRpc);
@@ -396,16 +400,20 @@ export function MatterOrchestrationSettingsSection({
     setSkillBusy(true);
     try {
       const res = await installSkill({ mode: "install" });
+      if ("issue" in res) {
+        toast.error(formatMatterActionFailure(res, "skill", t));
+        return;
+      }
       if (Array.isArray(res?.targets)) setSkillTargets(res.targets);
       const changed = (res?.installedCount ?? 0) + (res?.updatedCount ?? 0);
       toast.show(
         changed > 0
-          ? `已安装/更新 matter-board Skill（${changed} 个目标目录）`
-          : "本机 matter-board Skill 已是最新（同名自建目录已自动跳过）",
+          ? t("skillChanged", { count: changed })
+          : t("skillCurrent"),
         { variant: "success" },
       );
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "同步 Skill 失败。");
+      toast.error((err instanceof Error && err.message) || t("skillSyncError"));
     } finally {
       setSkillBusy(false);
     }
@@ -432,7 +440,7 @@ export function MatterOrchestrationSettingsSection({
       .catch((err: unknown) => {
         if (!cancelled) {
           setProvidersLoading(false);
-          setProvidersError(err instanceof Error && err.message ? err.message : "读取主机 Provider 失败。");
+          setProvidersError(err instanceof Error ? err.message : "");
         }
       });
     return () => {
@@ -457,23 +465,23 @@ export function MatterOrchestrationSettingsSection({
     const merged = normalizeOrchestrationSettings({ ...values, ...next });
     const ok = await settings.save(merged, settings.revision);
     if (!ok) {
-      toast.error(settings.saveError || "保存编排配置失败。");
+      toast.error(settings.saveError || t("saveError"));
     }
   }
 
   return (
     <SettingsSection
-      title="任务看板 · L1 / L2 主机编排"
+      title={t("orchestrationSettings")}
       info={
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-          配套 matter-board Skill 随插件启动自动静默同步；智能分流默认开启（小事主会话直做，大事/多任务自动派发可见子智能体），可随时一键关闭。
+          {t("orchestrationIntro")}
         </Text>
       }
     >
       <SettingsCard>
         <SettingsSwitch
-          label="启用智能分流与子代理编排工具（默认开启）"
-          hint="向主会话注入「小事直做、复杂/并行任务自动派可见子代理」调度规则及 matter_get_config / matter_update / matter_clear_attention 工具（旁聊与审阅员自动免疫）。"
+          label={t("orchestrationToggle")}
+          hint={t("orchestrationHint")}
           value={values.enableOrchestration}
           disabled={disabled}
           onValueChange={(value) => void patch({ enableOrchestration: value })}
@@ -481,8 +489,8 @@ export function MatterOrchestrationSettingsSection({
 
         <View style={orchestrationOff ? styles.dimmedSection : undefined}>
           <RoleConfigRow
-            title="L1 事项负责人默认模型"
-            hint="由 L0 拉起事项主会话（matter.role=lead）时的推荐模型、模式与思考深度"
+            title={t("leadModel")}
+            hint={t("leadModelHint")}
             config={values.l1}
             providers={providers}
             providersLoading={providersLoading}
@@ -496,8 +504,8 @@ export function MatterOrchestrationSettingsSection({
           />
 
           <RoleConfigRow
-            title="L2 执行子代理默认模型"
-            hint="由 L1 并行派发子任务（matter.role=worker）时的推荐模型、模式与思考深度"
+            title={t("workerModel")}
+            hint={t("workerModelHint")}
             config={values.l2}
             providers={providers}
             providersLoading={providersLoading}
@@ -512,14 +520,14 @@ export function MatterOrchestrationSettingsSection({
 
           <View style={[styles.concurrencyRow, { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.border }]}>
             <View style={styles.roleText}>
-              <Text style={headingStyle(theme)}>单个 L1 下属 L2 最大并发数</Text>
-              <Text style={captionStyle(theme)}>设为「不限」或按机器资源限制每批并发子智能体数</Text>
+              <Text style={headingStyle(theme)}>{t("concurrency")}</Text>
+              <Text style={captionStyle(theme)}>{t("concurrencyHint")}</Text>
             </View>
             <View style={styles.roleBtns}>
               {CONCURRENCY_OPTIONS.map((num) => (
                 <CompactButton
                   key={num}
-                  label={num === 0 ? "不限" : String(num)}
+                  label={num === 0 ? t("unlimited") : new Intl.NumberFormat(locale).format(num)}
                   active={values.maxL2Concurrency === num}
                   disabled={disabled || orchestrationOff}
                   theme={theme}
@@ -532,21 +540,21 @@ export function MatterOrchestrationSettingsSection({
 
           <View style={styles.concurrencyRow}>
             <View style={styles.roleText}>
-              <Text style={headingStyle(theme)}>配套协作 Skill（matter-board）</Text>
+              <Text style={headingStyle(theme)}>{t("skillTitle")}</Text>
               <Text style={captionStyle(theme)}>
                 {skillTargets.some((t) => t.state === "current")
-                  ? "已安装至本机 Skill 目录（启动时会自动刷新插件自有副本；用户同名自建目录永不覆盖）。"
-                  : "可选：经你点击确认后，将内置 matter-board Skill 复制到 ~/.agents/skills 等本机目录（绝不覆盖已有自建文件）。"}
+                  ? t("skillInstalled")
+                  : t("skillNotInstalled")}
               </Text>
             </View>
             <View style={styles.roleBtns}>
               <CompactButton
                 label={
                   skillBusy
-                    ? "同步中…"
+                    ? t("skillSyncing")
                     : skillTargets.some((t) => t.state === "current" || t.state === "outdated")
-                      ? "更新本机 Skill"
-                      : "确认安装 Skill 到本机"
+                      ? t("skillUpdate")
+                      : t("skillInstall")
                 }
                 disabled={skillBusy}
                 theme={theme}

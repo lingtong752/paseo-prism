@@ -1,67 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { HtmlFrame, Icon, Modal, type HtmlFrameHandle } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { visualMessages } from "./messages";
 import { buildThemeVars, wrapThemedVisualHtml } from "./theme-doc";
 import { companionIcons } from "../icons";
 import { CompactButton, captionStyle, headingStyle } from "../ui-kit";
 import type { VisualReplyPayload } from "../../shared/contracts";
 
-export const sampleVisualHtml = `
-<div style="display:flex;flex-direction:column;gap:12px;">
-  <div style="display:flex;justify-content:space-between;align-items:center;">
-    <span style="font-size:12px;color:var(--paseo-muted);">结账链路压测 P99 延迟对比（点击按钮可切换指标）</span>
-    <div style="display:flex;gap:6px;">
-      <button id="btn-p99" style="padding:4px 10px;border-radius:6px;border:1px solid var(--paseo-accent);background:var(--paseo-accent);color:var(--paseo-accent-fg);font-size:12px;cursor:pointer;">P99 延迟</button>
-      <button id="btn-err" style="padding:4px 10px;border-radius:6px;border:1px solid var(--paseo-border);background:var(--paseo-surface);color:var(--paseo-text);font-size:12px;cursor:pointer;">报错率</button>
-    </div>
-  </div>
-  <div id="bars" style="display:flex;flex-direction:column;gap:8px;"></div>
-  <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">
-    <div style="padding:8px 10px;border:1px solid var(--paseo-border);border-radius:8px;background:var(--paseo-surface);">
-      <div style="font-size:16px;font-weight:700;color:var(--paseo-success);">-60.4%</div>
-      <div style="font-size:11px;color:var(--paseo-muted);">核心接口延迟降幅</div>
-    </div>
-    <div style="padding:8px 10px;border:1px solid var(--paseo-border);border-radius:8px;background:var(--paseo-surface);">
-      <div style="font-size:16px;font-weight:700;color:var(--paseo-accent);">0.01%</div>
-      <div style="font-size:11px;color:var(--paseo-muted);">并发冲突报错率</div>
-    </div>
-    <div style="padding:8px 10px;border:1px solid var(--paseo-border);border-radius:8px;background:var(--paseo-surface);">
-      <div style="font-size:16px;font-weight:700;color:var(--paseo-text);">3.2×</div>
-      <div style="font-size:11px;color:var(--paseo-muted);">吞吐量提升</div>
-    </div>
-  </div>
-</div>
-<script>
-var datasets = {
-  p99: [
-    { label: "Checkout 旧版", value: "240 ms", pct: 80, color: "var(--paseo-danger)" },
-    { label: "Checkout 新版", value: "95 ms", pct: 32, color: "var(--paseo-success)" },
-    { label: "Payment 回调", value: "68 ms", pct: 23, color: "var(--paseo-accent)" }
-  ],
-  err: [
-    { label: "Checkout 旧版", value: "1.42%", pct: 72, color: "var(--paseo-danger)" },
-    { label: "Checkout 新版", value: "0.01%", pct: 4, color: "var(--paseo-success)" },
-    { label: "Payment 回调", value: "0.02%", pct: 6, color: "var(--paseo-accent)" }
-  ]
-};
-function render(mode) {
-  var host = document.getElementById("bars");
-  host.innerHTML = datasets[mode].map(function (row) {
-    return '<div style="display:flex;align-items:center;gap:10px;font-size:12px;">'
-      + '<span style="width:94px;color:var(--paseo-text);">' + row.label + '</span>'
-      + '<div style="flex:1;height:18px;border-radius:5px;background:var(--paseo-surface-2);overflow:hidden;">'
-      + '<div style="height:100%;width:' + row.pct + '%;background:' + row.color + ';border-radius:5px;"></div></div>'
-      + '<span style="width:58px;text-align:right;font-weight:600;color:var(--paseo-text);">' + row.value + '</span></div>';
-  }).join("");
-}
-render("p99");
-document.getElementById("btn-p99").onclick = function () { render("p99"); };
-document.getElementById("btn-err").onclick = function () { render("err"); };
-</script>
-`;
+export { createVisualDemo } from "./demo";
 
 export function VisualReplyCard({ item, theme, layout }: PluginTimelineItemProps<VisualReplyPayload>) {
+  const { t } = useTranslation(visualMessages);
   const frameRef = useRef<HtmlFrameHandle>(null);
   const modalFrameRef = useRef<HtmlFrameHandle>(null);
   const [collapsed, setCollapsed] = useState(false);
@@ -112,7 +62,8 @@ export function VisualReplyCard({ item, theme, layout }: PluginTimelineItemProps
       <View style={[styles.header, { borderBottomColor: collapsed ? "transparent" : theme.colors.border }]}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`${item.data.title}，${collapsed ? "展开" : "折叠"}`}
+          accessibilityLabel={t(collapsed ? "card.expandNamed" : "card.collapseNamed", { title: item.data.title })}
+          accessibilityState={{ expanded: !collapsed }}
           onPress={() => setCollapsed((prev) => !prev)}
           style={styles.headerMain}
         >
@@ -131,7 +82,7 @@ export function VisualReplyCard({ item, theme, layout }: PluginTimelineItemProps
         {canRenderFrame ? (
           <CompactButton
             icon={companionIcons.expand}
-            accessibilityLabel="放大查看可视化卡片"
+            accessibilityLabel={t("card.fullscreen")}
             theme={theme}
             compact={layout.compact}
             onPress={() => setExpandedOpen(true)}
@@ -140,10 +91,11 @@ export function VisualReplyCard({ item, theme, layout }: PluginTimelineItemProps
         ) : null}
         <Pressable
           accessibilityRole="button"
+          accessibilityState={{ expanded: !collapsed }}
           onPress={() => setCollapsed((prev) => !prev)}
           style={styles.collapseBtn}
         >
-          <Text style={captionStyle(theme)}>{collapsed ? "展开" : "收起"}</Text>
+          <Text style={captionStyle(theme)}>{t(collapsed ? "card.expand" : "card.collapse")}</Text>
           <Icon
             icon={collapsed ? companionIcons.chevronDown : companionIcons.chevronUp}
             size={14}
@@ -173,14 +125,14 @@ export function VisualReplyCard({ item, theme, layout }: PluginTimelineItemProps
               testID="paseo-visual-html-frame"
             />
             {frameError ? (
-              <Text style={[styles.errorText, { color: theme.colors.statusWarning }]}>
-                可视化脚本提示：{frameError}
+              <Text accessibilityLiveRegion="polite" style={[styles.errorText, { color: theme.colors.statusWarning }]}>
+                {t("card.frameError", { message: frameError })}
               </Text>
             ) : null}
           </View>
         ) : (
           <View style={styles.fallback}>
-            <Text style={captionStyle(theme)}>当前客户端版本暂不支持 HtmlFrame 内联可视化渲染。</Text>
+            <Text style={captionStyle(theme)}>{t("card.unavailable")}</Text>
           </View>
         )
       ) : null}

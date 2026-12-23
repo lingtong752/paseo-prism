@@ -9,14 +9,22 @@ import { createSharedBoardRegistry } from "./model";
 
 export type SharedBoardStatus = "loading" | "ready" | "error";
 
+type SharedBoardError = string | {
+  key: "subscriptionFailed" | "subscriptionClosed" | "syncTimeout" | "syncFailed";
+};
+
 interface BucketRuntimeState {
   status: SharedBoardStatus;
-  error: string | null;
+  error: SharedBoardError | null;
   retryToken: number;
   listeners: Set<() => void>;
 }
 
 const INITIAL_SYNC_TIMEOUT_MS = 8_000;
+const SUBSCRIPTION_FAILED = { key: "subscriptionFailed" } as const;
+const SUBSCRIPTION_CLOSED = { key: "subscriptionClosed" } as const;
+const SYNC_TIMEOUT = { key: "syncTimeout" } as const;
+const SYNC_FAILED = { key: "syncFailed" } as const;
 
 const sharedRegistry = createSharedBoardRegistry<WorkspaceBoardSnapshot>();
 const runtimeBuckets = new Map<string, BucketRuntimeState>();
@@ -86,12 +94,12 @@ function SharedSubscriptionDriver({
     if (subState.status === "error") {
       updateRuntime(bucketKey, {
         status: "error",
-        error: subState.error?.message || "工作区事项订阅连接失败，请确认主机在线后重试。",
+        error: subState.error?.message || SUBSCRIPTION_FAILED,
       });
     } else if (subState.status === "closed" && !sharedRegistry.getSnapshot(bucketKey)) {
       updateRuntime(bucketKey, {
         status: "error",
-        error: "工作区事项订阅已断开，请点击重新同步。",
+        error: SUBSCRIPTION_CLOSED,
       });
     }
   }, [bucketKey, subState]);
@@ -109,7 +117,7 @@ function SharedSubscriptionDriver({
       if (!sharedRegistry.getSnapshot(bucketKey)) {
         updateRuntime(bucketKey, {
           status: "error",
-          error: "同步工作区事项超时（主机可能离线或响应缓慢），请点击重新同步。",
+          error: SYNC_TIMEOUT,
         });
       }
     }, INITIAL_SYNC_TIMEOUT_MS);
@@ -127,7 +135,7 @@ function SharedSubscriptionDriver({
           clearTimeout(timeout);
           updateRuntime(bucketKey, {
             status: "error",
-            error: err instanceof Error && err.message ? err.message : "获取工作区事项失败，请检查主机连接。",
+            error: err instanceof Error && err.message ? err.message : SYNC_FAILED,
           });
         }
       });
@@ -152,7 +160,7 @@ export function useSharedWorkspaceBoard(
 ): {
   snapshot: WorkspaceBoardSnapshot | null;
   status: SharedBoardStatus;
-  error: string | null;
+  error: SharedBoardError | null;
   retry: () => void;
   driver: ReactNode;
 } {

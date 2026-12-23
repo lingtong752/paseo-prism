@@ -107,12 +107,12 @@ export function formatRelativeTimeZh(input: string | number | Date | null | unde
 export function asideDisplayTitle(agent: {
   title: string | null;
   metadata?: Readonly<Record<string, unknown>>;
-}): string {
+}, fallback = "新旁聊"): string {
   const title = agent.title?.trim();
   if (title && !isGenericAsideTitle(title)) return title;
   const custom = agent.metadata?.[asideTitleKey];
   if (typeof custom === "string" && custom.trim()) return custom.trim();
-  return "新旁聊";
+  return fallback;
 }
 
 export function relatedGroup(agent: RelatedAgentLike, hostId: string, parentId: string) {

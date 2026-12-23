@@ -1,6 +1,5 @@
-import { defineAttachmentSource, defineRpc } from "@getpaseo/plugin";
+import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { companionIcons } from "./icons.ts";
 
 export const visualReplyKind = "visual-reply";
 export const visualReplyVersion = 1;
@@ -19,6 +18,7 @@ export const forkQuoteKey = "paseo-companion.fork-quote";
 
 export const sideChatSourceKey = "paseo-companion.source-agent";
 export const legacySideChatSourceKey = "conversation-companion.source-agent";
+export const sideChatLocaleKey = "paseo-companion.side-chat-locale";
 export const reviewSourceKey = "paseo-companion.review-source-agent";
 
 export const visualReplySchema = z.object({
@@ -49,10 +49,13 @@ export const reviewResultSchema = z.object({
   baseRef: z.string().nullable(),
   fileCount: z.number().int().nonnegative(),
   modelLabel: z.string().min(1),
+  mainProvider: z.string().optional(),
   reviewerAgentId: z.string().optional(),
   summary: z.string().default(""),
+  summaryMessage: z.string().optional(),
   findings: z.array(reviewFindingWireSchema).default([]),
   error: z.string().optional(),
+  errorMessage: z.string().optional(),
 });
 
 export type ReviewResultPayload = z.output<typeof reviewResultSchema>;
@@ -83,6 +86,7 @@ export const workspaceDiffRpc = defineRpc({
     baseRef: z.string().nullable(),
     scope: reviewDiffScopeSchema,
     isGitRepo: z.boolean(),
+    workspaceMissing: z.boolean().optional(),
     stat: z.string(),
     diff: z.string(),
     fileCount: z.number().int().nonnegative(),
@@ -135,13 +139,4 @@ export const citeSearchRpc = defineRpc({
   output: z.object({
     items: z.array(attachmentItemSchema),
   }),
-});
-
-export const citeAttachmentSource = defineAttachmentSource({
-  id: citeSourceId,
-  title: "划词引用与批注",
-  icon: companionIcons.quote,
-  pickerTitle: "引用会话回复片段",
-  searchPlaceholder: "输入关键词搜索最近助手回复…",
-  search: citeSearchRpc,
 });

@@ -5,6 +5,19 @@ import {
   formatParentUpdatesSince,
   searchParentHistoryEntries,
 } from "../server/fork-context.ts";
+import { isGenericAsideTitle } from "../shared/aside-title.ts";
+
+test("new English side chats get English instructions without rewriting parent content", () => {
+  const entries = [{ seq: 1, item: { type: "assistant_message", text: "Please keep 此部分 unchanged." } }];
+  const { systemPrompt } = buildThreePartForkContext(entries, { locale: "en", quote: "用户引用" });
+  assert.match(systemPrompt, /Text selected by the user/);
+  assert.match(systemPrompt, /Please keep 此部分 unchanged\./);
+  assert.match(systemPrompt, /> 用户引用/);
+  assert.match(searchParentHistoryEntries(entries, { query: "missing", locale: "en" }), /^No matching entries/);
+  assert.match(formatParentUpdatesSince(entries, 1, undefined, "en"), /^No parent conversation updates/);
+  assert.equal(isGenericAsideTitle("Side chat 2"), true);
+  assert.equal(isGenericAsideTitle("Side chat about checkout"), false);
+});
 
 test("短中会话 100% 全量无损注入，且严格按 forkUpToSeq 截断不混入后续轮次", () => {
   const entries = [

@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
+import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
+import { formatMatterActionFailure, translateMatterGeneratedMessage } from "../client/matter/generated-message.ts";
+import { matterMessages } from "../client/matter/messages.ts";
 import {
   createRunStartTracker,
   createSharedBoardRegistry,
-  formatElapsedZh,
+  formatElapsed,
   formatMatterPillPresentation,
   formatMatterProgress,
   mapMatterCardToLiveStatus,
@@ -28,6 +32,25 @@ import {
   matterOrchestrationSettings,
   normalizeOrchestrationSettings,
 } from "../shared/matter-settings.ts";
+
+function translateMatter(locale) {
+  const runtime = new PluginTranslationRuntime({ getLocale: () => locale, subscribe: () => () => {} });
+  return (key, values) => runtime.t(matterMessages, key, values);
+}
+
+const zhT = translateMatter("zh-CN");
+const enT = translateMatter("en");
+const formatChinesePill = (snapshot, counts, options) => formatMatterPillPresentation(snapshot, counts, options, zhT);
+
+test("the clean plugin archive only uses host SDK types, not the transitive client package", () => {
+  const root = new URL("../", import.meta.url);
+  const paths = ["index.server.ts", ...readdirSync(new URL("server/", root), { recursive: true })
+    .filter((path) => path.endsWith(".ts"))
+    .map((path) => `server/${path}`)];
+  for (const path of paths) {
+    assert.doesNotMatch(readFileSync(new URL(path, root), "utf8"), /["']@getpaseo\/client(?:\/[^"']*)?["']/, path);
+  }
+});
 
 function makeCard(overrides = {}) {
   return {
@@ -88,26 +111,26 @@ function makeSnapshot(matters) {
 }
 
 test("formatMatterPillPresentation 严格按 待审批 > 出错 > 运行中 > 新回复 > 空闲 输出「任务看板」胶囊五态", () => {
-  assert.deepEqual(formatMatterPillPresentation(null).label, "任务看板");
-  assert.equal(formatMatterPillPresentation(makeSnapshot([makeCard()])).label, "任务看板 · 1");
+  assert.equal(formatChinesePill(null).label, "任务看板");
+  assert.equal(formatChinesePill(makeSnapshot([makeCard()])).label, "任务看板 · 1");
   assert.equal(
-    formatMatterPillPresentation(makeSnapshot([makeCard({ status: "review" })])).tone,
+    formatChinesePill(makeSnapshot([makeCard({ status: "review" })])).tone,
     "unread",
   );
   assert.equal(
-    formatMatterPillPresentation(
+    formatChinesePill(
       makeSnapshot([makeCard({ status: "working" }), makeCard({ agentId: "a2", status: "review" })]),
     ).label,
     "任务看板 · 1 运行中",
   );
   assert.equal(
-    formatMatterPillPresentation(
+    formatChinesePill(
       makeSnapshot([makeCard({ status: "working" }), makeCard({ agentId: "a2", status: "error" })]),
     ).tone,
     "error",
   );
   assert.equal(
-    formatMatterPillPresentation(
+    formatChinesePill(
       makeSnapshot([
         makeCard({ status: "working" }),
         makeCard({ agentId: "a2", status: "error" }),
@@ -118,7 +141,7 @@ test("formatMatterPillPresentation 严格按 待审批 > 出错 > 运行中 > �
   );
   // Zero-latency client liveCounts must light up the pill immediately even before server snapshot arrives.
   assert.deepEqual(
-    formatMatterPillPresentation(null, {
+    formatChinesePill(null, {
       permission: 0,
       error: 0,
       running: 2,
@@ -161,7 +184,7 @@ test("isCompanionHelperAgent 严格过滤旁聊与 AI 审阅员，放行普通�
   );
 });
 
-test("mapMatterCardToLiveStatus、formatMatterProgress、formatElapsedZh 与默认关闭二级编排开关", () => {
+test("mapMatterCardToLiveStatus、formatMatterProgress、formatElapsed 与默认关闭二级编排开关", () => {
   assert.equal(mapMatterCardToLiveStatus(makeCard({ status: "waiting_user" })), "permission");
   assert.equal(mapMatterCardToLiveStatus(makeCard({ status: "working" })), "running");
   assert.equal(mapMatterCardToLiveStatus(makeCard({ status: "review" })), "unread");
@@ -180,8 +203,9 @@ test("mapMatterCardToLiveStatus、formatMatterProgress、formatElapsedZh 与默�
     { pct: 50, label: "1/2" },
   );
 
-  assert.equal(formatElapsedZh(33_000), "33 秒");
-  assert.equal(formatElapsedZh(51 * 60_000), "51 分钟");
+  assert.equal(formatElapsed(33_000, zhT), "33 秒");
+  assert.equal(formatElapsed(51 * 60_000, zhT), "51 分钟");
+  assert.equal(formatMatterPillPresentation(null, null, {}, enT).label, "Task Board");
 
   const defaults = normalizeOrchestrationSettings({});
   assert.equal(defaults.enableOrchestration, true);
@@ -208,17 +232,26 @@ test("mapMatterCardToLiveStatus、formatMatterProgress、formatElapsedZh 与默�
 });
 
 test("extractLiveActivityFromEntries 与 extractCompletionConclusion 准确提取运行中命令与完成结论", () => {
-  assert.equal(
+  assert.deepEqual(
     extractLiveActivityFromEntries([
       { item: { type: "tool_call", name: "bash", input: { command: "pnpm test --filter matter" } } },
     ]),
-    "运行 pnpm test --filter matter",
+    { text: "运行 pnpm test --filter matter", message: { key: "activityRun", values: { command: "pnpm test --filter matter" } } },
   );
-  assert.equal(
+  const edit = extractLiveActivityFromEntries([
+    { item: { type: "tool_call", name: "edit", input: { path: "/repo/client/status/sidebar-view.tsx" } } },
+  ]);
+  assert.deepEqual(
+    edit,
+    { text: "编辑 status/sidebar-view.tsx", message: { key: "activityEdit", values: { path: "status/sidebar-view.tsx" } } },
+  );
+  assert.equal(translateMatterGeneratedMessage(edit.message, enT), "Editing status/sidebar-view.tsx");
+  assert.equal(translateMatterGeneratedMessage(edit.message, zhT), edit.text);
+  assert.deepEqual(
     extractLiveActivityFromEntries([
-      { item: { type: "tool_call", name: "edit", input: { path: "/repo/client/status/sidebar-view.tsx" } } },
+      { item: { type: "assistant_message", text: "用户原文 mixed language" } },
     ]),
-    "编辑 status/sidebar-view.tsx",
+    { text: "用户原文 mixed language" },
   );
   const conclusion = extractCompletionConclusion([
     {
@@ -228,8 +261,18 @@ test("extractLiveActivityFromEntries 与 extractCompletionConclusion 准确提�
       },
     },
   ]);
-  assert.equal(conclusion?.headline, "验收结论：所有 6 项回归测试均已 PASS，0 console error。");
+  assert.equal(conclusion?.headline, "验收结论: 所有 6 项回归测试均已 PASS，0 console error。");
   assert.ok(conclusion?.excerpt.includes("PASS"));
+});
+
+test("dashboard action errors localize plugin wording without rewriting raw diagnostic text", () => {
+  const failure = { issue: "pendingApproval", title: "支付 {{case}}" };
+  assert.equal(formatMatterActionFailure(failure, "archive", enT), "Approve the pending request in “支付 {{case}}” before archiving.");
+  assert.equal(formatMatterActionFailure(failure, "archive", zhT), "请先处理「支付 {{case}}」中的待审批请求，再归档。");
+  assert.equal(
+    formatMatterActionFailure({ issue: "actionFailed", details: ["raw daemon 错误"] }, "restore", enT),
+    "Could not restore the archived task.\nraw daemon 错误",
+  );
 });
 
 test("createSharedBoardRegistry 在原房主卸载时立即确定性移交订阅所有权，不出现静默断流", () => {
@@ -277,7 +320,7 @@ test("createRunStartTracker 在子代理完成清理后，第 2 轮精准从本�
   const t2Start = t1Start + 300_000;
   const t2Now = t2Start + 2_000;
   assert.equal(tracker.resolve("sub-1", true, "2026-12-22T10:05:00.000Z", t2Now), t2Start);
-  assert.equal(formatElapsedZh(t2Now - t2Start), "2 秒");
+  assert.equal(formatElapsed(t2Now - t2Start, zhT), "2 秒");
 
   // Even without server lastTurnStartedAt, Turn 2 anchors cleanly to local observation time.
   tracker.prune(new Set());
@@ -513,11 +556,11 @@ test("shouldSuppressCompletionCard 拦截 L1 等 L2/后台/审批时的假完成
 
 test("formatMatterPillPresentation 移动端 compact 模式输出紧凑短态以防挤出旁聊与 AI 审阅", () => {
   assert.equal(
-    formatMatterPillPresentation(null, null, { compact: true }).label,
+    formatChinesePill(null, null, { compact: true }).label,
     "看板",
   );
   assert.equal(
-    formatMatterPillPresentation(
+    formatChinesePill(
       null,
       { permission: 0, error: 0, running: 2, unread: 0, total: 2 },
       { compact: true },
@@ -525,7 +568,7 @@ test("formatMatterPillPresentation 移动端 compact 模式输出紧凑短态以
     "看板 · 2",
   );
   assert.equal(
-    formatMatterPillPresentation(
+    formatChinesePill(
       makeSnapshot([makeCard({ status: "waiting_user" })]),
       null,
       { compact: true },
@@ -533,7 +576,7 @@ test("formatMatterPillPresentation 移动端 compact 模式输出紧凑短态以
     "看板 · 1 待审批",
   );
   assert.equal(
-    formatMatterPillPresentation(
+    formatChinesePill(
       makeSnapshot([makeCard({ status: "error" })]),
       null,
       { compact: true },

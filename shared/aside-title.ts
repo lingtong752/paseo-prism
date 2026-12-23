@@ -22,7 +22,7 @@ function truncateChars(text: string, maxChars: number): string {
 export function isGenericAsideTitle(title: string | null | undefined): boolean {
   const normalized = (title ?? "").trim();
   if (!normalized) return true;
-  return /^(?:新旁聊|未命名旁聊|旁聊(?:\s*\d+)?|new agent)$/i.test(normalized);
+  return /^(?:新旁聊|未命名旁聊|旁聊(?:\s*\d+)?|(?:new |untitled )?side chat(?:\s*\d+)?|new agent)$/i.test(normalized);
 }
 
 export function deriveAdaptiveAsideTitle(rawText: string, maxChars = 24): string | null {

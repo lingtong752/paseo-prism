@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   useAgent,
   usePaseo,
+  useTranslation,
   type PluginChatFooterItemProps,
   type PluginClientContext,
 } from "@getpaseo/plugin/client";
@@ -11,7 +12,8 @@ import { forkQuoteKey } from "../../shared/contracts";
 import { companionIcons, inlineSvgMarkup } from "../icons";
 import { useCompanionPreferences } from "../settings";
 import { captionStyle } from "../ui-kit";
-import { asideHasMessagesKey, isNativeSubagent, isReviewAgent, sideChatSource } from "./model";
+import { companionMessages, type CompanionTranslate } from "./messages";
+import { asideDisplayTitle, asideHasMessagesKey, isNativeSubagent, isReviewAgent, sideChatSource } from "./model";
 import { addPendingQuote } from "./pending-quotes";
 import { createForkedSideChat, openSideChatInExplorer } from "./pill";
 
@@ -95,9 +97,14 @@ function parseSeqFromMessageId(messageId: string | null): number | null {
 
 export function createSelectionCiteFooter(client: PluginClientContext) {
   return function SelectionCiteFooter({ agentId, theme, layout }: PluginChatFooterItemProps) {
+    const { t } = useTranslation(companionMessages);
+    const updateBarLabels = useRef<((translate: CompanionTranslate) => void) | null>(null);
+    const { i18n } = client;
     const preferences = useCompanionPreferences();
     const paseo = usePaseo();
     const toast = useToast();
+    const latestToastRef = useRef(toast);
+    latestToastRef.current = toast;
     const [dismissedQuote, setDismissedQuote] = useState(false);
     const [hasMessages, setHasMessages] = useState(false);
 
@@ -105,7 +112,7 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       const origin = sideChatSource(agent);
       const quoteRaw = agent.metadata[forkQuoteKey];
       return {
-        title: agent.title?.trim() || (origin ? "旁聊" : "主会话"),
+        title: origin ? asideDisplayTitle(agent, "") : agent.title?.trim(),
         workspaceId: agent.workspaceId,
         sideChatOrigin: origin,
         isSideChat: Boolean(origin),
@@ -162,8 +169,10 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       const globals = getWebGlobals();
       if (!globals) return;
       const { doc, win } = globals;
+      const translate: CompanionTranslate = (key, ...args) => i18n.t(companionMessages, key, ...args);
 
       let activeBar: DomElementLike | null = null;
+      const localize: Array<(translate: CompanionTranslate) => void> = [];
       let noteMode = false;
       let currentQuote = "";
       let currentMessageId: string | null = null;
@@ -176,6 +185,8 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         if (activeBar) {
           activeBar.remove();
           activeBar = null;
+          localize.length = 0;
+          updateBarLabels.current = null;
         }
       }
 
@@ -191,17 +202,14 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         const added = addPendingQuote(targetId, {
           quote,
           note: note || undefined,
-          sourceLabel: isSide ? currentMeta?.title || "旁聊结论" : "引用片段",
+          sourceLabel: isSide ? currentMeta?.title || undefined : undefined,
+          sourceKind: isSide ? "side-chat" : undefined,
         });
         if (!added) return;
         win.getSelection()?.removeAllRanges();
         removeOwnBar();
-        toast.show(
-          isSide
-            ? "已添加旁聊引用胶囊（在主输入框直接按 Enter 发送）"
-            : note
-              ? "已添加批注引用胶囊（在输入框直接按 Enter 发送）"
-              : "已添加引用胶囊（在输入框直接按 Enter 发送）",
+        latestToastRef.current.show(
+          translate(isSide ? "queuedInMain" : note ? "queuedNote" : "queuedQuote"),
           { variant: "success" },
         );
         const [composer] = client.composers({ agentId: targetId });
@@ -237,6 +245,7 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
 
           const aside = await createForkedSideChat({
             paseo,
+            i18n,
             workspaceId: currentMeta.workspaceId,
             parentAgentId: agentId,
             quote,
@@ -252,9 +261,9 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
             if (asideComposer) void asideComposer.focus().catch(() => {});
           }, 120);
 
-          toast.show("已按当前消息分叉右侧旁聊（已自动继承上下文）", { variant: "success" });
+          latestToastRef.current.show(translate("forked"), { variant: "success" });
         } catch {
-          toast.error("创建分叉旁聊失败，请稍后重试。");
+          latestToastRef.current.error(translate("forkFailed"));
         }
       }
 
@@ -274,7 +283,16 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         btn.style.lineHeight = "1.2";
       }
 
-      function setButtonIconLabel(btn: DomElementLike, svgIcon: { svg: string }, label: string) {
+      function bindLabel(update: (translate: CompanionTranslate) => void) {
+        localize.push(update);
+        update(translate);
+      }
+
+      function setButtonIconLabel(
+        btn: DomElementLike,
+        svgIcon: { svg: string },
+        label: "quote" | "quoteToMain" | "annotate" | "annotateToMain" | "askSideChat",
+      ) {
         const iconWrap = doc.createElement("span");
         iconWrap.style.display = "inline-flex";
         iconWrap.style.alignItems = "center";
@@ -282,7 +300,7 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         iconWrap.style.flexShrink = "0";
         iconWrap.innerHTML = inlineSvgMarkup(svgIcon, 13);
         const textNode = doc.createElement("span");
-        textNode.textContent = label;
+        bindLabel((currentT) => { textNode.textContent = currentT(label); });
         btn.appendChild(iconWrap);
         btn.appendChild(textNode);
       }
@@ -309,9 +327,13 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
 
         // Position 8px above-right of selection so it never covers the highlighted line.
         const barTop = Math.max(12, rect.top - 44);
-        const barLeft = Math.min(Math.max(12, rect.left), Math.max(12, win.innerWidth - 290));
         bar.style.top = `${Math.round(barTop)}px`;
-        bar.style.left = `${Math.round(barLeft)}px`;
+
+        const positionBar = () => {
+          const width = Math.max(290, bar.getBoundingClientRect().width);
+          const barLeft = Math.min(Math.max(12, rect.left), Math.max(12, win.innerWidth - width - 12));
+          bar.style.left = `${Math.round(barLeft)}px`;
+        };
 
         const row = doc.createElement("div");
         row.style.display = "flex";
@@ -320,14 +342,14 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
 
         const citeBtn = doc.createElement("button");
         citeBtn.setAttribute("type", "button");
-        setButtonIconLabel(citeBtn, companionIcons.quote, isSide ? "带回主框" : "引用");
+        setButtonIconLabel(citeBtn, companionIcons.quote, isSide ? "quoteToMain" : "quote");
         styleButton(citeBtn, true, colors);
         citeBtn.addEventListener("mousedown", (e) => e.preventDefault());
         citeBtn.addEventListener("click", () => addChipToMain(currentQuote, ""));
 
         const noteBtn = doc.createElement("button");
         noteBtn.setAttribute("type", "button");
-        setButtonIconLabel(noteBtn, companionIcons.note, isSide ? "批注带回" : "批注");
+        setButtonIconLabel(noteBtn, companionIcons.note, isSide ? "annotateToMain" : "annotate");
         styleButton(noteBtn, false, colors);
         noteBtn.addEventListener("mousedown", (e) => e.preventDefault());
         noteBtn.addEventListener("click", () => {
@@ -340,7 +362,10 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
 
           const input = doc.createElement("input");
           input.setAttribute("type", "text");
-          input.setAttribute("placeholder", "输入批注后按回车…");
+          bindLabel((currentT) => {
+            input.setAttribute("placeholder", currentT("notePlaceholder"));
+            input.setAttribute("aria-label", currentT("note"));
+          });
           input.style.width = "210px";
           input.style.border = `1px solid ${colors.border}`;
           input.style.background = colors.surface1;
@@ -352,13 +377,13 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
 
           const confirmBtn = doc.createElement("button");
           confirmBtn.setAttribute("type", "button");
-          confirmBtn.textContent = "添加 ↵";
+          bindLabel((currentT) => { confirmBtn.textContent = currentT("addNote"); });
           styleButton(confirmBtn, true, colors);
 
           const submitNote = () => addChipToMain(currentQuote, (input.value ?? "").trim());
           confirmBtn.addEventListener("click", submitNote);
           input.addEventListener("keydown", (event: any) => {
-            if (event.key === "Enter") {
+            if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
               event.preventDefault();
               submitNote();
             } else if (event.key === "Escape") {
@@ -370,6 +395,7 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
           noteRow.appendChild(input);
           noteRow.appendChild(confirmBtn);
           bar.appendChild(noteRow);
+          positionBar();
           input.focus();
         });
 
@@ -379,7 +405,7 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         if (!isSide) {
           const asideBtn = doc.createElement("button");
           asideBtn.setAttribute("type", "button");
-          setButtonIconLabel(asideBtn, companionIcons.sideChat, "问旁聊");
+          setButtonIconLabel(asideBtn, companionIcons.sideChat, "askSideChat");
           styleButton(asideBtn, false, colors);
           asideBtn.addEventListener("mousedown", (e) => e.preventDefault());
           asideBtn.addEventListener("click", () => void askInForkedSideChat(currentQuote, currentMessageId));
@@ -389,6 +415,11 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         bar.appendChild(row);
         doc.body.appendChild(bar);
         activeBar = bar;
+        positionBar();
+        updateBarLabels.current = (currentT) => {
+          for (const update of localize) update(currentT);
+          positionBar();
+        };
       }
 
       function evaluateSelection() {
@@ -493,6 +524,7 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       };
     }, [
       agentId,
+      i18n,
       hasMeta,
       layout.platform,
       markerId,
@@ -502,8 +534,11 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       paseo,
       preferences.enableCompanion,
       preferences.enableSelectionBar,
-      toast,
     ]);
+
+    useEffect(() => {
+      updateBarLabels.current?.(t);
+    }, [t]);
 
     const showQuoteStrip =
       preferences.enableCompanion &&
@@ -530,12 +565,12 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
           >
             <View style={[styles.quoteBar, { backgroundColor: theme.colors.foregroundMuted }]} />
             <Text numberOfLines={2} style={[styles.quoteText, captionStyle(theme)]}>
-              <Text style={{ color: theme.colors.foreground, fontWeight: "500" }}>引用自：</Text>
+              <Text style={{ color: theme.colors.foreground, fontWeight: "500" }}>{t("quotedFrom")}</Text>
               {meta.forkQuote.replace(/\s+/g, " ")}
             </Text>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="隐藏引用提示"
+              accessibilityLabel={t("hideQuoteContext")}
               onPress={() => setDismissedQuote(true)}
               style={styles.quoteDismiss}
             >

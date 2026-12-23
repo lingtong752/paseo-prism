@@ -1,4 +1,4 @@
-import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoApi } from "../paseo-types.ts";
 import {
   legacySideChatSourceKey,
   reviewSourceKey,
@@ -10,11 +10,13 @@ import type {
   MatterAttentionItem,
   MatterCard,
   MatterCardStatus,
+  MatterGeneratedMessage,
   MatterSortMode,
   MatterSubagentItem,
   RootCandidate,
   WorkspaceBoardSnapshot,
 } from "../../shared/matter-contracts";
+import type { LiveActivity } from "./activity-probe";
 import type { MatterBoardStore, PersistedAgentRuntimeRecord, PersistedMatterRecord } from "./store";
 
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
@@ -33,6 +35,7 @@ interface AgentNode {
   role: string | null;
   labelTitle: string | null;
   title: string;
+  titleMessage?: MatterGeneratedMessage;
   lastActivityAt: string;
   archived: boolean;
   runtime: PersistedAgentRuntimeRecord | undefined;
@@ -91,25 +94,52 @@ export function extractParentId(agent: PaseoAgent): string | null {
   return null;
 }
 
-function buildAgentTitle(agent: PaseoAgent, persisted?: PersistedMatterRecord): string {
+function buildAgentTitle(
+  agent: PaseoAgent,
+  persisted?: PersistedMatterRecord,
+): Pick<AgentNode, "title" | "titleMessage"> {
   const labels = agent.labels ?? {};
-  return (
+  const title =
     nonEmptyString(persisted?.title) ??
     nonEmptyString(labels[MATTER_TITLE_LABEL]) ??
-    nonEmptyString(agent.title) ??
-    `会话 ${agent.id.slice(0, 8)}`
-  );
+    nonEmptyString(agent.title);
+  if (title) return { title };
+  const id = agent.id.slice(0, 8);
+  return { title: `会话 ${id}`, titleMessage: { key: "sessionTitle", values: { id } } };
 }
 
-function formatPermissionSummary(name: string, title?: string, description?: string | null): {
-  summary: string;
-  detail: string | null;
-} {
-  const label = nonEmptyString(title) ?? nonEmptyString(name) ?? "权限审批";
-  const desc = nonEmptyString(description);
+function childTitleValues(node: AgentNode): Record<string, string | number> {
+  return node.titleMessage?.values ?? { title: node.title };
+}
+
+function makePermissionAttention(
+  node: AgentNode,
+  isSubagent: boolean,
+  request: {
+    id: string;
+    name: string;
+    title?: string;
+    description?: string | null;
+    requestedAt: string;
+  },
+): MatterAttentionItem {
+  const label = nonEmptyString(request.title) ?? nonEmptyString(request.name) ?? "";
+  const summary = `等待权限审批：${label || "权限审批"}`;
   return {
-    summary: `等待权限审批：${label}`,
-    detail: desc,
+    source: isSubagent ? "subagent_permission" : "permission",
+    agentId: node.id,
+    agentTitle: node.title,
+    agentTitleMessage: node.titleMessage,
+    isSubagent,
+    summary: isSubagent ? `下属执行会话「${node.title}」${summary}` : summary,
+    summaryMessage: isSubagent
+      ? { key: "subagentPermissionSummary", values: { ...childTitleValues(node), label } }
+      : { key: "permissionSummary", values: { label } },
+    detail: nonEmptyString(request.description),
+    recommendation: isSubagent ? "可展开执行明细打开该子会话批准。" : "点击打开事项主会话进行权限审批。",
+    recommendationMessage: { key: isSubagent ? "subagentPermissionRecommendation" : "permissionRecommendation" },
+    permissionId: request.id,
+    timestamp: request.requestedAt,
   };
 }
 
@@ -123,18 +153,7 @@ function collectPendingPermissions(
 
   for (const req of livePending) {
     seen.add(req.id);
-    const { summary, detail } = formatPermissionSummary(req.name, req.title, req.description ?? null);
-    items.push({
-      source: isSubagent ? "subagent_permission" : "permission",
-      agentId: node.id,
-      agentTitle: node.title,
-      isSubagent,
-      summary: isSubagent ? `下属执行会话「${node.title}」${summary}` : summary,
-      detail,
-      recommendation: isSubagent ? "可展开执行明细打开该子会话批准，或先打开事项主会话协同处理。" : "点击打开事项主会话进行权限审批。",
-      permissionId: req.id,
-      timestamp: node.lastActivityAt,
-    });
+    items.push(makePermissionAttention(node, isSubagent, { ...req, requestedAt: node.lastActivityAt }));
   }
 
   // Fallback to hook-recorded permissions only when live snapshot has not reported closed/archived
@@ -146,18 +165,7 @@ function collectPendingPermissions(
         node.agent.attentionReason === "permission" ||
         Date.now() - Date.parse(req.requestedAt) < 15_000
       ) {
-        const { summary, detail } = formatPermissionSummary(req.name, req.title, req.description);
-        items.push({
-          source: isSubagent ? "subagent_permission" : "permission",
-          agentId: node.id,
-          agentTitle: node.title,
-          isSubagent,
-          summary: isSubagent ? `下属执行会话「${node.title}」${summary}` : summary,
-          detail,
-          recommendation: isSubagent ? "可展开执行明细打开该子会话批准。" : "点击打开事项主会话进行权限审批。",
-          permissionId: req.requestId,
-          timestamp: req.requestedAt,
-        });
+        items.push(makePermissionAttention(node, isSubagent, { ...req, id: req.requestId }));
       }
     }
   }
@@ -189,17 +197,21 @@ function collectNodeError(
     return null;
   }
 
-  const detail = liveErrorText ?? hookErrorText ?? "执行出现异常，请查看会话详情。";
+  const errorDetail = liveErrorText ?? hookErrorText;
   return {
     source: isSubagent ? "subagent_error" : "error",
     agentId: node.id,
     agentTitle: node.title,
+    agentTitleMessage: node.titleMessage,
     isSubagent,
     summary: isSubagent ? `下属执行会话「${node.title}」执行异常` : "事项主会话执行异常",
-    detail,
+    summaryMessage: isSubagent ? { key: "subagentErrorSummary", values: childTitleValues(node) } : { key: "errorSummary" },
+    detail: errorDetail ?? "执行出现异常，请查看会话详情。",
+    detailMessage: errorDetail ? undefined : { key: "errorDetail" },
     recommendation: isSubagent
       ? "建议进入事项主会话决策重试/接管，或展开执行明细直接排查该子会话。"
       : "点击打开事项主会话查看报错并恢复执行。",
+    recommendationMessage: { key: isSubagent ? "subagentErrorRecommendation" : "errorRecommendation" },
     permissionId: null,
     timestamp: errorTimestamp,
   };
@@ -441,27 +453,31 @@ function defaultSummaryForCard(
   status: MatterCardStatus,
   attentions: MatterAttentionItem[],
   cardArchived: boolean,
-): string {
+): LiveActivity {
   if (attentions.length > 0 && !cardArchived) {
-    return attentions[0].summary;
+    return { text: attentions[0].summary, message: attentions[0].summaryMessage };
   }
   if (cardArchived) {
-    return "事项已归档";
+    return { text: "事项已归档", message: { key: "summaryArchived" } };
   }
   switch (status) {
     case "waiting_user":
-      return "等待你确认或介入处理";
-    case "error":
-      return nonEmptyString(node.agent.lastError) ?? "执行遇到异常，请打开主会话排查";
+      return { text: "等待你确认或介入处理", message: { key: "summaryWaiting" } };
+    case "error": {
+      const text = nonEmptyString(node.agent.lastError);
+      return text ? { text } : { text: "执行遇到异常，请打开主会话排查", message: { key: "summaryError" } };
+    }
     case "review":
-      return "主会话已完成当前轮次，等待你验收或下发下一步";
+      return { text: "主会话已完成当前轮次，等待你验收或下发下一步", message: { key: "summaryReview" } };
     case "done":
-      return node.archived ? "事项会话已归档" : "事项已标记完成";
+      return node.archived
+        ? { text: "事项会话已归档", message: { key: "summaryArchived" } }
+        : { text: "事项已标记完成", message: { key: "summaryDone" } };
     case "working":
       if (node.agent.status === "running") {
-        return "事项主会话正在推进中";
+        return { text: "事项主会话正在推进中", message: { key: "summaryRunning" } };
       }
-      return "事项持续推进中";
+      return { text: "事项持续推进中", message: { key: "summaryWorking" } };
   }
 }
 
@@ -576,7 +592,7 @@ export function buildWorkspaceBoardSnapshot(input: {
   agents: PaseoAgent[];
   store: MatterBoardStore;
   focusedAgentId?: string | null;
-  liveActivities?: ReadonlyMap<string, string>;
+  liveActivities?: ReadonlyMap<string, LiveActivity>;
 }): WorkspaceBoardSnapshot {
   const { workspaceId, agents, store, focusedAgentId } = input;
   const prefs = store.getWorkspacePrefs(workspaceId);
@@ -611,7 +627,7 @@ export function buildWorkspaceBoardSnapshot(input: {
       rootHintId,
       role,
       labelTitle,
-      title: buildAgentTitle(agent, persisted),
+      ...buildAgentTitle(agent, persisted),
       lastActivityAt,
       archived: Boolean(agent.archivedAt),
       runtime,
@@ -681,6 +697,7 @@ export function buildWorkspaceBoardSnapshot(input: {
     rootCandidateList.push({
       agentId: node.id,
       title: node.title,
+      titleMessage: node.titleMessage,
       status: normalizeStatus(node.agent.status),
       directChildCount: directChildren.length,
       totalDescendantCount: descendants.length,
@@ -747,9 +764,7 @@ export function buildWorkspaceBoardSnapshot(input: {
     }
   }
 
-  const effectiveRootTitle = effectiveRootAgentId
-    ? nodesById.get(effectiveRootAgentId)?.title ?? null
-    : null;
+  const effectiveRoot = effectiveRootAgentId ? nodesById.get(effectiveRootAgentId) : undefined;
 
   // 6. Build MatterCards with recursive L2+ aggregation & upward attention bubbling
   const matters: MatterCard[] = [];
@@ -812,15 +827,16 @@ export function buildWorkspaceBoardSnapshot(input: {
       persisted?.reportedStatus === "blocked";
 
     if (reportedWantsUser && isAfterAck(persisted?.updatedAt, ackAt)) {
-      const reason =
-        nonEmptyString(persisted?.needsUserReason) ??
-        (persisted?.reportedStatus === "blocked" ? "事项处于阻塞状态，需要你的决策或介入" : "事项需要你的确认或决策");
+      const reason = nonEmptyString(persisted?.needsUserReason);
+      const blocked = persisted?.reportedStatus === "blocked";
       attentions.push({
         source: "reported",
         agentId: node.id,
         agentTitle: node.title,
+        agentTitleMessage: node.titleMessage,
         isSubagent: false,
-        summary: reason,
+        summary: reason ?? (blocked ? "事项处于阻塞状态，需要你的决策或介入" : "事项需要你的确认或决策"),
+        summaryMessage: reason ? undefined : { key: blocked ? "reportedBlocked" : "reportedNeedsUser" },
         detail: nonEmptyString(persisted?.summary),
         recommendation: nonEmptyString(persisted?.recommendation),
         permissionId: null,
@@ -929,6 +945,7 @@ export function buildWorkspaceBoardSnapshot(input: {
             parentAgentId: sub.effectiveParentId,
             depth,
             title: sub.title,
+            titleMessage: sub.titleMessage,
             status,
             pendingPermissionCount: subPerms.length,
             lastError: subErr,
@@ -968,11 +985,10 @@ export function buildWorkspaceBoardSnapshot(input: {
       .map(({ item }) => item);
 
     const primaryAttention = attentions[0] ?? null;
-    const probedText = input.liveActivities?.get(node.id) ?? null;
-    const summaryText =
-      nonEmptyString(persisted?.summary) ??
-      nonEmptyString(probedText) ??
-      defaultSummaryForCard(node, cardStatus, attentions, cardArchived);
+    const reportedSummary = nonEmptyString(persisted?.summary);
+    const summary = reportedSummary
+      ? { text: reportedSummary }
+      : input.liveActivities?.get(node.id) ?? defaultSummaryForCard(node, cardStatus, attentions, cardArchived);
 
     matters.push({
       matterId: node.id,
@@ -981,18 +997,22 @@ export function buildWorkspaceBoardSnapshot(input: {
       rootAgentId: effectiveRootAgentId ?? node.rootHintId,
       workspaceId,
       title: node.title,
+      titleMessage: node.titleMessage,
       status: cardStatus,
       reportedStatus: persisted?.reportedStatus ?? null,
       stage: nonEmptyString(persisted?.stage),
-      summary: summaryText,
+      summary: summary.text,
+      summaryMessage: summary.message,
       progress: persisted?.progress ?? null,
       needsUser: cardArchived ? false : cardStatus === "waiting_user" || cardStatus === "error",
       needsUserReason: cardArchived
         ? null
         : primaryAttention?.summary ?? nonEmptyString(persisted?.needsUserReason),
+      needsUserReasonMessage: cardArchived ? undefined : primaryAttention?.summaryMessage,
       recommendation: cardArchived
         ? null
         : primaryAttention?.recommendation ?? nonEmptyString(persisted?.recommendation),
+      recommendationMessage: cardArchived ? undefined : primaryAttention?.recommendationMessage,
       attentions: cardArchived ? [] : attentions,
       lastActivityAt,
       lastTurnStartedAt: node.runtime?.lastTurnStartedAt ?? null,
@@ -1075,7 +1095,8 @@ export function buildWorkspaceBoardSnapshot(input: {
     viewMode: prefs.viewMode,
     selectedRootAgentId: prefs.selectedRootAgentId,
     effectiveRootAgentId,
-    effectiveRootTitle,
+    effectiveRootTitle: effectiveRoot?.title ?? null,
+    effectiveRootTitleMessage: effectiveRoot?.titleMessage,
     hideDone: prefs.hideDone,
     sortMode: prefs.sortMode,
     manualOrder: [...prefs.manualOrder],
