@@ -14,7 +14,7 @@ import { useCompanionPreferences } from "../settings";
 import { captionStyle } from "../ui-kit";
 import { companionMessages, type CompanionTranslate } from "./messages";
 import { asideDisplayTitle, asideHasMessagesKey, isNativeSubagent, isReviewAgent, sideChatSource } from "./model";
-import { addPendingQuote } from "./pending-quotes";
+import { stageQuoteToComposer } from "./quote-attachment";
 import { createForkedSideChat, openSideChatInExplorer } from "./pill";
 
 const OVERLAY_ID = "paseo-companion-selection-bar";
@@ -199,23 +199,25 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       function addChipToMain(quote: string, note: string) {
         const currentMeta = latestMetaRef.current;
         const targetId = isSide && sideOriginId ? sideOriginId : agentId;
-        const added = addPendingQuote(targetId, {
-          quote,
-          note: note || undefined,
-          sourceLabel: isSide ? currentMeta?.title || undefined : undefined,
-          sourceKind: isSide ? "side-chat" : undefined,
+        const result = stageQuoteToComposer({
+          composers: client.composers,
+          i18n,
+          translate,
+          targetAgentId: targetId,
+          input: {
+            quote,
+            note: note || undefined,
+            sourceLabel: isSide ? currentMeta?.title || undefined : undefined,
+            sourceKind: isSide ? "side-chat" : undefined,
+          },
         });
-        if (!added) return;
+        if (result === "empty") return;
         win.getSelection()?.removeAllRanges();
         removeOwnBar();
         latestToastRef.current.show(
           translate(isSide ? "queuedInMain" : note ? "queuedNote" : "queuedQuote"),
           { variant: "success" },
         );
-        const [composer] = client.composers({ agentId: targetId });
-        if (composer) {
-          void composer.focus().catch(() => {});
-        }
       }
 
       async function askInForkedSideChat(quote: string, messageId: string | null) {

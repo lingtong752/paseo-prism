@@ -50,7 +50,7 @@ import {
   truncateCodePoints,
   workerState,
 } from "./model";
-import { addPendingQuote } from "./pending-quotes";
+import { stageQuoteToComposer } from "./quote-attachment";
 
 export function useRelatedAgents(hostId: string, parentId: string) {
   return useAgents({
@@ -950,17 +950,18 @@ export function createSideChatBringBackPill(client: PluginClientContext) {
         if (timeline.error) throw new Error(i18n.t(companionMessages, "readFailed"));
         const [latest] = extractAssistantReplies(timeline.entries);
         if (!latest) throw new Error(i18n.t(companionMessages, "noReply"));
-        const added = addPendingQuote(info.originId, {
-          quote: latest.text,
-          sourceLabel: info.title || undefined,
-          sourceKind: "side-chat",
+        const staged = stageQuoteToComposer({
+          composers: client.composers,
+          i18n,
+          targetAgentId: info.originId,
+          input: {
+            quote: latest.text,
+            sourceLabel: info.title || undefined,
+            sourceKind: "side-chat",
+          },
         });
-        if (!added) throw new Error(i18n.t(companionMessages, "noContent"));
+        if (staged === "empty") throw new Error(i18n.t(companionMessages, "noContent"));
         toast.show(i18n.t(companionMessages, "broughtBack"), { variant: "success" });
-        const [mainComposer] = client.composers({ agentId: info.originId });
-        if (mainComposer) {
-          void mainComposer.focus().catch(() => {});
-        }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "bringBackFailed"));
       } finally {

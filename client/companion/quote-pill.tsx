@@ -47,7 +47,7 @@ function findScopedComposerRoot(anchorId: string): DomNodeLike | null {
   const anchor = doc.getElementById(anchorId);
   if (!anchor) return null;
   let current: DomNodeLike | null = anchor.parentElement;
-  for (let depth = 0; depth < 10 && current; depth += 1) {
+  for (let depth = 0; depth < 20 && current; depth += 1) {
     const found = current.querySelector('[data-testid="message-input-root"]');
     if (found) return found;
     current = current.parentElement;

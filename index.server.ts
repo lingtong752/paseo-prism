@@ -453,7 +453,7 @@ export default function contribute(server: PluginServerContext) {
         const seqId = entry.seqEnd ?? i;
         items.push({
           id: `cite-${agent.id}-${seqId}`,
-          identifier: "❝",
+          identifier: "Quote",
           title: preview + (firstLine.length > 56 ? "…" : ""),
           ...(agentTitle ? { subtitle: agentTitle } : {}),
           url: `https://paseo.local/companion/cite/${encodeURIComponent(agent.id)}/${seqId}`,
