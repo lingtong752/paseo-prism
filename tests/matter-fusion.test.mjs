@@ -682,3 +682,18 @@ test("hasActiveSiblingSubagents 仅在同父存在活跃兄弟时阻止发散装
     false,
   );
 });
+
+test("sanitizeMatterSummary 自动缩写超长本机绝对路径并保留 URL 与相对路径", () => {
+  assert.equal(
+    sanitizeMatterSummary("已完成 /Users/bytedance/Desktop/home-repo/work/paseo-companion 的第三组修复"),
+    "已完成 …/work/paseo-companion 的第三组修复",
+  );
+  assert.equal(
+    sanitizeMatterSummary("检查 /Users/bytedance/Desktop/home-repo/work/paseo-companion/client/matter/board-panel.tsx。"),
+    "检查 …/matter/board-panel.tsx。",
+  );
+  assert.equal(
+    sanitizeMatterSummary("查看 https://github.com/lingtong752/paseo-prism 与 client/matter/board-panel.tsx"),
+    "查看 https://github.com/lingtong752/paseo-prism 与 client/matter/board-panel.tsx",
+  );
+});

@@ -33,7 +33,6 @@ import { formatMatterActionFailure, translateMatterGeneratedMessage } from "./ge
 import { matterMessages, type MatterTranslate } from "./messages";
 import {
   formatMatterActivitySummary,
-  formatMatterProgress,
   formatMatterRelativeTime,
   mapMatterCardToLiveStatus,
   matterStatusLabel,
@@ -46,6 +45,8 @@ import { sortMatterCards } from "./sort-order";
 const MatterBoardCardView = memo(function MatterBoardCardView({
   card,
   platform,
+  selected,
+  compactActions,
   effectMode,
   theme,
   expandedL2,
@@ -64,6 +65,8 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
 }: {
   card: MatterCard;
   platform: "ios" | "android" | "web";
+  selected: boolean;
+  compactActions: boolean;
   effectMode: "comet" | "subtle" | "breathe";
   theme: Theme;
   expandedL2: boolean;
@@ -80,14 +83,14 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
   onArchive(): void;
   onUnarchive(): void;
 }) {
-  const { locale, t } = useTranslation(matterMessages);
+  const { t } = useTranslation(matterMessages);
   const [hovered, setHovered] = useState(false);
   const liveStatus = mapMatterCardToLiveStatus(card);
-  const surface = statusSurfaceColors(liveStatus, theme, false, hovered);
-  const progress = formatMatterProgress(card, t, locale);
+  const surface = statusSurfaceColors(liveStatus, theme, selected, hovered);
   const statusLabel = matterStatusLabel(card, t);
   const relTime = formatMatterRelativeTime(card.lastActivityAt, t);
   const statusAndTime = t("statusAndTime", { status: statusLabel, time: relTime });
+  const statusPosition = statusAndTime.indexOf(statusLabel);
 
   const title = translateMatterGeneratedMessage(card.titleMessage, t) ?? card.title;
   const primaryAttention = card.attentions[0];
@@ -115,6 +118,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
   const pressedTint = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.06)";
   const accentSoftBg = dark ? "rgba(59, 130, 246, 0.16)" : "rgba(37, 99, 235, 0.09)";
   const hasDraft = Boolean(promptDraft.trim());
+  const actionButtonStyle = [styles.microBtn, compactActions && styles.microBtnCompact];
 
   const accentBarColor =
     liveStatus === "running"
@@ -173,43 +177,30 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
             </Text>
             <Text
               numberOfLines={1}
-              style={[
-                styles.cardStatus,
-                {
-                  color: liveStatus === "idle" ? theme.colors.foregroundMuted : surface.accentColor,
-                  fontWeight: liveStatus !== "idle" ? "600" : "400",
-                },
-              ]}
+              style={[styles.cardStatus, { color: theme.colors.foregroundMuted }]}
             >
-              {statusAndTime}
+              {statusPosition < 0 ? statusAndTime : (
+                <>
+                  {statusAndTime.slice(0, statusPosition)}
+                  <Text
+                    style={[
+                      styles.cardStatusLabel,
+                      liveStatus !== "idle" && { color: surface.accentColor, fontWeight: "600" },
+                    ]}
+                  >
+                    {statusLabel}
+                  </Text>
+                  {statusAndTime.slice(statusPosition + statusLabel.length)}
+                </>
+              )}
             </Text>
           </View>
 
           {/* Row 2: 1-line live summary / attention reason */}
           {summaryLine ? (
-            <Text numberOfLines={2} style={[styles.cardSummary, { color: theme.colors.foregroundMuted }]}>
+            <Text numberOfLines={1} style={[styles.cardSummary, { color: theme.colors.foregroundMuted }]}>
               {summaryLine}
             </Text>
-          ) : null}
-
-          {/* Row 3: Ultra-thin progress bar + step fraction */}
-          {progress ? (
-            <View style={styles.progressRow}>
-              <View style={[styles.progressTrack, { backgroundColor: theme.colors.border }]}>
-                <View
-                  style={[
-                    styles.progressFill,
-                    {
-                      width: `${progress.pct}%`,
-                      backgroundColor: liveStatus === "idle" ? theme.colors.foregroundMuted : accentBarColor,
-                    },
-                  ]}
-                />
-              </View>
-              <Text style={[styles.progressLabel, { color: theme.colors.foregroundMuted }]}>
-                {progress.label}
-              </Text>
-            </View>
           ) : null}
         </Pressable>
 
@@ -254,7 +245,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                 accessibilityLabel={t(expandedL2 ? "collapseL2" : "expandL2")}
                 accessibilityState={{ expanded: expandedL2 }}
                 onPress={onToggleL2}
-                style={styles.microBtn}
+                style={({ pressed }) => [actionButtonStyle, pressed && { backgroundColor: pressedTint }]}
               >
                 <Icon
                   icon={expandedL2 ? companionIcons.chevronDown : companionIcons.chevronRight}
@@ -271,7 +262,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                 accessibilityState={{ expanded: promptOpen }}
                 onPress={onTogglePrompt}
                 style={({ pressed }) => [
-                  styles.microBtn,
+                  actionButtonStyle,
                   promptOpen && { backgroundColor: accentSoftBg },
                   pressed && !promptOpen && { backgroundColor: pressedTint },
                 ]}
@@ -299,7 +290,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                 accessibilityRole="button"
                 disabled={busy}
                 onPress={onClearAttention}
-                style={({ pressed }) => [styles.microBtn, pressed && { backgroundColor: pressedTint }]}
+                style={({ pressed }) => [actionButtonStyle, pressed && { backgroundColor: pressedTint }]}
               >
                 <Icon icon={companionIcons.checkCircle} size={12} color={theme.colors.statusWarning} />
                 <Text style={{ fontSize: 11, color: theme.colors.statusWarning, fontWeight: "600" }}>
@@ -313,7 +304,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                 accessibilityRole="button"
                 disabled={busy}
                 onPress={onComplete}
-                style={({ pressed }) => [styles.microBtn, pressed && { backgroundColor: pressedTint }]}
+                style={({ pressed }) => [actionButtonStyle, pressed && { backgroundColor: pressedTint }]}
               >
                 <Icon icon={companionIcons.checkCircle} size={12} color={theme.colors.foregroundMuted} />
                 <Text style={captionStyle(theme)}>{t("markDone")}</Text>
@@ -325,7 +316,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                 accessibilityRole="button"
                 disabled={busy}
                 onPress={onUnarchive}
-                style={({ pressed }) => [styles.microBtn, pressed && { backgroundColor: pressedTint }]}
+                style={({ pressed }) => [actionButtonStyle, pressed && { backgroundColor: pressedTint }]}
               >
                 <Text style={{ fontSize: 11, color: theme.colors.accent, fontWeight: "500" }}>{t("restore")}</Text>
               </Pressable>
@@ -337,6 +328,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                 onPress={onArchive}
                 style={({ pressed }) => [
                   styles.microIconBtn,
+                  compactActions && styles.microIconBtnCompact,
                   !canArchiveDirectly && { opacity: 0.4 },
                   pressed && { backgroundColor: pressedTint },
                 ]}
@@ -407,6 +399,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
         {promptOpen ? (
           <View style={styles.quickPromptRow}>
             <TextInput
+              autoFocus
               value={promptDraft}
               onChangeText={onPromptChange}
               accessibilityLabel={t("followUpPlaceholder")}
@@ -414,8 +407,12 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
               placeholderTextColor={theme.colors.foregroundMuted}
               returnKeyType="send"
               onSubmitEditing={onSendPrompt}
+              onKeyPress={(e) => {
+                if (e.nativeEvent.key === "Escape") onTogglePrompt();
+              }}
               style={[
                 styles.quickInput,
+                compactActions && styles.quickInputCompact,
                 {
                   borderColor: theme.colors.border,
                   backgroundColor: theme.colors.surface0,
@@ -430,6 +427,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
               onPress={onSendPrompt}
               style={[
                 styles.quickSendBtn,
+                compactActions && styles.quickSendBtnCompact,
                 {
                   backgroundColor: hasDraft ? theme.colors.accent : theme.colors.surface2,
                   borderColor: hasDraft ? "transparent" : theme.colors.border,
@@ -497,29 +495,39 @@ export function createMatterBoardPanel(client: PluginClientContext) {
       const q = searchQuery.trim().toLowerCase();
       const matchesQuery = (m: MatterCard) => {
         if (!q) return true;
+        const translatedTitle = translateMatterGeneratedMessage(m.titleMessage, t) ?? "";
+        const translatedSummary = formatMatterActivitySummary(m.summary, m.summaryMessage, t) ?? "";
+        const translatedNeedsUser = translateMatterGeneratedMessage(m.needsUserReasonMessage, t) ?? "";
         return (
           m.title.toLowerCase().includes(q) ||
+          translatedTitle.toLowerCase().includes(q) ||
           (m.summary ?? "").toLowerCase().includes(q) ||
+          translatedSummary.toLowerCase().includes(q) ||
           (m.stage ?? "").toLowerCase().includes(q) ||
           (m.needsUserReason ?? "").toLowerCase().includes(q) ||
-          m.subagents.some((s) => s.title.toLowerCase().includes(q))
+          translatedNeedsUser.toLowerCase().includes(q) ||
+          m.subagents.some(
+            (s) =>
+              s.title.toLowerCase().includes(q) ||
+              (translateMatterGeneratedMessage(s.titleMessage, t) ?? "").toLowerCase().includes(q),
+          )
         );
       };
 
       const activeRaw = all.filter((m: MatterCard) => !m.archived && m.status !== "done").filter(matchesQuery);
       const active = sortMatterCards(activeRaw, sortMode, snapshot?.manualOrder ?? []);
 
-      const doneRaw = all.filter((m: MatterCard) => !m.archived && m.status === "done");
+      const doneRaw = all.filter((m: MatterCard) => !m.archived && m.status === "done").filter(matchesQuery);
       const doneFilter = {
         ...createDefaultMatterFilterState(),
-        query: searchQuery,
+        query: "",
         preset: timePreset,
       };
       const done = filterDoneMatters(doneRaw, doneFilter, Date.now()).items;
 
       const archived = all.filter((m: MatterCard) => m.archived).filter(matchesQuery);
       return { active, done, archived };
-    }, [searchQuery, snapshot, sortMode, timePreset]);
+    }, [searchQuery, snapshot, sortMode, t, timePreset]);
 
     function handleOpenAgent(targetAgentId: string) {
       openMatterAgentInMainPane(client.workspaceLayout(workspaceId), targetAgentId);
@@ -679,6 +687,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
       groups.active.length > 0 || groups.done.length > 0 || groups.archived.length > 0;
 
     const dark = isDarkTheme(theme);
+    const desktopCompact = layout.platform === "web" && !layout.compact;
     const activeChipBg = dark ? "rgba(59, 130, 246, 0.16)" : "rgba(37, 99, 235, 0.09)";
     const activeChipBorder = dark ? "rgba(96, 165, 250, 0.36)" : "rgba(37, 99, 235, 0.28)";
     const activeChipText = dark ? "#60a5fa" : "#2563eb";
@@ -793,17 +802,18 @@ export function createMatterBoardPanel(client: PluginClientContext) {
         </View>
 
         {/* Search bar with leading icon, full-height Android-safe input & clear button */}
-        <View style={styles.searchRow}>
+        <View style={[styles.searchRow, desktopCompact && styles.searchRowCompact]}>
           <View
             style={[
               styles.searchShell,
+              desktopCompact && styles.searchShellCompact,
               {
                 borderColor: theme.colors.border,
                 backgroundColor: theme.colors.surface1,
               },
             ]}
           >
-            <Icon icon={companionIcons.search} size={13} color={theme.colors.foregroundMuted} />
+            <Icon icon={companionIcons.search} size={desktopCompact ? 12 : 13} color={theme.colors.foregroundMuted} />
             <TextInput
               value={searchQuery}
               onChangeText={setSearchQuery}
@@ -811,8 +821,14 @@ export function createMatterBoardPanel(client: PluginClientContext) {
               placeholder={t("search")}
               placeholderTextColor={theme.colors.foregroundMuted}
               returnKeyType="search"
+              onKeyPress={(e) => {
+                if (e.nativeEvent.key === "Escape" && searchQuery.length > 0) {
+                  setSearchQuery("");
+                }
+              }}
               style={[
                 styles.searchInput,
+                desktopCompact && styles.searchInputCompact,
                 { color: theme.colors.foreground },
               ]}
             />
@@ -821,7 +837,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                 accessibilityRole="button"
                 accessibilityLabel={t("clearSearch")}
                 onPress={() => setSearchQuery("")}
-                style={styles.searchClearBtn}
+                style={[styles.searchClearBtn, desktopCompact && styles.searchClearBtnCompact]}
               >
                 <Icon icon={companionIcons.close} size={12} color={theme.colors.foregroundMuted} />
               </Pressable>
@@ -952,6 +968,12 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                           key={card.agentId}
                           card={card}
                           platform={layout.platform}
+                          selected={Boolean(
+                            activeFocusedAgentId &&
+                              (card.agentId === activeFocusedAgentId ||
+                                card.subagents.some((s) => s.agentId === activeFocusedAgentId)),
+                          )}
+                          compactActions={desktopCompact}
                           effectMode={displayPrefs.runningEffect}
                           theme={theme}
                           expandedL2={Boolean(expandedL2Map[card.agentId])}
@@ -1026,6 +1048,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
   },
   searchRow: { paddingHorizontal: 10, paddingTop: 8, paddingBottom: 4 },
+  searchRowCompact: { paddingTop: 6, paddingBottom: 3 },
   searchShell: {
     flexDirection: "row",
     alignItems: "center",
@@ -1036,6 +1059,12 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     borderWidth: StyleSheet.hairlineWidth,
   },
+  searchShellCompact: {
+    minHeight: 30,
+    paddingLeft: 9,
+    paddingRight: 4,
+    borderRadius: 8,
+  },
   searchInput: {
     flex: 1,
     minHeight: 36,
@@ -1045,12 +1074,22 @@ const styles = StyleSheet.create({
     textAlignVertical: "center",
     includeFontPadding: false,
   },
+  searchInputCompact: {
+    minHeight: 28,
+    paddingVertical: 4,
+    fontSize: 12,
+  },
   searchClearBtn: {
     width: 28,
     height: 28,
     borderRadius: 14,
     alignItems: "center",
     justifyContent: "center",
+  },
+  searchClearBtnCompact: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
   },
   centerBox: { flex: 1, alignItems: "center", justifyContent: "center", gap: 10, padding: 20 },
   emptyCard: {
@@ -1078,13 +1117,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 2,
     paddingVertical: 3,
   },
-  cardInner: { width: "100%", paddingHorizontal: 11, paddingVertical: 9, gap: 6 },
-  cardMainPress: { width: "100%", gap: 6 },
-  cardTop: { flexDirection: "row", alignItems: "center", gap: 7, minHeight: 20 },
+  cardInner: { width: "100%", paddingHorizontal: 11, paddingVertical: 6, gap: 4 },
+  cardMainPress: { width: "100%", gap: 3 },
+  cardTop: { flexDirection: "row", alignItems: "center", gap: 7, minHeight: 18 },
   accentBar: { width: 3, height: 14, borderRadius: 999, flexShrink: 0 },
-  cardTitle: { flex: 1, minWidth: 0, fontSize: 13 },
-  cardStatus: { fontSize: 11, flexShrink: 0, maxWidth: "52%" },
-  cardSummary: { fontSize: 12, lineHeight: 17, paddingLeft: 10 },
+  cardTitle: { flex: 1, minWidth: 0, fontSize: 13, lineHeight: 18 },
+  cardStatus: { fontSize: 10.5, lineHeight: 14, fontVariant: ["tabular-nums"], flexShrink: 0, maxWidth: "52%" },
+  cardStatusLabel: { fontSize: 11 },
+  cardSummary: { fontSize: 12, lineHeight: 16, paddingLeft: 10 },
   attentionBanner: {
     flexDirection: "row",
     alignItems: "center",
@@ -1101,16 +1141,12 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: "500",
   },
-  progressRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 10 },
-  progressTrack: { flex: 1, height: 3, borderRadius: 999, overflow: "hidden" },
-  progressFill: { height: "100%", borderRadius: 999 },
-  progressLabel: { fontSize: 10.5, flexShrink: 0 },
   cardFoot: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingLeft: 8,
+    paddingLeft: 4,
     gap: 6,
   },
   footLeft: { flexDirection: "row", alignItems: "center", gap: 6 },
@@ -1124,6 +1160,7 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
     borderRadius: 6,
   },
+  microBtnCompact: { minHeight: 24, paddingVertical: 2 },
   microIconBtn: {
     width: 28,
     height: 28,
@@ -1131,6 +1168,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  microIconBtnCompact: { height: 24 },
   l2Box: {
     marginTop: 2,
     paddingHorizontal: 8,
@@ -1158,11 +1196,23 @@ const styles = StyleSheet.create({
     textAlignVertical: "center",
     includeFontPadding: false,
   },
+  quickInputCompact: {
+    minHeight: 30,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 8,
+    fontSize: 12,
+  },
   quickSendBtn: {
     width: 36,
     height: 36,
     borderRadius: 9,
     alignItems: "center",
     justifyContent: "center",
+  },
+  quickSendBtnCompact: {
+    width: 30,
+    height: 30,
+    borderRadius: 8,
   },
 });

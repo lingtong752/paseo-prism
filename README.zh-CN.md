@@ -22,7 +22,7 @@
 在运行 Paseo 守护进程的机器上执行以下命令。插件的服务端代码会在这台主机上运行，只安装你信任的来源。
 
 ```bash
-paseo plugin install git:lingtong752/paseo-prism --ref v1.0.1
+paseo plugin install git:lingtong752/paseo-prism --ref v1.0.2
 ```
 
 使用插件无需安装 npm 依赖。可用 `paseo plugin ls paseo-prism` 确认插件已运行。若拿到的是源码压缩包，先在主机上解压，再用 `paseo plugin install /path/to/paseo-prism` 指向解压后的目录。市场上架状态见 [Paseo 审核 PR](https://github.com/getpaseo/plugins/pull/6896)。
