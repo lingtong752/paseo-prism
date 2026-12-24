@@ -1,12 +1,14 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, PluginAttachmentSearchPayloadSchema } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const visualReplyKind = "visual-reply";
 export const visualReplyVersion = 1;
 export const maxVisualHtmlBytes = 46_000;
+export const maxVisualPayloadBytes = 64 * 1024;
 
-export const reviewResultKind = "review-result";
-export const reviewResultVersion = 1;
+/** Legacy timeline kind kept solely to silently hide historical review cards from earlier versions. */
+export const legacyReviewResultKind = "review-result";
+export const legacyReviewResultVersion = 1;
 
 export const quotedUserMessageKind = "quoted-user-message";
 export const quotedUserMessageVersion = 1;
@@ -19,46 +21,17 @@ export const forkQuoteKey = "paseo-companion.fork-quote";
 export const sideChatSourceKey = "paseo-companion.source-agent";
 export const legacySideChatSourceKey = "conversation-companion.source-agent";
 export const sideChatLocaleKey = "paseo-companion.side-chat-locale";
+/** Legacy metadata key kept solely to keep historical background reviewer sessions out of board/subagent views. */
 export const reviewSourceKey = "paseo-companion.review-source-agent";
 
 export const visualReplySchema = z.object({
-  title: z.string().min(1).max(160),
+  title: z.string().trim().min(1).max(160),
   subtitle: z.string().max(240).optional(),
   html: z.string().min(1).max(maxVisualHtmlBytes),
   height: z.number().int().min(100).max(900).optional(),
 });
 
 export type VisualReplyPayload = z.output<typeof visualReplySchema>;
-
-export const reviewDiffScopeSchema = z.enum(["uncommitted", "branch"]);
-export type ReviewDiffScope = z.output<typeof reviewDiffScopeSchema>;
-
-export const reviewFindingWireSchema = z.object({
-  id: z.string().min(1),
-  severity: z.enum(["high", "medium", "low"]),
-  file: z.string().min(1),
-  line: z.union([z.number().int().positive(), z.string()]).optional(),
-  title: z.string().min(1),
-  detail: z.string().default(""),
-});
-
-export const reviewResultSchema = z.object({
-  status: z.enum(["running", "completed", "error"]),
-  scope: reviewDiffScopeSchema,
-  branch: z.string().nullable(),
-  baseRef: z.string().nullable(),
-  fileCount: z.number().int().nonnegative(),
-  modelLabel: z.string().min(1),
-  mainProvider: z.string().optional(),
-  reviewerAgentId: z.string().optional(),
-  summary: z.string().default(""),
-  summaryMessage: z.string().optional(),
-  findings: z.array(reviewFindingWireSchema).default([]),
-  error: z.string().optional(),
-  errorMessage: z.string().optional(),
-});
-
-export type ReviewResultPayload = z.output<typeof reviewResultSchema>;
 
 export const quotedSegmentSchema = z.object({
   quote: z.string().min(1),
@@ -74,69 +47,23 @@ export const quotedUserMessageSchema = z.object({
 
 export type QuotedUserMessagePayload = z.output<typeof quotedUserMessageSchema>;
 
-export const workspaceDiffRpc = defineRpc({
-  name: "review.workspace_diff",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    scope: reviewDiffScopeSchema.default("uncommitted"),
-  }),
-  output: z.object({
-    cwd: z.string(),
-    branch: z.string().nullable(),
-    baseRef: z.string().nullable(),
-    scope: reviewDiffScopeSchema,
-    isGitRepo: z.boolean(),
-    workspaceMissing: z.boolean().optional(),
-    stat: z.string(),
-    diff: z.string(),
-    fileCount: z.number().int().nonnegative(),
-    truncated: z.boolean(),
-  }),
-});
-
-export const publishReviewCardRpc = defineRpc({
-  name: "review.publish_card",
-  input: z.object({
-    agentId: z.string().min(1),
-    id: z.string().min(1).max(80),
-    data: reviewResultSchema,
-  }),
-  output: z.object({
-    ok: z.boolean(),
-    id: z.string(),
-  }),
-});
-
 export const publishVisualRpc = defineRpc({
   name: "visual.publish",
-  input: z.object({
-    agentId: z.string().min(1),
-    id: z.string().min(1).max(80).optional(),
-    title: z.string().min(1).max(160),
-    subtitle: z.string().max(240).optional(),
-    html: z.string().min(1).max(maxVisualHtmlBytes),
-    height: z.number().int().min(100).max(900).optional(),
+  input: visualReplySchema.extend({
+    agentId: z.string().trim().min(1),
+    id: z.string().trim().min(1).max(80).optional(),
   }),
   output: z.object({
     ok: z.boolean(),
     id: z.string(),
   }),
-});
-
-const attachmentItemSchema = z.object({
-  id: z.string(),
-  identifier: z.string(),
-  title: z.string(),
-  subtitle: z.string().optional(),
-  url: z.string().url(),
-  text: z.string(),
-  resourceType: z.string(),
 });
 
 export const citeSearchRpc = defineRpc({
   name: "cite.search",
-  input: z.object({ query: z.string() }),
-  output: z.object({
-    items: z.array(attachmentItemSchema),
-  }),
+  // SDK 0.22.1's picker sends only { query }. Accept that wire shape so
+  // the handler can return an empty picker without ever listing unscoped agents.
+  input: z.object({ query: z.string(), workspaceId: z.string().trim().min(1).optional() }),
+  // SDK 0.22.1 requires a URL even for text-only quotes.
+  output: PluginAttachmentSearchPayloadSchema,
 });

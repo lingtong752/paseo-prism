@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cp, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, realpath, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -299,7 +299,9 @@ async function collectFilesSorted(
   const collected: CollectedFileEntry[] = [];
 
   for (const entry of entries) {
-    if (IGNORED_ENTRIES.has(entry.name)) {
+    if (!entry.isDirectory() && !entry.isFile()) throw new Error("Unsafe skill file");
+    if (entry.isFile() && (entry.name === ".DS_Store" ||
+        (currentDir === rootDir && entry.name === SKILL_OWNERSHIP_MARKER))) {
       continue;
     }
     const absPath = path.join(currentDir, entry.name);
@@ -356,7 +358,24 @@ function parseOwnershipMarker(raw: Record<string, unknown> | null): SkillOwnersh
   };
 }
 
+// Walk existing ancestors before recursive mkdir. A dangling link is not a missing directory.
+async function safeDirectoryPath(target: string): Promise<boolean> {
+  const absolute = path.resolve(target);
+  let dir = path.parse(absolute).root;
+  for (const component of absolute.slice(dir.length).split(path.sep)) {
+    dir = path.join(dir, component);
+    try {
+      const info = await lstat(dir);
+      if (!info.isDirectory() || info.isSymbolicLink() || await realpath(dir) !== dir) return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT";
+    }
+  }
+  return true;
+}
+
 async function inspectTargetState(targetPath: string, sourceDigest: string): Promise<SkillTargetState> {
+  if (!await safeDirectoryPath(targetPath)) return "foreign";
   let info;
   try {
     info = await lstat(targetPath);
@@ -390,6 +409,11 @@ async function inspectTargetState(targetPath: string, sourceDigest: string): Pro
     return "foreign";
   }
 
+  try {
+    if (await computeSkillDirectoryDigest(targetPath) !== marker.digest) return "foreign";
+  } catch {
+    return "foreign";
+  }
   return marker.digest === sourceDigest ? "current" : "outdated";
 }
 
@@ -402,6 +426,7 @@ async function copySkillIntoTarget(
   sourceDir: string,
   targetPath: string,
   markerPayload: SkillOwnershipMarkerPayload,
+  expected: "missing" | "outdated",
 ): Promise<void> {
   const sourceExists = await pathExistsAsDirectory(sourceDir);
   if (!sourceExists) {
@@ -409,7 +434,9 @@ async function copySkillIntoTarget(
   }
 
   const parentDir = path.dirname(targetPath);
+  if (!await safeDirectoryPath(parentDir)) throw new Error("Unsafe skill parent");
   await mkdir(parentDir, { recursive: true });
+  if (!await safeDirectoryPath(parentDir)) throw new Error("Unsafe skill parent");
 
   const stagingName = `.${path.basename(targetPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const stagingPath = path.join(parentDir, stagingName);
@@ -419,14 +446,7 @@ async function copySkillIntoTarget(
   let movedTargetToBackup = false;
   let swappedTarget = false;
   try {
-    await mkdir(stagingPath, { recursive: true });
-    // Write ownership marker first so even an interrupted directory never looks foreign.
-    await writeFile(
-      path.join(stagingPath, SKILL_OWNERSHIP_MARKER),
-      `${JSON.stringify(markerPayload, null, 2)}\n`,
-      "utf8",
-    );
-
+    await mkdir(stagingPath);
     await cp(sourceDir, stagingPath, {
       recursive: true,
       force: true,
@@ -440,21 +460,21 @@ async function copySkillIntoTarget(
       "utf8",
     );
 
-    // Swap into place safely. Caller guarantees targetPath is either missing or owned (has valid marker).
-    const targetExists = await lstat(targetPath)
-      .then(() => true)
-      .catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return false;
-        throw error;
-      });
-
-    if (targetExists) {
+    if (await inspectTargetState(stagingPath, markerPayload.digest) !== "current" ||
+        await inspectTargetState(targetPath, markerPayload.digest) !== expected) {
+      throw new Error("Skill changed during staging");
+    }
+    if (expected === "outdated") {
       await rename(targetPath, backupPath);
       movedTargetToBackup = true;
     }
 
     await rename(stagingPath, targetPath);
     swappedTarget = true;
+    if (await inspectTargetState(targetPath, markerPayload.digest) !== "current" ||
+        (movedTargetToBackup && await inspectTargetState(backupPath, markerPayload.digest) !== "outdated")) {
+      throw new Error("Skill verification failed, preserving any backup");
+    }
 
     if (movedTargetToBackup) {
       await rm(backupPath, { recursive: true, force: true });
@@ -472,9 +492,8 @@ async function copySkillIntoTarget(
     }
     throw error;
   } finally {
-    await rm(stagingPath, { recursive: true, force: true }).catch(() => {});
-    if (swappedTarget && movedTargetToBackup) {
-      await rm(backupPath, { recursive: true, force: true }).catch(() => {});
+    if (!swappedTarget && await safeDirectoryPath(parentDir)) {
+      await rm(stagingPath, { recursive: true, force: true }).catch(() => {});
     }
   }
 }
@@ -540,12 +559,12 @@ export async function installOrUpdateSkill(
         if (mode === "update") {
           continue;
         }
-        await copySkillIntoTarget(sourceDir, descriptor.path, markerPayload);
+        await copySkillIntoTarget(sourceDir, descriptor.path, markerPayload, state);
         installedCount += 1;
         continue;
       }
       // state === "outdated"
-      await copySkillIntoTarget(sourceDir, descriptor.path, markerPayload);
+      await copySkillIntoTarget(sourceDir, descriptor.path, markerPayload, state);
       updatedCount += 1;
     }
 

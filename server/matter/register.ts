@@ -19,32 +19,29 @@ import {
   boardToggleMatterHiddenRpc,
   boardUnarchiveMatterRpc,
   boardUpdateMatterRpc,
-  subagentResultKind,
-  subagentResultVersion,
-  type MatterGeneratedMessage,
-  type SubagentBatchEntry,
+  type BoardResolutionInput,
   type WorkspaceBoardSnapshot,
 } from "../../shared/matter-contracts.ts";
 import {
-  DEFAULT_MATTER_ORCHESTRATION_SETTINGS,
   matterOrchestrationSettings,
   normalizeOrchestrationSettings,
   type MatterOrchestrationSettings,
 } from "../../shared/matter-settings.ts";
 import {
-  extractCompletionConclusion,
   RunningActivityProbe,
   type LiveActivity,
 } from "./activity-probe.ts";
 import { MatterActionError } from "./action-error.ts";
 import { archiveMatterWithPaseo, unarchiveMatterWithPaseo } from "./archive-linkage.ts";
 import {
+  assertMatterTarget,
+  buildAgentTree,
   buildWorkspaceBoardSnapshot,
-  extractParentId,
-  fetchWorkspaceAgents,
-  hasActiveSiblingSubagents,
+  collectDescendants,
+  isAgentRunning,
+  requireMatterTarget,
+  fetchBoardAgents,
   isCompanionHelperAgent,
-  shouldSuppressCompletionCard,
 } from "./board-engine.ts";
 import { listProviderOptions } from "./provider-options.ts";
 import {
@@ -53,6 +50,7 @@ import {
   readBundledSkillMarkdown,
   resetCachedPaseoPluginDir,
 } from "./skill-installer.ts";
+import { CompletionBatches } from "./completion-batches.ts";
 import { MatterBoardStore } from "./store.ts";
 import {
   attachMatterToolsHook,
@@ -85,17 +83,38 @@ function digestSnapshot(snapshot: WorkspaceBoardSnapshot): string {
 }
 
 /**
- * Registers the fused matter-board server engine inside paseo-companion:
- * - Strictly filters out companion side chats & AI reviewers (`isCompanionHelperAgent`)
- * - Auto-syncs bundled `skills/matter-board` on startup without overwriting foreign user skills
- * - Honors the host-scoped `enableOrchestration` switch (off by default for zero token bloat)
+ * Prism orchestration defaults to enabled once valid host settings arrive.
+ * Startup only refreshes owned copies and never creates missing skill directories.
  */
-export function registerMatterBoardServer(server: PluginServerContext): () => Promise<void> {
-  const store = new MatterBoardStore();
-  void store.ensureLoaded();
+export function registerMatterBoardServer(
+  server: PluginServerContext,
+  store = new MatterBoardStore(),
+  refreshSkill: () => Promise<unknown> = () => installOrUpdateSkill("update"),
+): () => Promise<void> {
+  let disposed = false;
+  const batches = new CompletionBatches(store);
+  const pending = new Set<Promise<unknown>>();
+  function track<T>(task: Promise<T>): Promise<T> {
+    pending.add(task);
+    const remove = () => pending.delete(task);
+    void task.then(remove, remove);
+    return task;
+  }
 
-  let cachedOrchestrationSettings: MatterOrchestrationSettings =
-    normalizeOrchestrationSettings(DEFAULT_MATTER_ORCHESTRATION_SETTINGS);
+  function tracked<A extends unknown[], T>(fn: (...args: A) => Promise<T>) {
+    return (...args: A): Promise<T> => {
+      if (disposed) return Promise.reject(new Error("Matter board disposed"));
+      return track(fn(...args));
+    };
+  }
+
+  void track(store.ensureLoaded().catch(() => {
+    // The store logged the source error. Subsequent requests retry loading.
+  }));
+
+  const disabled = normalizeOrchestrationSettings({ enableOrchestration: false });
+  let cachedOrchestrationSettings = disabled;
+  let settingsVersion = 0;
   const orchestrationSettings = server.registerSettings(matterOrchestrationSettings);
 
   const applySettingsState = (state: {
@@ -105,30 +124,28 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
     if (state.status === "ready" && state.values) {
       cachedOrchestrationSettings = normalizeOrchestrationSettings(state.values);
     } else {
-      cachedOrchestrationSettings = normalizeOrchestrationSettings(
-        DEFAULT_MATTER_ORCHESTRATION_SETTINGS,
-      );
+      cachedOrchestrationSettings = disabled;
     }
   };
 
-  void orchestrationSettings
-    .read()
-    .then(applySettingsState)
-    .catch((error) => {
-      console.error("[paseo-companion/matter] failed to read orchestration settings:", error);
-    });
+  const readVersion = settingsVersion;
+  void track(orchestrationSettings.read().then((state) => {
+    if (!disposed && readVersion === settingsVersion) applySettingsState(state);
+  }).catch((error) => {
+    console.error("[paseo-prism/matter] failed to read orchestration settings:", error);
+  }));
 
   const cleanups: Array<() => void> = [];
   cleanups.push(
     orchestrationSettings.subscribe((state) => {
-      applySettingsState(state);
+      settingsVersion++;
+      if (!disposed) applySettingsState(state);
     }),
   );
 
-  // Only refresh already plugin-owned skill copies on daemon load (never create new skill directories without explicit user confirmation).
-  void installOrUpdateSkill("update").catch((error) => {
+  void track(refreshSkill().catch((error) => {
     console.error("[paseo-prism/matter] background skill auto-update check failed:", error);
-  });
+  }));
 
   const subscribers = new Map<string, WorkspaceSubscriber>();
   const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -136,24 +153,37 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
   const pendingPush = new Set<string>();
   const activityProbe = new RunningActivityProbe();
   let subscriberSeq = 0;
-  let disposed = false;
+  let lastSnapshotMs = 0;
+  // Order reads by start time. A slower agent list/probe must not win by finishing last.
+  function startSnapshot(): string {
+    lastSnapshotMs = Math.max(Date.now(), lastSnapshotMs + 1);
+    return new Date(lastSnapshotMs).toISOString();
+  }
+
+  function versionSnapshot(snapshot: WorkspaceBoardSnapshot, updatedAt: string) {
+    snapshot.updatedAt = updatedAt;
+    for (const card of snapshot.matters) card.resolutionToken = store.resolutionToken(card);
+    return snapshot;
+  }
 
   async function computeSnapshot(
     paseo: PaseoApi,
     workspaceId: string,
     focusedAgentId?: string | null,
   ): Promise<WorkspaceBoardSnapshot> {
+    const updatedAt = startSnapshot();
     await store.ensureLoaded();
-    const agents = await fetchWorkspaceAgents(paseo, workspaceId);
+    const agents = await fetchBoardAgents(paseo, workspaceId);
     cacheAgentSnapshotsMeta(store, agents);
     const liveActivities = await activityProbe.collectForRunningAgents(paseo, workspaceId, agents);
-    return buildWorkspaceBoardSnapshot({
+    const snapshot = buildWorkspaceBoardSnapshot({
       workspaceId,
       agents,
       store,
       focusedAgentId: focusedAgentId ?? null,
       liveActivities,
     });
+    return versionSnapshot(snapshot, updatedAt);
   }
 
   async function pushToWorkspace(workspaceId: string): Promise<void> {
@@ -166,13 +196,14 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
       return;
     }
 
+    const updatedAt = startSnapshot();
     await store.ensureLoaded();
     if (disposed) return;
     const primaryPaseo = targets[0].paseo;
     let agents;
     let liveActivities: ReadonlyMap<string, LiveActivity>;
     try {
-      agents = await fetchWorkspaceAgents(primaryPaseo, workspaceId);
+      agents = await fetchBoardAgents(primaryPaseo, workspaceId);
       if (disposed) return;
       cacheAgentSnapshotsMeta(store, agents);
       liveActivities = await activityProbe.collectForRunningAgents(primaryPaseo, workspaceId, agents);
@@ -193,10 +224,11 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
             focusedAgentId: sub.focusedAgentId,
             liveActivities,
           });
+          versionSnapshot(snapshot, updatedAt);
           const digest = digestSnapshot(snapshot);
           if (digest === sub.lastDigest) return;
-          sub.lastDigest = digest;
           await sub.push(snapshot);
+          sub.lastDigest = digest;
         } catch (error) {
           console.error("[paseo-companion/matter] failed to push board snapshot:", error);
         }
@@ -235,29 +267,30 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
     const timer = setTimeout(() => {
       debounceTimers.delete(workspaceId);
       if (disposed) return;
-      void runWorkspacePush(workspaceId);
+      void track(runWorkspacePush(workspaceId).catch((error) => console.error("[matter-board] push failed", error)));
     }, 80);
     debounceTimers.set(workspaceId, timer);
   }
 
   const syncInterval = setInterval(() => {
     if (disposed) return;
+    void track(batches.sweep());
     const workspaceIds = new Set(
       Array.from(subscribers.values())
         .filter((sub) => !sub.signal.aborted)
         .map((sub) => sub.workspaceId),
     );
     for (const id of workspaceIds) {
-      void runWorkspacePush(id);
+      void track(runWorkspacePush(id).catch((error) => console.error("[matter-board] push failed", error)));
     }
   }, 4_000);
 
   // 1. RPCs & Live Subscription
-  server.handle(boardGetRpc, async ({ workspaceId, focusedAgentId }, { paseo }) => {
+  server.handle(boardGetRpc, tracked(async ({ workspaceId, focusedAgentId }, { paseo }) => {
     return computeSnapshot(paseo, workspaceId, focusedAgentId);
-  });
+  }));
 
-  server.handle(boardAttentionRpc, async ({ workspaceId, focusedAgentId }, { paseo }) => {
+  server.handle(boardAttentionRpc, tracked(async ({ workspaceId, focusedAgentId }, { paseo }) => {
     const snapshot = await computeSnapshot(paseo, workspaceId, focusedAgentId);
     const topMatter = snapshot.matters.find(
       (item) =>
@@ -273,9 +306,9 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
       topReason: topMatter?.needsUserReason ?? null,
       topMatterTitle: topMatter?.title ?? null,
     };
-  });
+  }));
 
-  server.handle(boardSubscribeContract, async ({ workspaceId, focusedAgentId }, context) => {
+  server.handle(boardSubscribeContract, tracked(async ({ workspaceId, focusedAgentId }, context) => {
     const id = `sub_${++subscriberSeq}`;
     const entry: WorkspaceSubscriber = {
       id,
@@ -289,11 +322,8 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
     subscribers.set(id, entry);
 
     try {
-      const initial = await computeSnapshot(context.paseo, workspaceId, focusedAgentId);
-      if (!context.signal.aborted) {
-        entry.lastDigest = digestSnapshot(initial);
-        await context.push(initial);
-      }
+      // Initial and periodic deliveries share the same serial queue and digest.
+      await runWorkspacePush(workspaceId);
     } catch (error) {
       console.error("[paseo-companion/matter] initial subscription push failed:", error);
     }
@@ -307,10 +337,14 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
         activityProbe.dropWorkspace(workspaceId);
       }
     };
-  });
+  }));
 
-  server.handle(boardSetWorkspacePrefsRpc, async (input, { paseo }) => {
+  server.handle(boardSetWorkspacePrefsRpc, tracked(async (input, { paseo }) => {
     await store.ensureLoaded();
+    if (input.selectedRootAgentId != null) {
+      await requireMatterTarget(paseo, input.workspaceId, input.selectedRootAgentId);
+    }
+    for (const id of new Set(input.manualOrder)) await requireMatterTarget(paseo, input.workspaceId, id);
     store.setWorkspacePrefs(input.workspaceId, {
       ...(input.viewMode !== undefined ? { viewMode: input.viewMode } : {}),
       ...(input.selectedRootAgentId !== undefined
@@ -323,84 +357,107 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
     const snapshot = await computeSnapshot(paseo, input.workspaceId, null);
     scheduleWorkspacePush(input.workspaceId);
     return snapshot;
-  });
+  }));
 
-  server.handle(boardSetSortModeRpc, async ({ workspaceId, sortMode }, { paseo }) => {
+  server.handle(boardSetSortModeRpc, tracked(async ({ workspaceId, sortMode }, { paseo }) => {
     await store.ensureLoaded();
     store.setWorkspaceSortMode(workspaceId, sortMode);
     const snapshot = await computeSnapshot(paseo, workspaceId, null);
     scheduleWorkspacePush(workspaceId);
     return snapshot;
-  });
+  }));
 
-  server.handle(boardSetSortOrderRpc, async ({ workspaceId, orderedAgentIds }, { paseo }) => {
+  server.handle(boardSetSortOrderRpc, tracked(async ({ workspaceId, orderedAgentIds }, { paseo }) => {
     await store.ensureLoaded();
+    for (const id of new Set(orderedAgentIds)) await requireMatterTarget(paseo, workspaceId, id);
     store.setWorkspaceSortOrder(workspaceId, orderedAgentIds);
     const snapshot = await computeSnapshot(paseo, workspaceId, null);
     scheduleWorkspacePush(workspaceId);
     return snapshot;
-  });
+  }));
 
-  server.handle(boardSendMessageRpc, async ({ workspaceId, agentId, message }, { paseo }) => {
-    const result = await sendMessageWithQueueFallback(paseo, agentId, message);
+  server.handle(boardSendMessageRpc, tracked(async ({ workspaceId, agentId, message }, { paseo }) => {
+    await requireMatterTarget(paseo, workspaceId, agentId);
+    const result = await sendMessageWithQueueFallback(paseo, agentId, message, workspaceId);
     if (result.ok) {
       scheduleWorkspacePush(workspaceId);
     }
     return result;
-  });
+  }));
 
-  server.handle(boardClearAttentionRpc, async ({ workspaceId, agentId }, { paseo }) => {
+  async function resolveMatter(paseo: PaseoApi, input: BoardResolutionInput, action: "clear" | "complete") {
+    const { workspaceId, agentId, expectedResolutionToken } = input;
+    const stale = { issue: "stale" } as const;
     await store.ensureLoaded();
-    store.clearAttention(agentId, workspaceId);
-    const snapshot = await computeSnapshot(paseo, workspaceId, null);
+    const target = await requireMatterTarget(paseo, workspaceId, agentId);
+    const agents = await fetchBoardAgents(paseo, workspaceId);
+    const { nodesById, childrenByParent } = buildAgentTree(agents, store);
+    const listed = nodesById.get(agentId)?.agent;
+    assertMatterTarget(listed, workspaceId, agentId);
+    if (target.archivedAt || listed.archivedAt) return stale;
+
+    // A hook may already have observed a new turn while the host list still says idle.
+    const descendants = collectDescendants(agentId, childrenByParent).map(({ node }) => node.agent);
+    for (const agent of [target, listed, ...descendants]) {
+      if (agent.archivedAt) continue;
+      const runtime = store.getRuntime(agent.id);
+      if (isAgentRunning(agent) || agent.status === "error" || agent.attentionReason === "error" ||
+          agent.attentionReason === "permission" || agent.pendingPermissions?.length ||
+          (runtime?.turnStartedAt && !runtime.turnEndedAt)) return stale;
+    }
+
+    // From the final host read through the store write there is no await.
+    const card = buildWorkspaceBoardSnapshot({ workspaceId, agents, store, focusedAgentId: agentId })
+      .matters.find(m => m.agentId === agentId);
+    if (!card || !store.resolveFromBoard(card, action, expectedResolutionToken)) return stale;
     scheduleWorkspacePush(workspaceId);
-    return snapshot;
-  });
+    return computeSnapshot(paseo, workspaceId, agentId);
+  }
 
-  server.handle(boardToggleMatterHiddenRpc, async ({ workspaceId, agentId, hidden }, { paseo }) => {
+  server.handle(boardClearAttentionRpc, tracked((input, { paseo }) => resolveMatter(paseo, input, "clear")));
+  server.handle(boardCompleteMatterRpc, tracked((input, { paseo }) => resolveMatter(paseo, input, "complete")));
+
+  server.handle(boardToggleMatterHiddenRpc, tracked(async ({ workspaceId, agentId, hidden }, { paseo }) => {
     await store.ensureLoaded();
+    await requireMatterTarget(paseo, workspaceId, agentId);
     store.upsertMatter(agentId, { workspaceId, hidden });
     const snapshot = await computeSnapshot(paseo, workspaceId, null);
     scheduleWorkspacePush(workspaceId);
     return snapshot;
-  });
+  }));
 
-  server.handle(boardRestoreAllHiddenRpc, async ({ workspaceId }, { paseo }) => {
+  server.handle(boardRestoreAllHiddenRpc, tracked(async ({ workspaceId }, { paseo }) => {
     await store.ensureLoaded();
-    store.restoreAllHiddenInWorkspace(workspaceId);
+    const ids = new Set(store.hiddenAgentIds(workspaceId));
+    for (const id of ids) await requireMatterTarget(paseo, workspaceId, id);
+    store.restoreAllHiddenInWorkspace(workspaceId, ids);
     const snapshot = await computeSnapshot(paseo, workspaceId, null);
     scheduleWorkspacePush(workspaceId);
     return snapshot;
-  });
+  }));
 
-  server.handle(boardCompleteMatterRpc, async ({ workspaceId, agentId }, { paseo }) => {
-    await store.ensureLoaded();
-    store.completeMatter(agentId, workspaceId);
-    const snapshot = await computeSnapshot(paseo, workspaceId, null);
-    scheduleWorkspacePush(workspaceId);
-    return snapshot;
-  });
-
-  server.handle(boardArchiveMatterRpc, ({ workspaceId, agentId }, { paseo }) => reportActionFailure(async () => {
+  server.handle(boardArchiveMatterRpc, tracked(({ workspaceId, agentId }, { paseo }) => reportActionFailure(async () => {
     await store.ensureLoaded();
     await archiveMatterWithPaseo({ paseo, workspaceId, agentId, store });
     const snapshot = await computeSnapshot(paseo, workspaceId, null);
     scheduleWorkspacePush(workspaceId);
     return snapshot;
-  }));
+  })));
 
-  server.handle(boardUnarchiveMatterRpc, ({ workspaceId, agentId }, { paseo }) => reportActionFailure(async () => {
+  server.handle(boardUnarchiveMatterRpc, tracked(({ workspaceId, agentId }, { paseo }) => reportActionFailure(async () => {
     await store.ensureLoaded();
     await unarchiveMatterWithPaseo({ paseo, workspaceId, agentId, store });
     const snapshot = await computeSnapshot(paseo, workspaceId, null);
     scheduleWorkspacePush(workspaceId);
     return snapshot;
-  }));
+  })));
 
-  server.handle(boardUpdateMatterRpc, async (input, { paseo }) => {
+  server.handle(boardUpdateMatterRpc, tracked(async (input, { paseo }) => {
     await store.ensureLoaded();
+    await requireMatterTarget(paseo, input.workspaceId, input.agentId);
     const patch: Parameters<MatterBoardStore["upsertMatter"]>[1] = {
       workspaceId: input.workspaceId,
+      reportedAt: new Date().toISOString(),
     };
     if (input.title !== undefined) patch.title = input.title;
     if (input.stage !== undefined) patch.stage = input.stage;
@@ -409,337 +466,123 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
     if (input.status !== undefined) patch.reportedStatus = input.status;
     if (input.needsUser !== undefined) patch.needsUser = input.needsUser;
     if (input.needsUserReason !== undefined) patch.needsUserReason = input.needsUserReason;
+    else if (input.needsUser === false) patch.needsUserReason = null;
     if (input.recommendation !== undefined) patch.recommendation = input.recommendation;
 
     store.upsertMatter(input.agentId, patch);
     const snapshot = await computeSnapshot(paseo, input.workspaceId, null);
     scheduleWorkspacePush(input.workspaceId);
     return snapshot;
-  });
+  }));
 
-  server.handle(boardListProviderOptionsRpc, async (input, { paseo }) => {
+  server.handle(boardListProviderOptionsRpc, tracked(async (input, { paseo }) => {
     return listProviderOptions(paseo, input);
-  });
+  }));
 
-  server.handle(boardSkillStatusRpc, async () => getSkillStatus());
-  server.handle(boardSkillInstallRpc, ({ mode }) => reportActionFailure(() => installOrUpdateSkill(mode)));
-  server.handle(boardSkillReadRpc, async () => readBundledSkillMarkdown());
+  server.handle(boardSkillStatusRpc, tracked(async () => getSkillStatus()));
+  server.handle(boardSkillInstallRpc, tracked(({ mode }) => reportActionFailure(() => installOrUpdateSkill(mode))));
+  server.handle(boardSkillReadRpc, tracked(async () => readBundledSkillMarkdown()));
 
-  // 2. Lifecycle hooks (explicitly ignoring companion side chats & AI reviewers)
+  // 2. Lifecycle hooks (explicitly ignoring companion side chats & legacy helper sessions)
   cleanups.push(
-    server.addHook("agent.create.after", async ({ agent }) => {
+    server.addHook("agent.create.after", tracked(async ({ agent }) => {
       try {
         if (isCompanionHelperAgent(agent)) return;
         await store.ensureLoaded();
         store.ensureRuntime(agent.id, agent.workspaceId);
-        scheduleWorkspacePush(agent.workspaceId);
+        scheduleWorkspacePush(agent.parentAgentId ? null : agent.workspaceId);
       } catch (error) {
         console.error("[paseo-companion/matter] agent.create.after error:", error);
       }
-    }),
+    })),
   );
 
   cleanups.push(
-    server.addHook("agent.turn.before", async ({ agent }) => {
+    server.addHook("agent.turn.before", tracked(async ({ agent, turnId }, { paseo }) => {
       try {
         if (isCompanionHelperAgent(agent)) return;
         await store.ensureLoaded();
-        store.recordTurnBefore(agent.id, agent.workspaceId);
-        scheduleWorkspacePush(agent.workspaceId);
+        if (turnId && store.getRuntime(agent.id)?.turnId === turnId) return;
+        store.recordTurnBefore(agent.id, agent.workspaceId, turnId);
+        batches.start(agent, paseo);
+        scheduleWorkspacePush(agent.parentAgentId ? null : agent.workspaceId);
       } catch (error) {
         console.error("[paseo-companion/matter] agent.turn.before error:", error);
       }
-    }),
+    })),
   );
 
-  const parentBatches = new Map<
-    string,
-    {
-      batchId: string;
-      startedAtMs: number;
-      entries: Map<string, { createdAtMs: number; entry: SubagentBatchEntry }>;
-    }
-  >();
-
   cleanups.push(
-    server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
+    server.addHook("agent.turn.after", tracked(async ({ agent, turnId, outcome }, { paseo }) => {
       try {
         if (isCompanionHelperAgent(agent)) return;
         await store.ensureLoaded();
-        const turnStartIso = store.getRuntime(agent.id)?.lastTurnStartedAt ?? null;
-        store.recordTurnAfter(agent.id, agent.workspaceId, outcome);
-        scheduleWorkspacePush(agent.workspaceId);
-
-        // Scheme A unified batch tree completion card:
-        // - While siblings in the same dispatch batch are still running, record this child's
-        //   real conclusion into store + batch buffer and let the live bottom tree flip it
-        //   green in place (zero scattered cards).
-        // - Once the last sibling finishes, emit ONE collapsed batch tree card to the parent timeline.
-        const parentAgentId =
-          typeof (agent as { parentAgentId?: unknown }).parentAgentId === "string"
-            ? (agent as { parentAgentId: string }).parentAgentId.trim()
-            : "";
-        if (parentAgentId && (outcome.kind === "completed" || outcome.kind === "failed")) {
-          const existing = store.getMatter(agent.id);
-          const workspaceAgents = agent.workspaceId
-            ? await fetchWorkspaceAgents(paseo, agent.workspaceId).catch(() => [])
-            : [];
-          const selfSnapshot = workspaceAgents.find((a) => a.id === agent.id);
-          const backgroundWorkCount =
-            (agent as { backgroundWork?: { count?: number } }).backgroundWork?.count ??
-            selfSnapshot?.backgroundWork?.count ??
-            0;
-
-          if (
-            outcome.kind === "completed" &&
-            shouldSuppressCompletionCard({
-              agentId: agent.id,
-              outcomeKind: outcome.kind,
-              backgroundWorkCount,
-              needsUser: existing?.needsUser,
-              workspaceAgents,
-            })
-          ) {
-            return;
-          }
-
-          const tl = await paseo.agents
-            .ref(agent.id)
-            .timeline.refetch({ direction: "tail", projection: "projected", limit: 8 })
-            .catch(() => null);
-          const conclusion = tl && !tl.error ? extractCompletionConclusion(tl.entries as any) : null;
-          const failMsg = outcome.kind === "failed" ? outcome.error?.message?.trim() : "";
-
-          // Persist real completion headline as the card summary so the live batch tree row
-          // immediately shows the real conclusion when flipped green in place.
-          const realSummary = conclusion?.headline || (outcome.kind === "failed" ? failMsg : "");
-          if (realSummary) {
-            if (!existing?.stage || !existing?.summary || existing.summary !== realSummary) {
-              store.upsertMatter(agent.id, {
-                workspaceId: agent.workspaceId ?? null,
-                summary: realSummary,
-              });
-              scheduleWorkspacePush(agent.workspaceId);
-            }
-          }
-
-          const nowMs = Date.now();
-          const finishedAt = new Date(nowMs).toISOString();
-          const turnStartMs = turnStartIso ? Date.parse(turnStartIso) : Number.NaN;
-          const rawAgentCreatedAt = (agent as unknown as { createdAt?: unknown }).createdAt;
-          const createdAtMs = selfSnapshot?.createdAt
-            ? Date.parse(selfSnapshot.createdAt)
-            : typeof rawAgentCreatedAt === "string"
-              ? Date.parse(rawAgentCreatedAt)
-              : nowMs;
-          const durationAnchorMs = !Number.isNaN(turnStartMs)
-            ? turnStartMs
-            : !Number.isNaN(createdAtMs)
-              ? createdAtMs
-              : Number.NaN;
-          const durationMs = !Number.isNaN(durationAnchorMs)
-            ? Math.max(1000, nowMs - durationAnchorMs)
-            : null;
-
-          const failed = outcome.kind === "failed";
-          const realHeadline = conclusion?.headline || (failed ? failMsg : "");
-          const headline = realHeadline || (failed ? "子智能体执行遇到异常，点击查看详情。" : "子智能体已完成当前任务。");
-          const headlineMessage: MatterGeneratedMessage | undefined = realHeadline
-            ? undefined
-            : { key: failed ? "failedSummary" : "completedSummary" };
-          const excerpt = conclusion?.excerpt || headline;
-          const title = agent.title?.trim();
-
-          const entry: SubagentBatchEntry = {
-            agentId: agent.id,
-            workspaceId: agent.workspaceId ?? "",
-            title: title || "子智能体",
-            ...(!title && { titleMessage: { key: "subagentTitle" } }),
-            provider: agent.provider ?? "",
-            model:
-              (agent as { model?: string | null }).model ??
-              store.getAgentSessionMeta(agent.id)?.model ??
-              null,
-            outcome: outcome.kind,
-            headline,
-            ...(headlineMessage && { headlineMessage }),
-            excerpt,
-            ...(!conclusion?.excerpt && headlineMessage && { excerptMessage: headlineMessage }),
-            durationMs,
-            finishedAt,
-          };
-
-          let batch = parentBatches.get(parentAgentId);
-          if (!batch) {
-            batch = {
-              batchId: `${parentAgentId.slice(0, 8)}-${nowMs}`,
-              startedAtMs: !Number.isNaN(createdAtMs) ? createdAtMs : nowMs,
-              entries: new Map(),
-            };
-            parentBatches.set(parentAgentId, batch);
-          }
-          batch.entries.set(agent.id, {
-            createdAtMs: !Number.isNaN(createdAtMs) ? createdAtMs : nowMs,
-            entry,
-          });
-
-          // If any sibling subagent under this parent is still active, stay silent in the timeline:
-          // the live bottom batch tree already updates this node to green in place.
-          if (
-            hasActiveSiblingSubagents({
-              parentAgentId,
-              finishedAgentId: agent.id,
-              workspaceAgents,
-            })
-          ) {
-            return;
-          }
-
-          // Plugin reload resilience: if only this final sibling is in the in-memory batch map,
-          // recover recently completed same-batch siblings from the workspace snapshot.
-          if (batch.entries.size === 1 && !Number.isNaN(createdAtMs)) {
-            const windowMs = 180_000;
-            for (const candidate of workspaceAgents) {
-              if (candidate.id === agent.id || batch.entries.has(candidate.id)) continue;
-              if (isCompanionHelperAgent(candidate) || candidate.status === "closed") continue;
-              if (extractParentId(candidate) !== parentAgentId) continue;
-              const cCreated = candidate.createdAt ? Date.parse(candidate.createdAt) : Number.NaN;
-              const cUpdated = candidate.updatedAt ? Date.parse(candidate.updatedAt) : Number.NaN;
-              if (
-                !Number.isNaN(cCreated) &&
-                Math.abs(cCreated - createdAtMs) <= windowMs &&
-                !Number.isNaN(cUpdated) &&
-                nowMs - cUpdated <= 1_800_000
-              ) {
-                const siblingMatter = store.getMatter(candidate.id);
-                const siblingSummary = siblingMatter?.summary?.trim();
-                const siblingTitle = candidate.title?.trim();
-                const siblingFailed = candidate.status === "error";
-                const fallbackSummary = siblingFailed
-                  ? "子智能体执行遇到异常，点击查看详情。"
-                  : "子智能体已完成当前任务。";
-                const siblingMessage = { key: siblingFailed ? "failedSummary" : "completedSummary" };
-                batch.entries.set(candidate.id, {
-                  createdAtMs: cCreated,
-                  entry: {
-                    agentId: candidate.id,
-                    workspaceId: candidate.workspaceId ?? agent.workspaceId ?? "",
-                    title: siblingTitle || "子智能体",
-                    ...(!siblingTitle && { titleMessage: { key: "subagentTitle" } }),
-                    provider: candidate.provider ?? "",
-                    model:
-                      (candidate as { model?: string | null }).model ??
-                      store.getAgentSessionMeta(candidate.id)?.model ??
-                      null,
-                    outcome: siblingFailed ? "failed" : "completed",
-                    headline: siblingSummary || fallbackSummary,
-                    excerpt: siblingSummary || fallbackSummary,
-                    ...(!siblingSummary && { headlineMessage: siblingMessage, excerptMessage: siblingMessage }),
-                    durationMs:
-                      !Number.isNaN(cUpdated) && cUpdated > cCreated
-                        ? Math.max(1000, cUpdated - cCreated)
-                        : null,
-                    finishedAt: candidate.updatedAt ?? finishedAt,
-                  },
-                });
-              }
-            }
-          }
-
-          const orderedEntries = Array.from(batch.entries.values())
-            .sort((a, b) => a.createdAtMs - b.createdAtMs)
-            .map((item) => ({
-              ...item.entry,
-              durationMs: item.entry.durationMs ?? null,
-            }));
-          const batchId = batch.batchId;
-          parentBatches.delete(parentAgentId);
-
-          const hasAnyFailed = orderedEntries.some((item) => item.outcome === "failed");
-          const totalDurationMs = orderedEntries.reduce(
-            (max, item) => Math.max(max, item.durationMs ?? 0),
-            0,
-          );
-          const primaryEntry = orderedEntries[orderedEntries.length - 1] ?? {
-            ...entry,
-            durationMs: entry.durationMs ?? null,
-          };
-
-          await paseo.agents.ref(parentAgentId).timeline.append({
-            type: "plugin",
-            id: `subagent-batch-${batchId}`,
-            kind: subagentResultKind,
-            version: subagentResultVersion,
-            data: {
-              ...primaryEntry,
-              ...(orderedEntries.length > 1 && {
-                title: `${orderedEntries.length} 个子智能体`,
-                titleMessage: { key: "batchTitle", values: { count: orderedEntries.length } },
-              }),
-              outcome: hasAnyFailed ? "failed" : "completed",
-              durationMs: totalDurationMs > 0 ? totalDurationMs : primaryEntry.durationMs ?? null,
-              finishedAt,
-              batchId,
-              entries: orderedEntries,
-            },
-          });
+        const runtime = store.getRuntime(agent.id);
+        if (runtime?.turnId && runtime.turnId !== turnId) return;
+        if (!runtime?.turnEndedAt) {
+          store.recordTurnAfter(agent.id, agent.workspaceId, outcome, turnId);
         }
+        scheduleWorkspacePush(agent.parentAgentId ? null : agent.workspaceId);
+        await batches.finish(agent, paseo, outcome);
+        scheduleWorkspacePush(agent.parentAgentId ? null : agent.workspaceId);
       } catch (error) {
         console.error("[paseo-companion/matter] agent.turn.after error:", error);
       }
-    }),
+    })),
   );
 
   cleanups.push(
-    server.addHook("agent.permission.before", async ({ agent, request }) => {
+    server.addHook("agent.permission.before", tracked(async ({ agent, request }) => {
       try {
         if (isCompanionHelperAgent(agent)) return;
         await store.ensureLoaded();
         store.recordPermissionBefore(agent.id, agent.workspaceId, request);
-        scheduleWorkspacePush(agent.workspaceId);
+        scheduleWorkspacePush(agent.parentAgentId ? null : agent.workspaceId);
       } catch (error) {
         console.error("[paseo-companion/matter] agent.permission.before error:", error);
       }
-    }),
+    })),
   );
 
   cleanups.push(
-    server.addHook("agent.permission.after", async ({ agent, requestId }) => {
+    server.addHook("agent.permission.after", tracked(async ({ agent, requestId }) => {
       try {
         if (isCompanionHelperAgent(agent)) return;
         await store.ensureLoaded();
         store.recordPermissionAfter(agent.id, agent.workspaceId, requestId);
-        scheduleWorkspacePush(agent.workspaceId);
+        scheduleWorkspacePush(agent.parentAgentId ? null : agent.workspaceId);
       } catch (error) {
         console.error("[paseo-companion/matter] agent.permission.after error:", error);
       }
-    }),
+    })),
   );
 
   cleanups.push(
-    server.addHook("agent.close.after", async ({ agent }) => {
+    server.addHook("agent.close.after", tracked(async ({ agent }, { paseo }) => {
       try {
         if (isCompanionHelperAgent(agent)) return;
         await store.ensureLoaded();
         store.recordAgentClosed(agent.id, agent.workspaceId);
-        scheduleWorkspacePush(agent.workspaceId);
+        await batches.finish(agent, paseo, undefined, "closed");
+        scheduleWorkspacePush(agent.parentAgentId ? null : agent.workspaceId);
       } catch (error) {
         console.error("[paseo-companion/matter] agent.close.after error:", error);
       }
-    }),
+    })),
   );
 
   cleanups.push(
-    server.addHook("agent.archive.after", async ({ agent, archivedAt }) => {
+    server.addHook("agent.archive.after", tracked(async ({ agent, archivedAt }, { paseo }) => {
       try {
         if (isCompanionHelperAgent(agent)) return;
         await store.ensureLoaded();
         store.recordAgentArchived(agent.id, agent.workspaceId, archivedAt);
-        scheduleWorkspacePush(agent.workspaceId);
+        await batches.finish(agent, paseo, undefined, "archived");
+        scheduleWorkspacePush(agent.parentAgentId ? null : agent.workspaceId);
       } catch (error) {
         console.error("[paseo-companion/matter] agent.archive.after error:", error);
       }
-    }),
+    })),
   );
 
   // 3. Tools & role prompt hook (guarded by enableOrchestration + companion helper exclusion)
@@ -748,10 +591,12 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
       store,
       notifyWorkspaceChanged: scheduleWorkspacePush,
       getOrchestrationSettings: () => cachedOrchestrationSettings,
+      tracked,
     }),
   );
 
   return async () => {
+    if (disposed) return;
     disposed = true;
     clearInterval(syncInterval);
     for (const timer of debounceTimers.values()) {
@@ -760,7 +605,6 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
     debounceTimers.clear();
     pendingPush.clear();
     subscribers.clear();
-    resetCachedPaseoPluginDir();
     for (const cleanup of cleanups) {
       try {
         cleanup();
@@ -768,7 +612,24 @@ export function registerMatterBoardServer(server: PluginServerContext): () => Pr
         // ignore teardown errors
       }
     }
-    await store.flushSave();
-    store.dispose();
+    let expired = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // One deadline for all stages. Do not race the last sweep against its own pending append.
+    const deadline = new Promise<void>(resolve => {
+      timer = setTimeout(() => {
+        expired = true;
+        console.warn("[matter-board] timed out draining tasks", pending.size);
+        resolve();
+      }, 5000);
+    });
+    try {
+      await Promise.race([Promise.allSettled([...pending]), deadline]);
+      if (!expired) await Promise.race([batches.sweep(), deadline]);
+      await Promise.race([store.flushSave(), deadline]);
+    } finally {
+      clearTimeout(timer);
+      resetCachedPaseoPluginDir();
+      store.dispose();
+    }
   };
 }

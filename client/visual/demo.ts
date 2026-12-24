@@ -14,15 +14,18 @@ export function createVisualDemo(i18n: PluginClientContext["i18n"]) {
   const percent = new Intl.NumberFormat(i18n.locale, { style: "percent", maximumFractionDigits: 2 });
   const labels = [t("demo.oldCheckout"), t("demo.newCheckout"), t("demo.paymentCallback")];
   const colors = ["danger", "success", "accent"];
-  const bars = (values: string[], widths: number[]) => values.map((value, index) => ({
-    label: labels[index],
-    value,
-    width: widths[index],
-    color: colors[index],
-  }));
+  const bars = (values: number[], format: (value: number) => string) => {
+    const max = Math.max(0, ...values);
+    return values.map((value, index) => ({
+      label: labels[index],
+      value: format(value),
+      width: max ? (value / max) * 100 : 0,
+      color: colors[index],
+    }));
+  };
   const datasets = {
-    p99: bars([240, 95, 68].map((value) => t("demo.milliseconds", { value })), [80, 32, 23]),
-    err: bars([0.0142, 0.0001, 0.0002].map((value) => percent.format(value)), [72, 4, 6]),
+    p99: bars([240, 95, 68], (value) => t("demo.milliseconds", { value })),
+    err: bars([0.0142, 0.0001, 0.0002], (value) => percent.format(value)),
   };
   const stats = [
     { label: t("demo.latencyDrop"), value: percent.format(-0.604), color: "success" },

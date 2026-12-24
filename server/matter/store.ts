@@ -1,9 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import type {
   BoardViewMode,
+  MatterCard,
   MatterCardStatus,
   MatterReportStatus,
   MatterSortMode,
@@ -15,6 +16,9 @@ export interface PersistedMatterRecord {
   title: string | null;
   stage: string | null;
   summary: string | null;
+  autoSummary?: boolean;
+  reportedAt?: string | null;
+  reportRevision?: number;
   progress: number | null;
   reportedStatus: MatterReportStatus | null;
   needsUser: boolean;
@@ -46,8 +50,11 @@ export interface PersistedAgentRuntimeRecord {
   lastError: string | null;
   lastErrorAt: string | null;
   lastTurnOutcome: "completed" | "failed" | "canceled" | null;
-  lastTurnStartedAt: string | null;
-  lastTurnAt: string | null;
+  batchId: string | null;
+  batchDelivered: boolean;
+  turnId: string | null;
+  turnStartedAt: string | null;
+  turnEndedAt: string | null;
   pendingPermissions: Record<
     string,
     {
@@ -164,6 +171,10 @@ function normalizeMatterRecord(key: string, raw: unknown): PersistedMatterRecord
     workspaceId: typeof raw.workspaceId === "string" ? raw.workspaceId : null,
     title: typeof raw.title === "string" ? raw.title : null,
     stage: typeof raw.stage === "string" ? raw.stage : null,
+    reportedAt: typeof raw.reportedAt === "string" ? raw.reportedAt : null,
+    reportRevision: typeof raw.reportRevision === "number" && Number.isSafeInteger(raw.reportRevision)
+      ? raw.reportRevision : 0,
+    autoSummary: raw.autoSummary === true,
     summary: typeof raw.summary === "string" ? raw.summary : null,
     progress: progressRaw === null ? null : Math.max(0, Math.min(100, Math.round(progressRaw))),
     reportedStatus,
@@ -334,8 +345,13 @@ function normalizeRuntimeRecord(key: string, raw: unknown): PersistedAgentRuntim
     lastError: typeof raw.lastError === "string" ? raw.lastError : null,
     lastErrorAt: typeof raw.lastErrorAt === "string" ? raw.lastErrorAt : null,
     lastTurnOutcome,
-    lastTurnStartedAt: typeof raw.lastTurnStartedAt === "string" ? raw.lastTurnStartedAt : null,
-    lastTurnAt: typeof raw.lastTurnAt === "string" ? raw.lastTurnAt : null,
+    batchDelivered: raw.batchDelivered === true,
+    batchId: typeof raw.batchId === "string" ? raw.batchId : null,
+    turnId: typeof raw.turnId === "string" ? raw.turnId : null,
+    turnStartedAt: typeof raw.turnStartedAt === "string" ? raw.turnStartedAt :
+      typeof raw.lastTurnStartedAt === "string" ? raw.lastTurnStartedAt : null,
+    turnEndedAt: typeof raw.turnEndedAt === "string" ? raw.turnEndedAt :
+      lastTurnOutcome && typeof raw.lastTurnAt === "string" ? raw.lastTurnAt : null,
     pendingPermissions: pending,
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
   };
@@ -386,6 +402,7 @@ export class MatterBoardStore {
     sessionMeta: {},
   };
   private loaded = false;
+  private diskContent: string | null = null;
   private dirty = false;
   private disposed = false;
   private writeRevision = 0;
@@ -421,8 +438,10 @@ export class MatterBoardStore {
   async ensureLoaded(): Promise<void> {
     if (this.loaded) return;
     if (this.loadPromise) return this.loadPromise;
-    this.loadPromise = this.readFromDisk().finally(() => {
+    this.loadPromise = this.readFromDisk().then(() => {
+      this.dirty = false;
       this.loaded = true;
+    }).finally(() => {
       this.loadPromise = null;
     });
     return this.loadPromise;
@@ -430,20 +449,30 @@ export class MatterBoardStore {
 
   private async readFromDisk(): Promise<void> {
     if (!this.persistToDisk) return;
+    let source = stateFilePath();
     try {
-      let content: string;
-      try {
-        content = await readFile(stateFilePath(), "utf8");
-      } catch {
-        try {
-          content = await readFile(legacyCompanionStateFilePath(), "utf8");
-        } catch {
-          // Read-only fallback migration from standalone matter-board if present.
-          content = await readFile(legacyStateFilePath(), "utf8");
-        }
+      let content: string | null = null;
+      for (source of [stateFilePath(), legacyCompanionStateFilePath(), legacyStateFilePath()]) {
+        content = await this.readIfPresent(source);
+        if (content !== null) break;
+      }
+      this.diskContent = source === stateFilePath() ? content : null;
+      if (content === null) {
+        this.data = { version: 1, matters: {}, workspaces: {}, runtime: {}, sessionMeta: {} };
+        return;
       }
       const parsed: unknown = JSON.parse(content);
-      if (!isObjectRecord(parsed)) return;
+      if (!isObjectRecord(parsed) || !isObjectRecord(parsed.matters) ||
+          (parsed.version !== undefined && parsed.version !== 1)) {
+        throw new Error("Invalid or unsupported matter board state");
+      }
+      for (const field of ["matters", "workspaces", "runtime", "sessionMeta"]) {
+        const records = parsed[field];
+        if (records !== undefined && (!isObjectRecord(records) ||
+            Object.values(records).some((record) => !isObjectRecord(record)))) {
+          throw new Error("Invalid board state field: " + field);
+        }
+      }
 
       const matters: Record<string, PersistedMatterRecord> = {};
       if (isObjectRecord(parsed.matters)) {
@@ -478,9 +507,18 @@ export class MatterBoardStore {
       }
 
       this.data = { version: 1, matters, workspaces, runtime, sessionMeta };
-    } catch {
-      // First run or unreadable file: start clean and overwrite on next write.
-      this.data = { version: 1, matters: {}, workspaces: {}, runtime: {}, sessionMeta: {} };
+    } catch (error) {
+      console.error("[matter-board] state unreadable, writes blocked:", source, error);
+      throw error;
+    }
+  }
+
+  private async readIfPresent(file: string): Promise<string | null> {
+    try {
+      return await readFile(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
     }
   }
 
@@ -509,7 +547,11 @@ export class MatterBoardStore {
         const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
         try {
           await writeFile(tmp, snapshot, "utf8");
+          if (await this.readIfPresent(target) !== this.diskContent) {
+            throw new Error("Board state changed externally, refusing overwrite: " + target);
+          }
           await rename(tmp, target);
+          this.diskContent = snapshot;
         } catch (error) {
           await unlink(tmp).catch(() => {});
           throw error;
@@ -536,6 +578,10 @@ export class MatterBoardStore {
     const prev = this.data.matters[agentId];
     const nextReportedStatus: MatterReportStatus | null =
       patch.reportedStatus !== undefined ? patch.reportedStatus : prev?.reportedStatus ?? null;
+    // An explicit new decision supersedes a previous acknowledgement even
+    // when both timestamps are identical. Ordinary edits retain the ack.
+    const raisedAttention = patch.reportedAt != null &&
+      (patch.needsUser === true || patch.reportedStatus === "waiting_user" || patch.reportedStatus === "blocked");
 
     let completedAt: string | null;
     if (patch.completedAt !== undefined) {
@@ -582,6 +628,10 @@ export class MatterBoardStore {
       workspaceId: patch.workspaceId !== undefined ? patch.workspaceId : prev?.workspaceId ?? null,
       title: patch.title !== undefined ? patch.title : prev?.title ?? null,
       stage: patch.stage !== undefined ? patch.stage : prev?.stage ?? null,
+      reportedAt: patch.reportedAt ?? prev?.reportedAt ?? null,
+      // Distinguish even identical reports that arrived in the same millisecond.
+      reportRevision: (prev?.reportRevision ?? 0) + (patch.reportedAt != null ? 1 : 0),
+      autoSummary: patch.summary !== undefined ? patch.autoSummary === true : prev?.autoSummary,
       summary: patch.summary !== undefined ? patch.summary : prev?.summary ?? null,
       progress:
         patch.progress !== undefined
@@ -595,8 +645,8 @@ export class MatterBoardStore {
         patch.needsUserReason !== undefined ? patch.needsUserReason : prev?.needsUserReason ?? null,
       recommendation:
         patch.recommendation !== undefined ? patch.recommendation : prev?.recommendation ?? null,
-      attentionAckAt:
-        patch.attentionAckAt !== undefined ? patch.attentionAckAt : prev?.attentionAckAt ?? null,
+      attentionAckAt: patch.attentionAckAt !== undefined ? patch.attentionAckAt :
+        raisedAttention ? null : prev?.attentionAckAt ?? null,
       hidden,
       archived,
       archivedAt,
@@ -611,6 +661,53 @@ export class MatterBoardStore {
     this.markDirty();
     this.scheduleSave();
     return next;
+  }
+
+  // Capture values, never a mutable runtime reference, before the tool refreshes the host.
+  attentionVersion(agentId: string): string {
+    const record = this.getMatter(agentId);
+    const runtime = this.getRuntime(agentId);
+    return JSON.stringify([
+      record?.reportRevision, record?.reportedAt, record?.attentionAckAt, record?.reportedStatus,
+      record?.needsUser, record?.needsUserReason, runtime?.turnId, runtime?.turnStartedAt,
+      runtime?.turnEndedAt, runtime?.lastErrorAt, runtime?.pendingPermissions,
+    ]);
+  }
+
+  resolutionToken(card: MatterCard): string {
+    const record = this.getMatter(card.agentId);
+    // statusChangedAt stays fixed on repeat reports. Include alerts from descendants
+    // as well, since acknowledging the parent also acknowledges their errors.
+    return createHash("sha256").update(JSON.stringify([
+      card.workspaceId, card.agentId, card.turnId, card.turnStartedAt, card.turnEndedAt,
+      card.status, card.statusChangedAt, card.reportedStatus, card.needsUser,
+      record?.reportedAt, record?.reportRevision ?? 0, record?.attentionAckAt,
+      card.attentions,
+    ])).digest("base64url");
+  }
+
+  // The RPC builds the current card after its last host read. Keep comparison
+  // and mutation synchronous so a hook or matter_update cannot run between them.
+  resolveFromBoard(card: MatterCard, action: "clear" | "complete", expectedToken?: string): boolean {
+    const { agentId, workspaceId } = card;
+    const runtime = this.getRuntime(agentId);
+    if (card.archived || card.hidden || card.agentStatus === "error" || card.hasLiveError || card.status === "working" || card.hasRunningDescendant ||
+        card.agentStatus === "running" || card.agentStatus === "initializing" ||
+        (runtime?.turnStartedAt && !runtime.turnEndedAt) ||
+        card.attentions.some(item => item.source === "permission" || item.source === "subagent_permission") ||
+        (card.status === "waiting_user" && !card.attentions.some(item => item.source === "reported"))) {
+      return false;
+    }
+    // Legacy requests carry no proof of which user decision was displayed.
+    if (expectedToken === undefined) {
+      if (card.status === "waiting_user" || card.status === "error") return false;
+    } else if (expectedToken !== this.resolutionToken(card)) {
+      return false;
+    }
+
+    if (action === "complete") this.completeMatter(agentId, workspaceId);
+    else this.clearAttention(agentId, workspaceId);
+    return true;
   }
 
   completeMatter(agentId: string, workspaceId: string | null): PersistedMatterRecord {
@@ -679,6 +776,14 @@ export class MatterBoardStore {
   ): { statusChangedAt: string; completedAt: string | null } {
     const prev = this.data.matters[agentId];
 
+    // A freshly observed active turn can precede the lifecycle hook (e.g. plugin reload).
+    if (prev?.reportedStatus === "done" && status === "working") {
+      prev.reportedStatus = null;
+      prev.completedAt = null;
+      this.markDirty();
+      this.scheduleSave();
+    }
+
     // Case 1: First observation (no record yet or missing lastCardStatus)
     if (!prev || prev.lastCardStatus === null) {
       const statusChangedAt = prev?.statusChangedAt ?? fallbackChangedAt;
@@ -714,8 +819,7 @@ export class MatterBoardStore {
           updatedAt: fallbackChangedAt,
         };
       }
-      this.markDirty();
-      this.scheduleSave();
+      // Keep the initial baseline in memory. Only a transition requires a save.
       return { statusChangedAt, completedAt };
     }
 
@@ -729,8 +833,6 @@ export class MatterBoardStore {
           if (!prev.statusChangedAt) {
             prev.statusChangedAt = statusChangedAt;
           }
-          this.markDirty();
-          this.scheduleSave();
           return { statusChangedAt, completedAt: backfilled };
         }
         return { statusChangedAt, completedAt: prev.completedAt };
@@ -755,7 +857,7 @@ export class MatterBoardStore {
     const prev = this.data.matters[agentId];
     const nextStatus =
       prev?.reportedStatus === "waiting_user" || prev?.reportedStatus === "blocked"
-        ? "working"
+        ? null
         : prev?.reportedStatus ?? null;
     return this.upsertMatter(agentId, {
       workspaceId: workspaceId ?? prev?.workspaceId ?? null,
@@ -767,11 +869,17 @@ export class MatterBoardStore {
     });
   }
 
-  restoreAllHiddenInWorkspace(workspaceId: string): number {
+  hiddenAgentIds(workspaceId: string): string[] {
+    return Object.values(this.data.matters)
+      .filter((record) => record.workspaceId === workspaceId && record.hidden)
+      .map((record) => record.agentId);
+  }
+
+  restoreAllHiddenInWorkspace(workspaceId: string, verified: ReadonlySet<string>): number {
     let restored = 0;
     const now = new Date().toISOString();
     for (const record of Object.values(this.data.matters)) {
-      if (record.workspaceId === workspaceId && record.hidden) {
+      if (record.workspaceId === workspaceId && record.hidden && verified.has(record.agentId)) {
         record.hidden = false;
         record.updatedAt = now;
         restored += 1;
@@ -866,8 +974,11 @@ export class MatterBoardStore {
       lastError: null,
       lastErrorAt: null,
       lastTurnOutcome: null,
-      lastTurnStartedAt: null,
-      lastTurnAt: null,
+      batchId: null,
+      batchDelivered: false,
+      turnId: null,
+      turnStartedAt: null,
+      turnEndedAt: null,
       pendingPermissions: {},
       updatedAt: new Date().toISOString(),
     };
@@ -875,13 +986,36 @@ export class MatterBoardStore {
     return created;
   }
 
-  recordTurnBefore(agentId: string, workspaceId: string | null): void {
+  recordBatchDelivery(agentId: string, batchId: string): void {
+    const runtime = this.getRuntime(agentId);
+    if (runtime?.batchId !== batchId || runtime.batchDelivered) return;
+    runtime.batchDelivered = true;
+    this.markDirty();
+    this.scheduleSave();
+  }
+
+  recordTurnBefore(agentId: string, workspaceId: string | null, turnId: string | null = null): void {
     const rec = this.ensureRuntime(agentId, workspaceId);
     const now = new Date().toISOString();
     rec.lastError = null;
     rec.lastErrorAt = null;
-    rec.lastTurnStartedAt = now;
-    rec.lastTurnAt = now;
+    rec.batchId = null;
+    rec.batchDelivered = false;
+    rec.turnId = turnId;
+    // Hosts may omit turn IDs. Keep the fallback key unique across rapid starts.
+    rec.turnStartedAt = !turnId && rec.turnStartedAt && rec.turnStartedAt >= now
+      ? new Date(Date.parse(rec.turnStartedAt) + 1).toISOString() : now;
+    rec.turnEndedAt = null;
+    rec.lastTurnOutcome = null;
+    const matter = this.getMatter(agentId);
+    if (matter?.autoSummary) {
+      matter.summary = null;
+      matter.autoSummary = false;
+    }
+    if (matter?.reportedStatus === "done") {
+      matter.reportedStatus = null;
+      matter.completedAt = null;
+    }
     rec.updatedAt = now;
     this.markDirty();
     this.scheduleSave();
@@ -891,11 +1025,14 @@ export class MatterBoardStore {
     agentId: string,
     workspaceId: string | null,
     outcome: { kind: "completed" } | { kind: "failed"; error: { message: string } } | { kind: "canceled"; reason: string },
+    turnId: string | null = null,
   ): void {
     const rec = this.ensureRuntime(agentId, workspaceId);
     const now = new Date().toISOString();
+    if (turnId && rec.turnId && turnId !== rec.turnId) return;
     rec.lastTurnOutcome = outcome.kind;
-    rec.lastTurnAt = now;
+    rec.turnId = turnId ?? rec.turnId;
+    rec.turnEndedAt = now;
     if (outcome.kind === "failed") {
       rec.lastError = outcome.error.message || "执行失败";
       rec.lastErrorAt = now;
@@ -939,6 +1076,7 @@ export class MatterBoardStore {
 
   recordAgentClosed(agentId: string, workspaceId: string | null): void {
     const rec = this.ensureRuntime(agentId, workspaceId);
+    if (rec.turnStartedAt && !rec.turnEndedAt) rec.turnEndedAt = new Date().toISOString();
     rec.pendingPermissions = {};
     rec.lastError = null;
     rec.lastErrorAt = null;
@@ -956,6 +1094,7 @@ export class MatterBoardStore {
     const effectiveArchivedAt =
       typeof archivedAt === "string" && archivedAt.trim() ? archivedAt.trim() : now;
     const rec = this.ensureRuntime(agentId, workspaceId);
+    if (rec.turnStartedAt && !rec.turnEndedAt) rec.turnEndedAt = new Date().toISOString();
     rec.pendingPermissions = {};
     rec.lastError = null;
     rec.lastErrorAt = null;

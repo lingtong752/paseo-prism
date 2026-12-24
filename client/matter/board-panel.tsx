@@ -1,400 +1,373 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  useRpc,
+  useAgent, usePaseo, useRpc,
   useTranslation,
   useWorkspaceLayout,
   type PluginClientContext,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
-import { Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   boardArchiveMatterRpc,
   boardClearAttentionRpc,
   boardCompleteMatterRpc,
   boardSendMessageRpc,
-  boardSetSortModeRpc,
+  boardGetRpc, boardSetSortOrderRpc, boardSetSortModeRpc,
   boardSetWorkspacePrefsRpc,
   boardUnarchiveMatterRpc,
-  type MatterCard,
+  type MatterCard, type MatterAttentionItem,
   type MatterSortMode,
 } from "../../shared/matter-contracts";
 import { companionIcons } from "../icons";
+import { useCompanionPreferences } from "../settings";
 import { CometCardFrame, isDarkTheme, statusSurfaceColors } from "../status/comet-border";
 import { useSidebarDisplayPrefs } from "../status/display-prefs";
 import { captionStyle, headingStyle, type Theme } from "../ui-kit";
 import { useSharedWorkspaceBoard } from "./board-store";
 import {
   createDefaultMatterFilterState,
-  filterDoneMatters,
+  filterDoneMatters, formatTimeFilterButtonLabel, matchesMatterSearchQuery,
   type MatterTimeRangePreset,
 } from "./done-filter";
 import { formatMatterActionFailure, translateMatterGeneratedMessage } from "./generated-message";
 import { matterMessages, type MatterTranslate } from "./messages";
 import {
   formatMatterActivitySummary,
-  formatMatterRelativeTime,
   mapMatterCardToLiveStatus,
   matterStatusLabel,
   sanitizeMatterSummary,
-  shortenModelLabel,
 } from "./model";
 import { openMatterAgentInMainPane } from "./open-agent";
-import { sortMatterCards } from "./sort-order";
+import { applySubsetOrderToFull, moveIdByDelta, sortMatterCards } from "./sort-order";
+
+import {
+  Action as PanelAction, AgentRow, SectionHeader, Segments, TaskList, Timer, agentRowHeight, panelColors, type Palette,
+} from "./execution-panel-elements";
+import {
+  agentClock, agentElapsedMs, boundApproval, buildNestedSubagentBatchTree, formatCompactElapsed, rowElapsedMs,
+  matchesApproval, sampleApproval, summarizeSubagentBatchPurpose, visibleTreeRows,
+  type AgentTone, type ApprovalBinding, type BatchAgent, type TreeRow,
+} from "./execution-panel-model";
+import { observeSubtasks, type TaskState } from "./execution-timeline";
+
+// Native labels may wrap, while the shared control keeps a single line.
+function Action(props: Parameters<typeof PanelAction>[0]) {
+  if (agentRowHeight < 44) return <PanelAction {...props} />;
+  const { label, accessibilityLabel, disabled, expanded, onPress, color } = props;
+  return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel ?? label}
+    accessibilityState={{ disabled, expanded }} disabled={disabled} onPress={onPress}
+    style={({ pressed }) => [styles.touchAction, { opacity: pressed || disabled ? 0.55 : 1 }]}>
+    <Text style={[styles.detail, { color }]}>{label}</Text>
+  </Pressable>;
+}
+
+const isPermission = (item: MatterAttentionItem) =>
+  item.source === "permission" || item.source === "subagent_permission";
+const running = (status: string) => status === "running" || status === "initializing";
+
+function hasActiveWorkOrApproval(card: MatterCard) {
+  return running(card.agentStatus) || card.hasRunningDescendant || card.attentions.some(isPermission) ||
+    [...card.subagents, ...(card.batchMembers ?? [])].some(member =>
+      member.pendingPermissionCount > 0 || running(member.status));
+}
+
+function protectedMatter(card: MatterCard) {
+  return card.archived || card.hidden || card.agentStatus === "error" || !!card.hasLiveError || card.status === "working" || hasActiveWorkOrApproval(card) ||
+    (card.status === "waiting_user" && !card.attentions.some(item => item.source === "reported"));
+}
+
+function attentionCleared(card: MatterCard) {
+  // An explicit working report can remain after acknowledging a historical error.
+  return !card.archived && !card.hidden && !card.hasLiveError && card.agentStatus !== "error" &&
+    !hasActiveWorkOrApproval(card) && !card.needsUser && !card.attentions.length &&
+    card.status !== "waiting_user" && card.status !== "error";
+}
+
+function cardRows(card: MatterCard, t: MatterTranslate, previous: readonly TreeRow[] = []) {
+  const old = new Map(previous.map(row => [row.id, row]));
+  const now = Date.now();
+  const members = card.batchMembers ?? card.subagents;
+  const parents = new Set(members.filter(m => !m.parentAgentId || m.parentAgentId === card.agentId)
+    .map(m => m.agentId));
+  const approvals = new Set(card.attentions.filter(isPermission).map(item => item.agentId));
+  const agents: BatchAgent[] = members.map((m, index) => {
+    const prior = old.get(m.agentId);
+    const workspaceId = m.workspaceId ?? card.workspaceId;
+    const tone = m.pendingPermissionCount || approvals.has(m.agentId) ? "permission" :
+      running(m.status) ? "running" : m.status === "error" || m.lastError || m.turnOutcome === "failed" ? "error" :
+      m.turnOutcome === "canceled" ? "stopped" : "done";
+    return {
+      id: m.agentId,
+      workspaceId,
+      parentId: m.parentAgentId && parents.has(m.parentAgentId) ? m.parentAgentId : card.agentId,
+      title: translateMatterGeneratedMessage(m.titleMessage, t) ?? m.title,
+      tone,
+      ...agentClock(tone, m, prior?.observedAtMs != null && prior.workspaceId === workspaceId ? prior : undefined, now),
+      // The wire format provides batch order but no per-member creation time.
+      createdAtMs: index,
+      provider: m.provider,
+      model: m.model,
+      modeId: m.modeId,
+    };
+  });
+  return buildNestedSubagentBatchTree(card.agentId, agents, new Set(agents.map(a => a.id)), true);
+}
+
+function cardMatches(card: MatterCard, query: string, t: MatterTranslate) {
+  if (!query.trim()) return true;
+  return matchesMatterSearchQuery({
+    title: [card.title, translateMatterGeneratedMessage(card.titleMessage, t),
+      ...(card.batchMembers ?? card.subagents).flatMap(m => [m.title, translateMatterGeneratedMessage(m.titleMessage, t)])].join("\n"),
+    summary: [card.summary, translateMatterGeneratedMessage(card.summaryMessage, t)].join("\n"),
+    stage: card.stage,
+    needsUserReason: [card.needsUserReason, translateMatterGeneratedMessage(card.needsUserReasonMessage, t)].join("\n"),
+  }, query);
+}
+
+type RunAction = (action: () => Promise<void>) => void;
+type AgentHandle = ReturnType<ReturnType<typeof usePaseo>["agents"]["ref"]>;
+
+function useBoardAgent(id: string, hostId: string, workspaceId: string) {
+  const paseo = usePaseo();
+  const ref = useAgent(id, agent =>
+    agent.hostId === hostId && agent.ref.hostId === hostId && agent.ref.id === id &&
+    agent.workspaceId === workspaceId ? agent.ref : null);
+  return useMemo(() => ref ? paseo.agents.ref(ref) : null, [paseo, ref]);
+}
+
+// The engine labels an approval with the request title, falling back to its
+// tool name. An unchanged description alone cannot establish that identity.
+type BoardApproval = ApprovalBinding & { label?: string; description?: string };
+function sampleBoardApproval(requests: Parameters<typeof sampleApproval>[0]): BoardApproval | null {
+  const binding = sampleApproval(requests);
+  if (!binding) return null;
+  const label = requests[0].title?.trim() || requests[0].name?.trim();
+  return { ...binding, label, description: requests[0].description?.trim() };
+}
+
+async function submitApproval(handle: AgentHandle, agentId: string, workspaceId: string,
+  binding: BoardApproval, stillShown: () => boolean) {
+  const before = (await handle.refresh())?.agent;
+  if (!stillShown() || before?.id !== agentId || before.workspaceId !== workspaceId ||
+      !matchesApproval(binding, before.pendingPermissions) ||
+      sampleBoardApproval(before.pendingPermissions)?.label !== binding.label) return false;
+  await handle.respondToPermission({ requestId: binding.requestId, response: { behavior: "allow" } });
+  const after = (await handle.refresh())?.agent;
+  return after?.id === agentId && after.workspaceId === workspaceId &&
+    !after.pendingPermissions.some(request => request.id === binding.requestId);
+}
+
+function Approval({ card, id, hostId, workspaceId, colors, busy, connected, run, open, submitted }: {
+  card: MatterCard; id: string; hostId: string; workspaceId: string; colors: Palette; busy: boolean; connected: boolean;
+  run: RunAction; open(): void; submitted: Set<string>;
+}) {
+  const { t } = useTranslation(matterMessages);
+  const toast = useToast();
+  const handle = useBoardAgent(id, hostId, workspaceId);
+  const requests = card.attentions.filter(item => isPermission(item) && item.agentId === id);
+  const item = requests.length === 1 ? requests[0] : null;
+  const member = (card.batchMembers ?? card.subagents).find(m => m.agentId === id);
+  const expected = connected && !card.archived && (!member || member.pendingPermissionCount === 1)
+    ? item?.permissionId : null;
+  const boardLabel = item?.summaryMessage?.values?.label;
+  const [sample, setSample] = useState<BoardApproval | null>(null);
+  const activity = useAgent(id, agent => agent.lastActivityAt);
+  useEffect(() => {
+    let current = true;
+    setSample(null);
+    if (handle && expected) {
+      void handle.refresh().then(result => {
+        const agent = result?.agent;
+        if (current && agent?.id === id && agent.workspaceId === workspaceId) {
+          setSample(sampleBoardApproval(agent.pendingPermissions));
+        }
+      }).catch(() => {});
+    }
+    return () => { current = false; };
+  }, [expected, id, workspaceId, handle, activity]);
+  const binding = expected && sample &&
+    (!boardLabel || boardLabel === sample.label) &&
+    (!item?.detail?.trim() || item.detail.trim() === sample.description) &&
+    boundApproval(sample, expected) ? sample : null;
+  const shown = useRef<ApprovalBinding | null>(null);
+  useLayoutEffect(() => {
+    shown.current = binding;
+    return () => { shown.current = null; };
+  }, [binding]);
+  const key = JSON.stringify([hostId, workspaceId, id, expected]);
+  const title = translateMatterGeneratedMessage(item?.agentTitleMessage, t) ?? item?.agentTitle ?? member?.title ?? card.title;
+  function allow() {
+    if (!handle || !binding || submitted.has(key)) return;
+    run(async () => {
+      if (submitted.has(key) || shown.current !== binding) return;
+      submitted.add(key);
+      try {
+        const confirmed = await submitApproval(handle, id, workspaceId, binding, () => shown.current === binding);
+        if (!confirmed) throw new Error();
+        toast.show(t("panelApprovalSuccess"), { variant: "success" });
+      } catch {
+        toast.error(t("panelApprovalFailed"));
+        if (shown.current) open();
+      }
+    });
+  }
+  return <View style={[styles.approval, { borderLeftColor: colors.marks.permission }]}>
+    <Text selectable style={[styles.detail, { color: colors.permission }]}>
+      {binding?.detail ?? t("permissionDetail")}
+    </Text>
+    <View style={styles.actions}>
+      {binding && !submitted.has(key) && <Action label={t("panelAllow")} color={colors.permission}
+        accessibilityLabel={[t("panelAllowTool"), title, binding.detail].join(" · ")} disabled={busy} onPress={allow} />}
+      <Action label={t("panelOpen")} accessibilityLabel={t("openMatter", { title })} color={colors.running} onPress={open} />
+    </View>
+  </View>;
+}
 
 const MatterBoardCardView = memo(function MatterBoardCardView({
-  card,
-  platform,
-  selected,
-  compactActions,
-  effectMode,
-  theme,
-  expandedL2,
-  promptOpen,
-  promptDraft,
-  busy,
-  onToggleL2,
-  onTogglePrompt,
-  onPromptChange,
-  onSendPrompt,
-  onOpenAgent,
-  onClearAttention,
-  onComplete,
-  onArchive,
-  onUnarchive,
+  card, hostId, platform, selected, compactActions, effectMode, theme, expanded, promptOpen,
+  promptDraft, busy, connected, run, submitted, onToggle, onTogglePrompt, onPromptChange,
+  onSendPrompt, onOpenAgent, onClearAttention, onComplete, onArchive, onUnarchive,
+  moveUp, moveDown,
 }: {
   card: MatterCard;
+  hostId: string;
   platform: "ios" | "android" | "web";
   selected: boolean;
   compactActions: boolean;
   effectMode: "comet" | "subtle" | "breathe";
   theme: Theme;
-  expandedL2: boolean;
+  expanded: boolean;
   promptOpen: boolean;
   promptDraft: string;
   busy: boolean;
-  onToggleL2(): void;
+  connected: boolean;
+  run: RunAction;
+  submitted: Set<string>;
+  onToggle(): void;
   onTogglePrompt(): void;
   onPromptChange(text: string): void;
   onSendPrompt(): void;
-  onOpenAgent(agentId: string): void;
+  onOpenAgent(agentId: string, workspaceId: string): void;
   onClearAttention(): void;
   onComplete(): void;
   onArchive(): void;
   onUnarchive(): void;
+  moveUp?: () => void;
+  moveDown?: () => void;
 }) {
   const { t } = useTranslation(matterMessages);
-  const [hovered, setHovered] = useState(false);
+  const colors = panelColors(theme);
   const liveStatus = mapMatterCardToLiveStatus(card);
-  const surface = statusSurfaceColors(liveStatus, theme, selected, hovered);
-  const statusLabel = matterStatusLabel(card, t);
-  const relTime = formatMatterRelativeTime(card.lastActivityAt, t);
-  const statusAndTime = t("statusAndTime", { status: statusLabel, time: relTime });
-  const statusPosition = statusAndTime.indexOf(statusLabel);
-
+  const surface = statusSurfaceColors(liveStatus, theme, selected, false);
+  const tone: AgentTone = liveStatus === "permission" || liveStatus === "error" || liveStatus === "running"
+    ? liveStatus : "done";
   const title = translateMatterGeneratedMessage(card.titleMessage, t) ?? card.title;
-  const primaryAttention = card.attentions[0];
-  const attentionSummary = translateMatterGeneratedMessage(primaryAttention?.summaryMessage, t) ?? primaryAttention?.summary;
-  const attentionHint =
-    translateMatterGeneratedMessage(primaryAttention?.recommendationMessage, t) ??
-    primaryAttention?.recommendation ??
-    translateMatterGeneratedMessage(primaryAttention?.detailMessage, t) ??
-    primaryAttention?.detail ??
-    undefined;
-  const cardHint = translateMatterGeneratedMessage(card.recommendationMessage, t) ?? card.recommendation ?? undefined;
-  const cleanSummary = formatMatterActivitySummary(card.summary, card.summaryMessage, t);
-  const cleanStage = sanitizeMatterSummary(card.stage);
-  const summaryLine =
-    translateMatterGeneratedMessage(card.needsUserReasonMessage, t) ||
-    card.needsUserReason?.trim() ||
-    cleanSummary ||
-    cleanStage ||
-    attentionSummary ||
-    (card.hasRunningDescendant
-      ? t("subagentsRunning", { count: card.subagents.filter((s) => s.status === "running").length })
-      : null);
-
-  const dark = isDarkTheme(theme);
-  const pressedTint = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.06)";
-  const accentSoftBg = dark ? "rgba(59, 130, 246, 0.16)" : "rgba(37, 99, 235, 0.09)";
+  const summary = translateMatterGeneratedMessage(card.needsUserReasonMessage, t) ||
+    card.needsUserReason?.trim() || formatMatterActivitySummary(card.summary, card.summaryMessage, t) ||
+    sanitizeMatterSummary(card.stage);
+  const previous = useRef<TreeRow[]>([]);
+  const rows = useMemo(() => cardRows(card, t, previous.current), [card, t]);
+  useLayoutEffect(() => { previous.current = rows; }, [rows]);
+  const purpose = summarizeSubagentBatchPurpose(rows);
+  const handle = useBoardAgent(card.agentId, hostId, card.workspaceId);
+  const [tasks, setTasks] = useState<TaskState | null>(null);
+  useEffect(() => {
+    setTasks(null);
+    if (expanded && handle && connected && !card.archived) return observeSubtasks(handle.timeline, setTasks);
+  }, [expanded, handle, connected, card.turnId, card.archived]);
+  const [, setNow] = useState(Date.now);
+  const now = Date.now();
+  const background = useAgent(card.agentId, agent =>
+    agent.hostId === hostId && agent.workspaceId === card.workspaceId &&
+    !running(agent.status) && agent.backgroundWork.count > 0);
+  const ownPending = card.attentions.some(item => item.agentId === card.agentId && isPermission(item));
+  const ticking = connected && !card.archived && (ownPending || purpose.approvals > 0 ||
+    (expanded && (running(card.agentStatus) || purpose.running > 0 || tasks?.tasks.some(task => task.status === "in_progress"))));
+  useEffect(() => {
+    if (!ticking) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [ticking, card.turnStartedAt, card.turnEndedAt, expanded]);
+  const start = card.turnStartedAt ?? card.lastTurnStartedAt;
+  const elapsed = formatCompactElapsed(agentElapsedMs(ownPending ? "permission" : running(card.agentStatus) ? "running" : "done",
+    now, start, null, card.turnEndedAt ?? card.completedAt, start));
+  const protectedCard = protectedMatter(card) || !!background;
+  const canEdit = !busy && connected;
   const hasDraft = Boolean(promptDraft.trim());
-  const actionButtonStyle = [styles.microBtn, compactActions && styles.microBtnCompact];
-
-  const accentBarColor =
-    liveStatus === "running"
-      ? surface.accentColor
-      : liveStatus === "permission"
-        ? theme.colors.statusWarning
-        : liveStatus === "error"
-          ? theme.colors.statusDanger
-          : liveStatus === "unread"
-            ? theme.colors.statusSuccess
-            : theme.colors.border;
-
-  const canArchiveDirectly =
-    !card.archived &&
-    card.status !== "working" &&
-    card.status !== "waiting_user" &&
-    !card.hasRunningDescendant;
-
+  const approvals = new Set(card.attentions.filter(isPermission).map(i => i.agentId));
+  const otherAttention = card.attentions.find(item => !isPermission(item));
+  const workspaceFor = (id: string) => rows.find(row => row.id === id)?.workspaceId ??
+    card.attentions.find(item => item.agentId === id)?.workspaceId ?? card.workspaceId;
+  const approval = (id: string) => <Approval key={id} card={card} id={id} hostId={hostId} workspaceId={workspaceFor(id)}
+    colors={colors} busy={busy} run={run} connected={connected && workspaceFor(id) === card.workspaceId}
+    submitted={submitted} open={() => onOpenAgent(id, workspaceFor(id))} />;
+  const purposeLine = purpose.title && purpose.title !== title ? purpose.title : "";
   return (
-    <CometCardFrame
-      active={liveStatus === "running"}
-      rx={10}
-      lenPct={44}
-      durSec={3.3}
-      effectMode={effectMode}
-      platform={platform}
-      theme={theme}
-      backgroundColor={surface.backgroundColor}
-      borderColor={surface.borderColor}
-    >
+    <CometCardFrame active={liveStatus === "running" && connected} selected={selected}
+      barColor={colors.marks[tone]} rx={10} lenPct={44} durSec={3.3} effectMode={effectMode}
+      platform={platform} theme={theme} backgroundColor={surface.backgroundColor} borderColor={surface.borderColor}>
       <View style={styles.cardInner} testID={`matter-board-card-${card.agentId}`}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("openMatter", { title })}
-          accessibilityHint={cardHint}
-          accessibilityValue={{ text: statusAndTime }}
-          onHoverIn={() => setHovered(true)}
-          onHoverOut={() => setHovered(false)}
-          onPress={() => onOpenAgent(card.agentId)}
-          style={styles.cardMainPress}
-        >
-          {/* Row 1: 3px Status Bar + Title + Right Status */}
-          <View style={styles.cardTop}>
-            <View style={[styles.accentBar, { backgroundColor: accentBarColor }]} />
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.cardTitle,
-                {
-                  color: theme.colors.foreground,
-                  fontWeight: liveStatus !== "idle" ? "600" : "500",
-                },
-              ]}
-            >
-              {title}
-            </Text>
-            <Text
-              numberOfLines={1}
-              style={[styles.cardStatus, { color: theme.colors.foregroundMuted }]}
-            >
-              {statusPosition < 0 ? statusAndTime : (
-                <>
-                  {statusAndTime.slice(0, statusPosition)}
-                  <Text
-                    style={[
-                      styles.cardStatusLabel,
-                      liveStatus !== "idle" && { color: surface.accentColor, fontWeight: "600" },
-                    ]}
-                  >
-                    {statusLabel}
-                  </Text>
-                  {statusAndTime.slice(statusPosition + statusLabel.length)}
-                </>
-              )}
-            </Text>
-          </View>
-
-          {/* Row 2: 1-line live summary / attention reason */}
-          {summaryLine ? (
-            <Text numberOfLines={1} style={[styles.cardSummary, { color: theme.colors.foregroundMuted }]}>
-              {summaryLine}
-            </Text>
-          ) : null}
+        <SectionHeader colors={colors} tone={tone} badge={matterStatusLabel(card, t)}
+          title={title} expanded={expanded} toggle={onToggle}>
+          <Timer text={elapsed} color={colors[tone]} />
+        </SectionHeader>
+        <Pressable accessibilityRole="button" accessibilityLabel={t("openMatter", { title })}
+          accessibilityValue={{ text: summary ?? title }} style={styles.summary} onPress={() => onOpenAgent(card.agentId, card.workspaceId)}>
+          <Text numberOfLines={expanded ? 4 : 1} style={[styles.detail, { color: colors.muted }]}>
+            {summary || purposeLine || (background ? t("panelBackgroundWork") : t("panelOpen"))}
+          </Text>
+          {expanded && summary && purposeLine ? <Text numberOfLines={2} style={[styles.detail, { color: colors.text }]}>
+            {purposeLine}
+          </Text> : null}
         </Pressable>
-
-        {/* Direct L2 / Permission Attention Callout with 1-click jump */}
-        {!card.archived && primaryAttention ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("openMatter", {
-              title: translateMatterGeneratedMessage(primaryAttention.agentTitleMessage, t) ?? primaryAttention.agentTitle,
-            })}
-            accessibilityValue={{ text: attentionSummary }}
-            accessibilityHint={attentionHint}
-            onPress={() => onOpenAgent(primaryAttention.agentId)}
-            style={[
-              styles.attentionBanner,
-              {
-                borderColor: dark
-                  ? "rgba(245, 158, 11, 0.32)"
-                  : "rgba(217, 119, 6, 0.24)",
-                backgroundColor: dark
-                  ? "rgba(245, 158, 11, 0.14)"
-                  : "rgba(217, 119, 6, 0.08)",
-              },
-            ]}
-          >
-            <Icon icon={companionIcons.alert} size={12} color={theme.colors.statusWarning} />
-            <Text numberOfLines={1} style={[styles.attentionText, { color: theme.colors.foreground }]}>
-              {attentionSummary}
-            </Text>
-            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusWarning, flexShrink: 0 }}>
-              {t("handleAttention")}
-            </Text>
-          </Pressable>
-        ) : null}
-
-        {/* Row 4: Compact Actions (outside main card Pressable to prevent nested mis-taps) */}
-        <View style={styles.cardFoot}>
-          <View style={styles.footLeft}>
-            {card.subagents.length > 0 ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t(expandedL2 ? "collapseL2" : "expandL2")}
-                accessibilityState={{ expanded: expandedL2 }}
-                onPress={onToggleL2}
-                style={({ pressed }) => [actionButtonStyle, pressed && { backgroundColor: pressedTint }]}
-              >
-                <Icon
-                  icon={expandedL2 ? companionIcons.chevronDown : companionIcons.chevronRight}
-                  size={11}
-                  color={theme.colors.foregroundMuted}
-                />
-                <Text style={captionStyle(theme)}>{t("counted", { label: "L2", count: card.subagents.length })}</Text>
-              </Pressable>
-            ) : null}
-            {!card.archived ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={promptOpen ? t("collapsePrompt") : t("followUpMatter", { title })}
-                accessibilityState={{ expanded: promptOpen }}
-                onPress={onTogglePrompt}
-                style={({ pressed }) => [
-                  actionButtonStyle,
-                  promptOpen && { backgroundColor: accentSoftBg },
-                  pressed && !promptOpen && { backgroundColor: pressedTint },
-                ]}
-              >
-                <Icon
-                  icon={promptOpen ? companionIcons.chevronUp : companionIcons.send}
-                  size={11}
-                  color={promptOpen ? theme.colors.accent : theme.colors.foregroundMuted}
-                />
-                <Text
-                  style={[
-                    captionStyle(theme),
-                    promptOpen && { color: theme.colors.accent, fontWeight: "600" },
-                  ]}
-                >
-                  {t(promptOpen ? "collapse" : "followUp")}
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-
-          <View style={styles.footRight}>
-            {card.attentions.length > 0 || card.needsUser ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={busy}
-                onPress={onClearAttention}
-                style={({ pressed }) => [actionButtonStyle, pressed && { backgroundColor: pressedTint }]}
-              >
-                <Icon icon={companionIcons.checkCircle} size={12} color={theme.colors.statusWarning} />
-                <Text style={{ fontSize: 11, color: theme.colors.statusWarning, fontWeight: "600" }}>
-                  {t("clearAttention")}
-                </Text>
-              </Pressable>
-            ) : null}
-
-            {!card.archived && card.status !== "done" && card.status !== "working" ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={busy}
-                onPress={onComplete}
-                style={({ pressed }) => [actionButtonStyle, pressed && { backgroundColor: pressedTint }]}
-              >
-                <Icon icon={companionIcons.checkCircle} size={12} color={theme.colors.foregroundMuted} />
-                <Text style={captionStyle(theme)}>{t("markDone")}</Text>
-              </Pressable>
-            ) : null}
-
-            {card.archived ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={busy}
-                onPress={onUnarchive}
-                style={({ pressed }) => [actionButtonStyle, pressed && { backgroundColor: pressedTint }]}
-              >
-                <Text style={{ fontSize: 11, color: theme.colors.accent, fontWeight: "500" }}>{t("restore")}</Text>
-              </Pressable>
-            ) : (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("archiveMatter", { title })}
-                disabled={busy}
-                onPress={onArchive}
-                style={({ pressed }) => [
-                  styles.microIconBtn,
-                  compactActions && styles.microIconBtnCompact,
-                  !canArchiveDirectly && { opacity: 0.4 },
-                  pressed && { backgroundColor: pressedTint },
-                ]}
-              >
-                <Icon icon={companionIcons.archive} size={13} color={theme.colors.foregroundMuted} />
-              </Pressable>
-            )}
-          </View>
+        {background && (summary || purposeLine) && <Text style={[styles.detail, { color: colors.running }]}>
+          {t("panelBackgroundWork")}
+        </Text>}
+        {!expanded && <Segments colors={colors} tones={rows.length ? rows.map(row => row.tone) : [tone]} />}
+        {expanded && !!tasks?.tasks.length && <TaskList colors={colors} tasks={tasks.tasks} now={now} expanded />}
+        {expanded && rows.length > 0 && <Text style={[styles.detail, { color: colors.muted }]}>
+          {t("panelAgents", { ratio: t("ratio", { current: rows.filter(r => r.tone === "done").length, total: rows.length }) })}
+          {purpose.approvals ? t("panelApproval", { count: purpose.approvals }) :
+            purpose.running ? t("panelRunning", { count: purpose.running }) : ""}
+        </Text>}
+        {[...approvals].filter(id => !rows.some(row => row.id === id)).map(approval)}
+        <View>
+          {visibleTreeRows(rows, expanded).map(row => (
+            <View key={row.id}>
+              <AgentRow row={row} colors={colors} compact={compactActions} status
+                elapsed={formatCompactElapsed(rowElapsedMs(row, now))} open={() => onOpenAgent(row.id, workspaceFor(row.id))} />
+              {row.tone === "permission" && approval(row.id)}
+            </View>
+          ))}
         </View>
-
-        {/* Expandable L2 Subtree */}
-        {expandedL2 && card.subagents.length > 0 ? (
-          <View
-            style={[
-              styles.l2Box,
-              {
-                backgroundColor: theme.colors.surface1,
-                borderColor: theme.colors.border,
-              },
-            ]}
-          >
-            {card.subagents.map((sub, idx) => {
-              const subWarn = sub.pendingPermissionCount > 0;
-              const subErr = sub.status === "error" || Boolean(sub.lastError);
-              const subRun = sub.status === "running" || sub.status === "initializing";
-              const subStatusText = subWarn
-                ? t("awaitingApproval")
-                : subErr
-                  ? t("error")
-                  : subRun
-                    ? t("running")
-                    : sub.archived
-                      ? t("archived")
-                      : t("idle");
-              const subStatusColor = subWarn
-                ? theme.colors.statusWarning
-                : subErr
-                  ? theme.colors.statusDanger
-                  : subRun
-                    ? theme.colors.accent
-                    : theme.colors.foregroundMuted;
-              const modelTag = shortenModelLabel(sub.provider, sub.model);
-
-              return (
-                <Pressable
-                  key={sub.agentId}
-                  accessibilityRole="button"
-                  onPress={() => onOpenAgent(sub.agentId)}
-                  style={styles.l2Row}
-                >
-                  <Text style={[styles.l2Glyph, { color: theme.colors.border }]}>
-                    {idx === card.subagents.length - 1 ? "└" : "├"}
-                  </Text>
-                  <Text numberOfLines={1} style={[styles.l2Title, { color: theme.colors.foreground }]}>
-                    {translateMatterGeneratedMessage(sub.titleMessage, t) ?? sub.title}
-                    {modelTag ? ` (${modelTag})` : ""}
-                  </Text>
-                  <Text style={{ fontSize: 10.5, color: subStatusColor, fontWeight: subWarn || subErr || subRun ? "600" : "400" }}>
-                    {subStatusText}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        ) : null}
-
+        {otherAttention && <Pressable accessibilityRole="button" style={styles.summary}
+          accessibilityLabel={t("openMatter", { title: otherAttention.agentTitle })}
+          onPress={() => onOpenAgent(otherAttention.agentId, workspaceFor(otherAttention.agentId))}>
+          <Text numberOfLines={2} style={[styles.detail, { color: colors[tone] }]}>
+            {translateMatterGeneratedMessage(otherAttention.recommendationMessage, t) ??
+              otherAttention.recommendation ?? t("handleAttention")}
+          </Text>
+        </Pressable>}
+        <View style={styles.actions}>
+          <Action label={t("panelOpen")} accessibilityLabel={t("openMatter", { title })} color={colors.running}
+            onPress={() => onOpenAgent(card.agentId, card.workspaceId)} />
+          {!card.archived && <Action label={t(promptOpen ? "collapse" : "followUp")} color={colors.running}
+            accessibilityLabel={promptOpen ? t("collapsePrompt") : t("followUpMatter", { title })}
+            expanded={promptOpen} onPress={onTogglePrompt} />}
+          {moveUp && <Action label={t("moveUp")} color={colors.muted} disabled={!canEdit} onPress={moveUp} />}
+          {moveDown && <Action label={t("moveDown")} color={colors.muted} disabled={!canEdit} onPress={moveDown} />}
+          {!protectedCard && (card.attentions.length > 0 || card.needsUser) &&
+            <Action label={t("clearAttention")} color={colors.permission} disabled={!canEdit} onPress={onClearAttention} />}
+          {!protectedCard && card.status !== "done" &&
+            <Action label={t("markDone")} color={colors.done} disabled={!canEdit} onPress={onComplete} />}
+          {card.archived ? <Action label={t("restore")} color={colors.running} disabled={!canEdit} onPress={onUnarchive} /> :
+            !protectedCard && card.status !== "waiting_user" &&
+            <Pressable accessibilityRole="button" accessibilityLabel={t("archiveMatter", { title })}
+              style={styles.archive} disabled={!canEdit} onPress={onArchive}>
+              <Icon icon={companionIcons.archive} size={14} color={colors.muted} />
+            </Pressable>}
+        </View>
         {/* Inline Quick Route Prompt Input */}
         {promptOpen ? (
           <View style={styles.quickPromptRow}>
@@ -423,7 +396,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("sendFollowUp")}
-              disabled={busy || !hasDraft}
+              disabled={!canEdit || !hasDraft}
               onPress={onSendPrompt}
               style={[
                 styles.quickSendBtn,
@@ -454,10 +427,17 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
  */
 export function createMatterBoardPanel(client: PluginClientContext) {
   const translateAction: MatterTranslate = (key, ...args) => client.i18n.t(matterMessages, key, ...args);
-  return function MatterBoardPanel({ workspaceId, theme, layout }: PluginWorkspacePanelProps) {
+  function ActiveMatterBoardPanel({ workspaceId, theme, layout, host }: PluginWorkspacePanelProps) {
+    const mounted = useRef(false);
+    useLayoutEffect(() => {
+      mounted.current = true;
+      return () => { mounted.current = false; };
+    }, []);
     const { t } = useTranslation(matterMessages);
     const toast = useToast();
     const displayPrefs = useSidebarDisplayPrefs();
+    const getBoard = useRpc(boardGetRpc);
+    const setSortOrderRpc = useRpc(boardSetSortOrderRpc);
     const setSortModeRpc = useRpc(boardSetSortModeRpc);
     const setWorkspacePrefsRpc = useRpc(boardSetWorkspacePrefsRpc);
     const sendMessageRpc = useRpc(boardSendMessageRpc);
@@ -468,8 +448,8 @@ export function createMatterBoardPanel(client: PluginClientContext) {
 
     const activeFocusedAgentId = useWorkspaceLayout(workspaceId, (state) => {
       const mainPane =
-        state.panes.find((p) => p.kind !== "explorer" && p.activeTabId) ??
-        state.panes.find((p) => p.activeTabId);
+        state.panes.find(p => p.id === state.focusedPaneId && p.kind !== "explorer" && p.activeTabId) ??
+        state.panes.find(p => p.kind !== "explorer" && p.activeTabId);
       if (!mainPane?.activeTabId) return null;
       const activeTab = state.tabs.find((t) => t.id === mainPane.activeTabId);
       if (activeTab?.panelId === "paseo/agent" && typeof activeTab.params.agentId === "string") {
@@ -478,155 +458,145 @@ export function createMatterBoardPanel(client: PluginClientContext) {
       return null;
     });
 
-    const { snapshot, status: boardStatus, error: boardError, retry: retryBoard, driver } =
-      useSharedWorkspaceBoard(workspaceId, activeFocusedAgentId);
+    const { snapshot, connectionStatus, status: boardStatus, error: boardError, retry: retryBoard, driver } =
+      useSharedWorkspaceBoard(workspaceId, activeFocusedAgentId, host.id);
     const [searchQuery, setSearchQuery] = useState("");
     const [timePreset, setTimePreset] = useState<MatterTimeRangePreset>("all");
-    const [expandedL2Map, setExpandedL2Map] = useState<Record<string, boolean>>({});
+    const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
     const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({ archived: true });
     const [promptOpenId, setPromptOpenId] = useState<string | null>(null);
     const [promptDrafts, setPromptDrafts] = useState<Record<string, string>>({});
-    const [busyId, setBusyId] = useState<string | null>(null);
-
+    const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+    const locks = useRef(new Set<string>());
+    const draftVersions = useRef(new Map<string, number>());
+    const [submitted] = useState(() => new Set<string>());
+    const connected = connectionStatus === "live";
     const sortMode: MatterSortMode = snapshot?.sortMode ?? "default";
-
+    const [filterClock, setFilterClock] = useState(Date.now);
+    useEffect(() => {
+      if (timePreset === "all") return;
+      const delay = timePreset === "today" ? new Date().setHours(24, 0, 0, 0) - Date.now() : 60_000;
+      const timer = setTimeout(() => setFilterClock(Date.now()), delay);
+      return () => clearTimeout(timer);
+    }, [timePreset, filterClock]);
     const groups = useMemo(() => {
-      const all = (snapshot?.matters ?? []).filter((m: MatterCard) => !m.hidden);
-      const q = searchQuery.trim().toLowerCase();
-      const matchesQuery = (m: MatterCard) => {
-        if (!q) return true;
-        const translatedTitle = translateMatterGeneratedMessage(m.titleMessage, t) ?? "";
-        const translatedSummary = formatMatterActivitySummary(m.summary, m.summaryMessage, t) ?? "";
-        const translatedNeedsUser = translateMatterGeneratedMessage(m.needsUserReasonMessage, t) ?? "";
-        return (
-          m.title.toLowerCase().includes(q) ||
-          translatedTitle.toLowerCase().includes(q) ||
-          (m.summary ?? "").toLowerCase().includes(q) ||
-          translatedSummary.toLowerCase().includes(q) ||
-          (m.stage ?? "").toLowerCase().includes(q) ||
-          (m.needsUserReason ?? "").toLowerCase().includes(q) ||
-          translatedNeedsUser.toLowerCase().includes(q) ||
-          m.subagents.some(
-            (s) =>
-              s.title.toLowerCase().includes(q) ||
-              (translateMatterGeneratedMessage(s.titleMessage, t) ?? "").toLowerCase().includes(q),
-          )
-        );
-      };
-
-      const activeRaw = all.filter((m: MatterCard) => !m.archived && m.status !== "done").filter(matchesQuery);
-      const active = sortMatterCards(activeRaw, sortMode, snapshot?.manualOrder ?? []);
-
-      const doneRaw = all.filter((m: MatterCard) => !m.archived && m.status === "done").filter(matchesQuery);
-      const doneFilter = {
-        ...createDefaultMatterFilterState(),
-        query: "",
-        preset: timePreset,
-      };
-      const done = filterDoneMatters(doneRaw, doneFilter, Date.now()).items;
-
-      const archived = all.filter((m: MatterCard) => m.archived).filter(matchesQuery);
+      const all = sortMatterCards(snapshot?.matters ?? [], sortMode, snapshot?.manualOrder).filter(m =>
+        !m.hidden && (m.archived || !snapshot?.hideDone || m.status !== "done") && cardMatches(m, searchQuery, t));
+      const active = all.filter(m => !m.archived && m.status !== "done");
+      const done = filterDoneMatters(all.filter(m => !m.archived && m.status === "done"),
+        { ...createDefaultMatterFilterState(), preset: timePreset }, filterClock).items;
+      const archived = all.filter(m => m.archived);
       return { active, done, archived };
-    }, [searchQuery, snapshot, sortMode, t, timePreset]);
+    }, [searchQuery, snapshot, sortMode, t, timePreset, filterClock]);
 
-    function handleOpenAgent(targetAgentId: string) {
-      openMatterAgentInMainPane(client.workspaceLayout(workspaceId), targetAgentId);
+    function handleOpenAgent(targetAgentId: string, targetWorkspace = workspaceId) {
+      openMatterAgentInMainPane(client.workspaceLayout(targetWorkspace), targetAgentId);
     }
 
     async function handleCycleRootView() {
       const candidates = snapshot?.rootCandidates ?? [];
-      if (candidates.length <= 1) return;
+      const index = snapshot?.viewMode === "auto" ? 0 :
+        candidates.findIndex(c => c.agentId === snapshot?.selectedRootAgentId) + 1;
+      const next = snapshot?.viewMode === "all_top_level" ? "auto" : candidates[index] ? "root" : "all_top_level";
       try {
-        if (snapshot?.viewMode === "all_top_level") {
-          await setWorkspacePrefsRpc({
-            workspaceId,
-            viewMode: "root",
-            selectedRootAgentId: candidates[0].agentId,
-          });
-          return;
-        }
-        const curIdx = candidates.findIndex((c) => c.agentId === snapshot?.selectedRootAgentId);
-        if (curIdx >= 0 && curIdx + 1 < candidates.length) {
-          await setWorkspacePrefsRpc({
-            workspaceId,
-            viewMode: "root",
-            selectedRootAgentId: candidates[curIdx + 1].agentId,
-          });
-        } else {
-          await setWorkspacePrefsRpc({
-            workspaceId,
-            viewMode: "all_top_level",
-            selectedRootAgentId: null,
-          });
-        }
-      } catch {
-        toast.error(client.i18n.t(matterMessages, "switchRootError"));
-      }
+        await setWorkspacePrefsRpc({
+          workspaceId, viewMode: next, selectedRootAgentId: next === "root" ? candidates[index].agentId : null,
+        });
+      } catch { toast.error(t("switchRootError")); }
     }
 
     async function handleCycleSort() {
-      const next: MatterSortMode = sortMode === "default" ? "created" : "default";
-      try {
-        await setSortModeRpc({ workspaceId, sortMode: next });
-      } catch {
-        toast.error(client.i18n.t(matterMessages, "switchSortError"));
-      }
+      const next: MatterSortMode = sortMode === "default" ? "created" : sortMode === "created" ? "manual" : "default";
+      try { await setSortModeRpc({ workspaceId, sortMode: next }); }
+      catch { toast.error(t("switchSortError")); }
     }
 
     function handleCycleTimePreset() {
-      const order: MatterTimeRangePreset[] = ["all", "1d", "7d", "30d"];
-      const idx = order.indexOf(timePreset);
-      setTimePreset(order[(idx + 1) % order.length]);
+      const order: MatterTimeRangePreset[] = ["all", "today", "1d", "7d", "30d"];
+      setFilterClock(Date.now());
+      setTimePreset(order[(order.indexOf(timePreset) + 1) % order.length]);
     }
 
-    async function handleSendPrompt(agentId: string) {
-      const message = (promptDrafts[agentId] ?? "").trim();
-      if (!message || busyId) return;
-      setBusyId(agentId);
-      try {
-        const res = await sendMessageRpc({ workspaceId, agentId, message });
-        if (!res.ok) {
-          toast.error(res.error || client.i18n.t(matterMessages, "sendError"));
-          return;
+    async function run(agentId: string, action: () => Promise<void>) {
+      if (!mounted.current || !connected || locks.current.has(agentId)) return;
+      locks.current.add(agentId);
+      setBusyIds(new Set(locks.current));
+      try { await action(); }
+      finally {
+        locks.current.delete(agentId);
+        setBusyIds(new Set(locks.current));
+      }
+    }
+
+    const sorting = useRef(false);
+    function move(card: MatterCard, section: readonly MatterCard[], delta: -1 | 1) {
+      if (!snapshot || sorting.current || card.workspaceId !== workspaceId) return;
+      const ordered = moveIdByDelta(section.filter(item => item.workspaceId === workspaceId).map(item => item.agentId), card.agentId, delta);
+      const orderedAgentIds = applySubsetOrderToFull(snapshot.matters.filter(item => item.workspaceId === workspaceId).map(item => item.agentId), ordered);
+      void run(card.agentId, async () => {
+        sorting.current = true;
+        try { await setSortOrderRpc({ workspaceId, orderedAgentIds }); }
+        catch { toast.error(t("switchSortError")); }
+        finally { sorting.current = false; }
+      });
+    }
+
+    function handleSendPrompt(agentId: string) {
+      const message = promptDrafts[agentId]?.trim();
+      if (!message) return;
+      const version = draftVersions.current.get(agentId);
+      void run(agentId, async () => {
+        try {
+          const res = await sendMessageRpc({ workspaceId, agentId, message });
+          if (!res.ok) { toast.error(res.error || t("sendError")); return; }
+          if (draftVersions.current.get(agentId) === version) {
+            setPromptDrafts(prev => ({ ...prev, [agentId]: "" }));
+            setPromptOpenId(prev => prev === agentId ? null : prev);
+          }
+          toast.show(t("sent"), { variant: "success" });
+        } catch { toast.error(t("sendError")); }
+      });
+    }
+
+    function resolveMatter(card: MatterCard, complete: boolean) {
+      const agentId = card.agentId;
+      if (card.workspaceId !== workspaceId || protectedMatter(card)) return;
+      const read = async () => {
+        const board = await getBoard({ workspaceId, focusedAgentId: activeFocusedAgentId });
+        return board.matters.find(m => m.workspaceId === workspaceId && m.agentId === agentId);
+      };
+      void run(agentId, async () => {
+        try {
+          const before = await read();
+          if (!mounted.current) return;
+          if (!before || protectedMatter(before) || before.turnId !== card.turnId ||
+              before.statusChangedAt !== card.statusChangedAt || before.resolutionToken !== card.resolutionToken) {
+            toast.error(t("boardStale"));
+            return;
+          }
+          const input = { workspaceId, agentId, expectedResolutionToken: card.resolutionToken };
+          const result = complete ? await completeMatterRpc(input) : await clearAttentionRpc(input);
+          if (!mounted.current) return;
+          if ("issue" in result) {
+            toast.error(t("boardStale"));
+            return;
+          }
+          // Mutation responses may be computed for a different automatic root.
+          const after = await read();
+          if (!mounted.current) return;
+          if (!after || after.turnId !== card.turnId || after.turnStartedAt !== card.turnStartedAt ||
+              (complete ? protectedMatter(after) || after.status !== "done" : !attentionCleared(after))) {
+            toast.error(t("boardStale"));
+            return;
+          }
+          toast.show(t(complete ? "markedDone" : "clearedAttention"), { variant: "success" });
+        } catch {
+          if (mounted.current) toast.error(t(complete ? "markDoneError" : "clearAttentionError"));
         }
-        setPromptDrafts((prev) => ({ ...prev, [agentId]: "" }));
-        setPromptOpenId(null);
-        toast.show(client.i18n.t(matterMessages, "sent"), { variant: "success" });
-      } catch (err) {
-        toast.error((err instanceof Error && err.message) || client.i18n.t(matterMessages, "sendError"));
-      } finally {
-        setBusyId(null);
-      }
-    }
-
-    async function handleClearAttention(agentId: string) {
-      if (busyId) return;
-      setBusyId(agentId);
-      try {
-        await clearAttentionRpc({ workspaceId, agentId });
-        toast.show(client.i18n.t(matterMessages, "clearedAttention"), { variant: "info" });
-      } catch {
-        toast.error(client.i18n.t(matterMessages, "clearAttentionError"));
-      } finally {
-        setBusyId(null);
-      }
-    }
-
-    async function handleComplete(agentId: string) {
-      if (busyId) return;
-      setBusyId(agentId);
-      try {
-        await completeMatterRpc({ workspaceId, agentId });
-        toast.show(client.i18n.t(matterMessages, "markedDone"), { variant: "success" });
-      } catch {
-        toast.error(client.i18n.t(matterMessages, "markDoneError"));
-      } finally {
-        setBusyId(null);
-      }
+      });
     }
 
     async function handleArchive(card: MatterCard) {
-      if (busyId) return;
       if (card.status === "working" || card.hasRunningDescendant) {
         toast.show(client.i18n.t(matterMessages, "archiveRunning"), { variant: "info" });
         return;
@@ -635,7 +605,6 @@ export function createMatterBoardPanel(client: PluginClientContext) {
         toast.show(client.i18n.t(matterMessages, "archiveAttention"), { variant: "info" });
         return;
       }
-      setBusyId(card.agentId);
       try {
         const result = await archiveMatterRpc({ workspaceId, agentId: card.agentId });
         if ("issue" in result) {
@@ -646,14 +615,10 @@ export function createMatterBoardPanel(client: PluginClientContext) {
         toast.show(translateAction("archivedMatter", { title }), { variant: "info" });
       } catch (err) {
         toast.error((err instanceof Error && err.message) || client.i18n.t(matterMessages, "archiveError"));
-      } finally {
-        setBusyId(null);
       }
     }
 
     async function handleUnarchive(card: MatterCard) {
-      if (busyId) return;
-      setBusyId(card.agentId);
       try {
         const result = await unarchiveMatterRpc({ workspaceId, agentId: card.agentId });
         if ("issue" in result) {
@@ -664,24 +629,15 @@ export function createMatterBoardPanel(client: PluginClientContext) {
         toast.show(translateAction("restoredMatter", { title }), { variant: "success" });
       } catch (err) {
         toast.error((err instanceof Error && err.message) || client.i18n.t(matterMessages, "restoreError"));
-      } finally {
-        setBusyId(null);
       }
     }
 
-    const timeLabel =
-      timePreset === "1d"
-        ? t("today")
-        : timePreset === "7d"
-          ? t("daysShort", { count: 7 })
-          : timePreset === "30d"
-            ? t("daysShort", { count: 30 })
-            : t("all");
+    const timeLabel = formatTimeFilterButtonLabel({ ...createDefaultMatterFilterState(), preset: timePreset }, t);
     const sortLabel = t(sortMode === "created" ? "sortTime" : sortMode === "manual" ? "sortManual" : "sortPriority");
 
     const runningCount = snapshot?.summary.workingCount ?? 0;
-    const totalNonArchived = (snapshot?.summary.totalCount ?? 0) - (snapshot?.summary.archivedCount ?? 0);
-    const hasAnyMatters = (snapshot?.matters ?? []).some((m: MatterCard) => !m.hidden);
+    const visibleCount = snapshot?.summary.visibleCount ?? 0;
+    const hasAnyMatters = visibleCount > 0 || !!snapshot?.matters.some(m => m.archived && !m.hidden);
     const hasActiveFilter = Boolean(searchQuery.trim()) || timePreset !== "all";
     const hasVisibleCards =
       groups.active.length > 0 || groups.done.length > 0 || groups.archived.length > 0;
@@ -695,7 +651,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
     const rootCandidates = snapshot?.rootCandidates ?? [];
     const activeRoot = rootCandidates.find((candidate) => candidate.agentId === snapshot?.selectedRootAgentId);
     const activeRootLabel =
-      snapshot?.viewMode === "all_top_level"
+      snapshot?.viewMode === "auto" ? t("autoRoot") : snapshot?.viewMode === "all_top_level"
         ? t("allRoots")
         : (
           translateMatterGeneratedMessage(activeRoot?.titleMessage, t) ||
@@ -708,12 +664,17 @@ export function createMatterBoardPanel(client: PluginClientContext) {
     return (
       <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]} testID="paseo-matter-board-panel">
         {driver}
-        {/* Compact T3 Header */}
+        {snapshot && (connectionStatus === "error" || boardStatus === "error") && (
+          <View style={styles.banner} testID="matter-board-disconnected">
+            <Text style={[styles.memberTitle, { color: theme.colors.statusWarning }]}>{t("boardDisconnected")}</Text>
+            <Action label={t("resync")} accessibilityLabel={t("resyncBoard")} color={theme.colors.accent} onPress={retryBoard} />
+          </View>
+        )}
         <View style={[styles.header, { borderBottomColor: theme.colors.border }]}>
           <View style={styles.headerLeft}>
             <Icon icon={companionIcons.kanban} size={13} color={theme.colors.foregroundMuted} />
             <Text numberOfLines={1} style={[headingStyle(theme), { flexShrink: 1 }]}>
-              {totalNonArchived > 0 ? t("counted", { label: t("tasks"), count: totalNonArchived }) : t("tasks")}
+              {visibleCount > 0 ? t("counted", { label: t("tasks"), count: visibleCount }) : t("tasks")}
             </Text>
             {runningCount > 0 ? (
               <View
@@ -732,9 +693,10 @@ export function createMatterBoardPanel(client: PluginClientContext) {
             ) : null}
           </View>
           <View style={styles.headerRight}>
-            {rootCandidates.length > 1 ? (
+            {snapshot ? (
               <Pressable
                 accessibilityRole="button"
+                disabled={!connected}
                 accessibilityLabel={t("cycleRoot")}
                 accessibilityValue={{ text: activeRootLabel }}
                 onPress={() => void handleCycleRootView()}
@@ -753,6 +715,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
             ) : null}
             <Pressable
               accessibilityRole="button"
+              disabled={!connected}
               accessibilityLabel={t("cycleSort")}
               accessibilityValue={{ text: sortLabel }}
               onPress={() => void handleCycleSort()}
@@ -884,7 +847,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
           </View>
         ) : !snapshot ? (
           <View style={styles.centerBox}>
-            <Loading />
+            <ActivityIndicator size="small" color={theme.colors.accent} />
             <Text style={captionStyle(theme)}>{t("syncingBoard")}</Text>
           </View>
         ) : !hasAnyMatters ? (
@@ -943,12 +906,14 @@ export function createMatterBoardPanel(client: PluginClientContext) {
               ] as const
             ).map((section) => {
               if (section.items.length === 0) return null;
-              const isCollapsed = Boolean(collapsedGroups[section.key]);
+              const autoExpanded = section.key === "archived" && !!searchQuery.trim();
+              const isCollapsed = !autoExpanded && Boolean(collapsedGroups[section.key]);
               return (
                 <View key={section.key} style={styles.sectionBlock}>
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityState={{ expanded: !isCollapsed }}
+                    disabled={autoExpanded} accessibilityLabel={section.label}
+                    accessibilityState={{ expanded: !isCollapsed, disabled: autoExpanded }}
                     onPress={() =>
                       setCollapsedGroups((prev) => ({ ...prev, [section.key]: !prev[section.key] }))
                     }
@@ -963,25 +928,31 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                   </Pressable>
 
                   {!isCollapsed
-                    ? section.items.map((card) => (
+                    ? section.items.map((card, index) => (
                         <MatterBoardCardView
-                          key={card.agentId}
+                          key={JSON.stringify([host.id, workspaceId, card.agentId])}
+                          hostId={host.id}
+                          submitted={submitted}
+                          connected={connected && card.workspaceId === workspaceId}
+                          run={action => void run(card.agentId, action)}
+                          moveUp={sortMode === "manual" && index > 0 ? () => move(card, section.items, -1) : undefined}
+                          moveDown={sortMode === "manual" && index + 1 < section.items.length ? () => move(card, section.items, 1) : undefined}
                           card={card}
                           platform={layout.platform}
                           selected={Boolean(
                             activeFocusedAgentId &&
                               (card.agentId === activeFocusedAgentId ||
-                                card.subagents.some((s) => s.agentId === activeFocusedAgentId)),
+                                (card.batchMembers ?? card.subagents).some((s) => s.agentId === activeFocusedAgentId)),
                           )}
                           compactActions={desktopCompact}
                           effectMode={displayPrefs.runningEffect}
                           theme={theme}
-                          expandedL2={Boolean(expandedL2Map[card.agentId])}
+                          expanded={Boolean(expandedMap[card.agentId])}
                           promptOpen={promptOpenId === card.agentId}
                           promptDraft={promptDrafts[card.agentId] ?? ""}
-                          busy={busyId === card.agentId}
-                          onToggleL2={() =>
-                            setExpandedL2Map((prev) => ({
+                          busy={busyIds.has(card.agentId)}
+                          onToggle={() =>
+                            setExpandedMap((prev) => ({
                               ...prev,
                               [card.agentId]: !prev[card.agentId],
                             }))
@@ -989,15 +960,16 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                           onTogglePrompt={() =>
                             setPromptOpenId((prev) => (prev === card.agentId ? null : card.agentId))
                           }
-                          onPromptChange={(txt) =>
-                            setPromptDrafts((prev) => ({ ...prev, [card.agentId]: txt }))
-                          }
+                          onPromptChange={txt => {
+                            draftVersions.current.set(card.agentId, (draftVersions.current.get(card.agentId) ?? 0) + 1);
+                            setPromptDrafts(prev => ({ ...prev, [card.agentId]: txt }));
+                          }}
                           onSendPrompt={() => void handleSendPrompt(card.agentId)}
                           onOpenAgent={handleOpenAgent}
-                          onClearAttention={() => void handleClearAttention(card.agentId)}
-                          onComplete={() => void handleComplete(card.agentId)}
-                          onArchive={() => void handleArchive(card)}
-                          onUnarchive={() => void handleUnarchive(card)}
+                          onClearAttention={() => resolveMatter(card, false)}
+                          onComplete={() => resolveMatter(card, true)}
+                          onArchive={() => void run(card.agentId, () => handleArchive(card))}
+                          onUnarchive={() => void run(card.agentId, () => handleUnarchive(card))}
                         />
                       ))
                     : null}
@@ -1008,6 +980,12 @@ export function createMatterBoardPanel(client: PluginClientContext) {
         )}
       </View>
     );
+  }
+
+  return function MatterBoardPanel(props: PluginWorkspacePanelProps) {
+    const { enableMatterBoard } = useCompanionPreferences();
+    if (!enableMatterBoard) return null;
+    return <ActiveMatterBoardPanel key={JSON.stringify([props.host.id, props.workspaceId])} {...props} />;
   };
 }
 
@@ -1015,6 +993,7 @@ const styles = StyleSheet.create({
   root: { flex: 1, minHeight: 0 },
   grow: { flex: 1, minHeight: 0 },
   header: {
+    flexWrap: "wrap",
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -1023,7 +1002,7 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  headerLeft: { flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 },
+  headerLeft: { flexDirection: "row", alignItems: "center", gap: 6, flexGrow: 1, minWidth: 0 },
   runningBadge: {
     paddingHorizontal: 6,
     paddingVertical: 1.5,
@@ -1036,12 +1015,13 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     lineHeight: 14,
   },
-  headerRight: { flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 },
+  headerRight: { flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, flexWrap: "wrap" },
   chipBtn: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    minHeight: 24,
+    minHeight: agentRowHeight,
+    minWidth: agentRowHeight,
     paddingHorizontal: 8,
     paddingVertical: 2,
     borderRadius: 6,
@@ -1053,7 +1033,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 7,
-    minHeight: 38,
+    minHeight: 44,
     paddingLeft: 10,
     paddingRight: 6,
     borderRadius: 10,
@@ -1067,7 +1047,7 @@ const styles = StyleSheet.create({
   },
   searchInput: {
     flex: 1,
-    minHeight: 36,
+    minHeight: 44,
     paddingVertical: 6,
     paddingHorizontal: 0,
     fontSize: 13,
@@ -1080,8 +1060,8 @@ const styles = StyleSheet.create({
     fontSize: 12,
   },
   searchClearBtn: {
-    width: 28,
-    height: 28,
+    width: 44,
+    height: 44,
     borderRadius: 14,
     alignItems: "center",
     justifyContent: "center",
@@ -1103,6 +1083,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
   },
   resetFilterBtn: {
+    minHeight: agentRowHeight, justifyContent: "center",
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: 8,
@@ -1111,6 +1092,7 @@ const styles = StyleSheet.create({
   scrollContent: { paddingHorizontal: 10, paddingTop: 6, paddingBottom: 16, gap: 10 },
   sectionBlock: { gap: 7 },
   sectionHeader: {
+    minHeight: agentRowHeight,
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
@@ -1118,76 +1100,18 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
   },
   cardInner: { width: "100%", paddingHorizontal: 11, paddingVertical: 6, gap: 4 },
-  cardMainPress: { width: "100%", gap: 3 },
-  cardTop: { flexDirection: "row", alignItems: "center", gap: 7, minHeight: 18 },
-  accentBar: { width: 3, height: 14, borderRadius: 999, flexShrink: 0 },
-  cardTitle: { flex: 1, minWidth: 0, fontSize: 13, lineHeight: 18 },
-  cardStatus: { fontSize: 10.5, lineHeight: 14, fontVariant: ["tabular-nums"], flexShrink: 0, maxWidth: "52%" },
-  cardStatusLabel: { fontSize: 11 },
-  cardSummary: { fontSize: 12, lineHeight: 16, paddingLeft: 10 },
-  attentionBanner: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    marginLeft: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-    borderRadius: 7,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  attentionText: {
-    flex: 1,
-    minWidth: 0,
-    fontSize: 11.5,
-    fontWeight: "500",
-  },
-  cardFoot: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingLeft: 4,
-    gap: 6,
-  },
-  footLeft: { flexDirection: "row", alignItems: "center", gap: 6 },
-  footRight: { flexDirection: "row", alignItems: "center", gap: 4 },
-  microBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    minHeight: 26,
-    paddingHorizontal: 6,
-    paddingVertical: 3,
-    borderRadius: 6,
-  },
-  microBtnCompact: { minHeight: 24, paddingVertical: 2 },
-  microIconBtn: {
-    width: 28,
-    height: 28,
-    borderRadius: 7,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  microIconBtnCompact: { height: 24 },
-  l2Box: {
-    marginTop: 2,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: 4,
-  },
-  l2Row: { flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 3 },
-  l2Glyph: {
-    fontSize: 11,
-    fontFamily: Platform.select({ ios: "Menlo", default: "monospace" }),
-    width: 10,
-  },
-  l2Title: { flex: 1, minWidth: 0, fontSize: 11.5 },
+  summary: { minHeight: agentRowHeight, justifyContent: "center", gap: 4 },
+  banner: { flexDirection: "row", paddingHorizontal: 10, gap: 8, alignItems: "center" },
+  memberTitle: { flex: 1, minWidth: 0, fontSize: 12, lineHeight: 17 },
+  approval: { paddingHorizontal: 8, paddingTop: 5, borderLeftWidth: 2, marginLeft: 6 },
+  detail: { fontSize: 11.5, lineHeight: 17 },
+  actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 12 },
+  touchAction: { minHeight: 44, minWidth: 44, justifyContent: "center", alignItems: "center", flexShrink: 1 },
+  archive: { minWidth: agentRowHeight, minHeight: agentRowHeight, justifyContent: "center", alignItems: "center" },
   quickPromptRow: { flexDirection: "row", alignItems: "center", gap: 7, marginTop: 2 },
   quickInput: {
     flex: 1,
-    minHeight: 36,
+    minHeight: 44,
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 9,
@@ -1204,8 +1128,8 @@ const styles = StyleSheet.create({
     fontSize: 12,
   },
   quickSendBtn: {
-    width: 36,
-    height: 36,
+    width: 44,
+    height: 44,
     borderRadius: 9,
     alignItems: "center",
     justifyContent: "center",

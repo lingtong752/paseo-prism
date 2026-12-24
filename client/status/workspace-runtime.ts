@@ -47,18 +47,18 @@ export function useWorkspaceRuntimeMap(
   hosts: readonly PluginHostSummary[],
 ): Readonly<Record<string, WorkspaceRuntimeExtras>> {
   const [map, setMap] = useState<Record<string, WorkspaceRuntimeExtras>>({});
-  const onlineHostKey = hosts
+  const onlineHostKey = JSON.stringify(hosts
     .filter((h) => h.status === "online")
     .map((h) => h.serverId)
-    .sort()
-    .join(",");
+    .sort());
 
   useEffect(() => {
-    const serverIds = onlineHostKey ? onlineHostKey.split(",") : [];
-    if (serverIds.length === 0) {
-      setMap((prev) => (Object.keys(prev).length === 0 ? prev : {}));
-      return;
-    }
+    const serverIds = new Set<string>(JSON.parse(onlineHostKey));
+    setMap((prev) => {
+      const retained = Object.entries(prev).filter(([key]) => serverIds.has(key.slice(0, key.lastIndexOf(":"))));
+      return retained.length === Object.keys(prev).length ? prev : Object.fromEntries(retained);
+    });
+    if (!serverIds.size) return;
 
     let cancelled = false;
     const unsubs: (() => void)[] = [];
@@ -71,10 +71,13 @@ export function useWorkspaceRuntimeMap(
         continue;
       }
 
+      // A remove is a tombstone even when the initial list hasn't populated the map yet.
+      let touched: Set<string> | null = new Set();
       const upsert = (raw: RawWorkspaceLike) => {
         if (cancelled || !raw?.id) return;
         const extras = extractWorkspaceRuntime(raw);
         const key = `${hostId}:${raw.id}`;
+        touched?.add(key);
         setMap((prev) => (isSameWorkspaceRuntime(prev[key], extras) ? prev : { ...prev, [key]: extras }));
       };
 
@@ -84,6 +87,7 @@ export function useWorkspaceRuntimeMap(
           upsert(update.workspace);
         } else if (update?.kind === "remove" && typeof update.workspaceId === "string") {
           const key = `${hostId}:${update.workspaceId}`;
+          touched?.add(key);
           setMap((prev) => {
             if (!(key in prev)) return prev;
             const next = { ...prev };
@@ -98,11 +102,14 @@ export function useWorkspaceRuntimeMap(
         .list({ includeBackground: true })
         .then((res) => {
           if (cancelled || !res?.entries) return;
+          const skip = touched;
+          touched = null;
           setMap((prev) => {
             let changed = false;
             const next = { ...prev };
             for (const entry of res.entries) {
               const key = `${hostId}:${entry.id}`;
+              if (!entry.id || skip?.has(key)) continue;
               const extras = extractWorkspaceRuntime(entry as unknown as RawWorkspaceLike);
               if (!isSameWorkspaceRuntime(prev[key], extras)) {
                 next[key] = extras;
@@ -112,7 +119,7 @@ export function useWorkspaceRuntimeMap(
             return changed ? next : prev;
           });
         })
-        .catch(() => {});
+        .catch(() => { touched = null; });
     }
 
     return () => {

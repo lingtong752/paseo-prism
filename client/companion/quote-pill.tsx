@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  usePaseo,
+  useAgent,
   useTranslation,
   type PluginClientContext,
   type PluginComposerPillItemProps,
@@ -15,55 +15,47 @@ import { companionMessages } from "./messages";
 import {
   clearPendingQuotes,
   getPendingQuotes,
+  quoteMarkerPrefix,
+  quoteTargetKey,
   removePendingQuote,
-  restorePendingQuotes,
+  preparePendingQuotes,
+  uniqueQuoteComposer,
   usePendingQuotes,
+  type QuoteTarget,
 } from "./pending-quotes";
-import { formatPendingQuotesForSend, singleLineQuotePreview } from "./quote-format";
+import { singleLineQuotePreview } from "./quote-format";
 
-interface DomNodeLike {
-  parentElement: DomNodeLike | null;
-  tagName?: string;
-  value?: string;
-  querySelector(selector: string): DomNodeLike | null;
-  closest(selector: string): DomNodeLike | null;
-  getAttribute(name: string): string | null;
-  addEventListener(type: string, handler: (event: any) => void, capture?: boolean): void;
-  removeEventListener(type: string, handler: (event: any) => void, capture?: boolean): void;
+const TRACK = '[data-testid="composer-track-scroll"]';
+const INPUT_ROOT = '[data-testid="message-input-root"]';
+
+function findScopedComposer(anchorId: string, target: QuoteTarget) {
+  const anchor = globalThis.document?.getElementById(anchorId);
+  const track = anchor?.closest(TRACK);
+  // Paseo's ComposerDock puts the chat and pill track in its first slot,
+  // followed by the composer. Never widen the search to a split-pane ancestor.
+  const rail = track?.closest('[data-chat-rail-lane="true"]');
+  const content = rail?.parentElement?.parentElement?.parentElement;
+  const dock = content?.parentElement;
+  const slot = content?.nextElementSibling;
+  if (!dock || !slot || dock.firstElementChild !== content || dock.querySelectorAll(TRACK).length !== 1) return null;
+
+  const chats = dock.querySelectorAll('[data-testid="agent-chat-scroll"]');
+  const markers = dock.querySelectorAll('[id^="paseo-companion-sel-anchor-"]');
+  if (chats.length !== 1 || !content.contains(chats[0]) || markers.length !== 1 ||
+      !chats[0].contains(markers[0]) || !markers[0].id.startsWith(quoteMarkerPrefix(target))) return null;
+
+  const roots = dock.querySelectorAll<HTMLElement>(INPUT_ROOT);
+  const inputs = slot.querySelectorAll("textarea");
+  if (roots.length !== 1 || !slot.contains(roots[0]) || inputs.length !== 1 ||
+      !roots[0].contains(inputs[0]) || !inputs[0].hasAttribute("data-composer-input")) return null;
+  return { root: roots[0], textarea: inputs[0] };
 }
 
-interface DomDocLike {
-  getElementById(id: string): DomNodeLike | null;
-}
-
-function getDoc(): DomDocLike | null {
-  const g = globalThis as unknown as { document?: DomDocLike };
-  return g.document ?? null;
-}
-
-function findScopedComposerRoot(anchorId: string): DomNodeLike | null {
-  const doc = getDoc();
-  if (!doc) return null;
-  const anchor = doc.getElementById(anchorId);
-  if (!anchor) return null;
-  let current: DomNodeLike | null = anchor.parentElement;
-  for (let depth = 0; depth < 20 && current; depth += 1) {
-    const found = current.querySelector('[data-testid="message-input-root"]');
-    if (found) return found;
-    current = current.parentElement;
-  }
-  return null;
-}
-
-function isSendActionButton(target: unknown, root: DomNodeLike): boolean {
-  if (!target || typeof target !== "object") return false;
-  const maybe = target as { nodeType?: number; parentElement?: DomNodeLike | null; closest?: unknown };
-  const el = maybe.nodeType === 1 && typeof maybe.closest === "function"
-    ? (target as DomNodeLike)
-    : maybe.parentElement ?? null;
-  if (!el) return false;
-  const btn = el.closest('[role="button"], button');
-  if (!btn || !root.querySelector('[role="button"], button')) return false;
+function isSendActionButton(target: EventTarget | null, root: HTMLElement): boolean {
+  const node = target as Node | null;
+  const el = node?.nodeType === 1 ? node as Element : node?.parentElement;
+  const btn = el?.closest('[role="button"], button');
+  if (!btn || btn.closest(INPUT_ROOT) !== root) return false;
   const testId = btn.getAttribute("data-testid") ?? "";
   if (testId && /send|submit/i.test(testId)) return true;
   const label = btn.getAttribute("aria-label") ?? "";
@@ -74,37 +66,20 @@ function isSendActionButton(target: unknown, root: DomNodeLike): boolean {
 }
 
 function createQuotePopover(
-  agentId: string,
-  composers: PluginClientContext["composers"],
-  sendWithQuotes: (explicitText?: string) => Promise<boolean>,
+  target: QuoteTarget,
+  prepare: () => boolean,
 ) {
-  return function PendingQuotePopover({ theme, layout, close }: PluginComposerPillPopoverProps) {
+  return function PendingQuotePopover({ host, workspaceId, agentId, theme, layout, close }: PluginComposerPillPopoverProps) {
     const { t } = useTranslation(companionMessages);
-    const quotes = usePendingQuotes(agentId);
-    const toast = useToast();
+    const quotes = usePendingQuotes(target);
+    const matches = host.id === target.hostId && workspaceId === target.workspaceId && agentId === target.agentId;
     const compact = layout.compact;
     const isWeb = layout.platform === "web";
 
     useEffect(() => {
-      if (quotes.length === 0) close();
-    }, [quotes.length, close]);
-
-    function handleInsertToComposer() {
-      const currentQuotes = getPendingQuotes(agentId);
-      if (currentQuotes.length === 0) return;
-      const [composer] = composers({ agentId });
-      if (!composer) {
-        toast.error(t("composerUnavailable"));
-        return;
-      }
-      const formatted = formatPendingQuotesForSend(currentQuotes, "");
-      if (!formatted) return;
-      const hasExisting = composer.prompt.trim().length > 0;
-      composer.insertText(`${hasExisting ? "\n\n" : ""}${formatted}\n\n`);
-      clearPendingQuotes(agentId);
-      close();
-      void composer.focus().catch(() => {});
-    }
+      if (!matches || quotes.length === 0) close();
+    }, [matches, quotes.length, close]);
+    if (!matches) return null;
 
     return (
       <View
@@ -148,7 +123,7 @@ function createQuotePopover(
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={t("removeQuote")}
-                  onPress={() => removePendingQuote(agentId, entry.id)}
+                  onPress={() => removePendingQuote(target, entry.id)}
                   style={styles.removeIconBtn}
                 >
                   <Icon icon={companionIcons.close} size={13} color={theme.colors.foregroundMuted} />
@@ -178,33 +153,19 @@ function createQuotePopover(
             theme={theme}
             compact={compact}
             onPress={() => {
-              clearPendingQuotes(agentId);
+              clearPendingQuotes(target);
               close();
             }}
           />
           <View style={styles.popoverFooterRight}>
-            {!isWeb ? (
-              <CompactButton
-                label={t("insertQuotes")}
-                icon={companionIcons.insertDraft}
-                theme={theme}
-                compact={compact}
-                onPress={handleInsertToComposer}
-                testID="companion-quote-insert-btn"
-              />
-            ) : null}
             <CompactButton
-              label={t("sendQuotes")}
-              icon={companionIcons.send}
+              label={t("insertQuotes")}
+              icon={companionIcons.insertDraft}
               primary
               theme={theme}
               compact={compact}
-              onPress={() => {
-                const [composer] = composers({ agentId });
-                void sendWithQuotes(composer?.prompt ?? "").then((ok) => {
-                  if (ok) close();
-                });
-              }}
+              onPress={() => { if (prepare()) close(); }}
+              testID="companion-quote-insert-btn"
             />
           </View>
         </View>
@@ -216,6 +177,8 @@ function createQuotePopover(
 export function createPendingQuotesPill(composers: PluginClientContext["composers"], i18n?: PluginClientContext["i18n"]) {
   return function PendingQuotesPill({
     agentId,
+    host,
+    workspaceId,
     theme,
     layout,
     openPopover,
@@ -223,122 +186,84 @@ export function createPendingQuotesPill(composers: PluginClientContext["composer
     const { t } = useTranslation(companionMessages);
     const translateRef = useRef(t);
     translateRef.current = t;
-    const quotes = usePendingQuotes(agentId);
-    const paseo = usePaseo();
+    const target = useMemo(() => ({ hostId: host.id, workspaceId, agentId }), [host.id, workspaceId, agentId]);
+    const quotes = usePendingQuotes(target);
+    const agentRef = useAgent(agentId, (agent) =>
+      agent.hostId === host.id && agent.workspaceId === workspaceId &&
+      agent.ref.hostId === host.id && agent.ref.id === agentId ? agent.ref : null);
     const toast = useToast();
-    const sendingRef = useRef(false);
     const [hovered, setHovered] = useState(false);
-    const anchorId = `paseo-companion-quote-pill-anchor-${agentId}`;
+    const anchorId = `paseo-companion-quote-pill-anchor-${encodeURIComponent(quoteTargetKey(target))}-${useId()}`;
 
-    const sendWithQuotes = useCallback(
-      async (explicitText?: string): Promise<boolean> => {
-        if (sendingRef.current) return false;
-        const currentQuotes = getPendingQuotes(agentId);
-        if (currentQuotes.length === 0) return false;
+    const active = useMemo(() => ({ current: false }), [target]);
+    useLayoutEffect(() => {
+      active.current = Boolean(agentRef);
+      return () => { active.current = false; };
+    }, [agentRef, active]);
 
-        const [composer] = composers({ agentId });
-        const userText = explicitText !== undefined ? explicitText : composer?.prompt ?? "";
-        const combined = formatPendingQuotesForSend(currentQuotes, userText);
-        if (!combined) return false;
-
-        sendingRef.current = true;
-        clearPendingQuotes(agentId);
-        if (composer) {
-          composer.setPrompt("");
+    const prepare = useCallback(
+      (event?: Event): boolean => {
+        if (!active.current || !agentRef || !getPendingQuotes(target).length) return false;
+        const scoped = layout.platform === "web" ? findScopedComposer(anchorId, target) : null;
+        if (event) {
+          // Revalidate at dispatch too. A retained pane may have swapped its input since binding.
+          if (event.defaultPrevented || !scoped || scoped.root !== event.currentTarget) return false;
+          const { root, textarea } = scoped;
+          if (event.type === "keydown" ? event.target !== textarea : !isSendActionButton(event.target, root)) return false;
+          if (textarea.disabled || textarea.readOnly || textarea.value.trim().startsWith("/")) return false;
         }
 
         try {
-          await paseo.agents.ref(agentId).send(combined);
+          const composer = uniqueQuoteComposer(composers, agentId);
+          if (!preparePendingQuotes(target, composer, event ? scoped?.textarea.value : undefined, () => {
+            event?.preventDefault();
+            event?.stopPropagation();
+            event?.stopImmediatePropagation();
+          })) {
+            if (!event) toast.error(translateRef.current("composerUnavailable"));
+            return false;
+          }
+          toast.show(i18n?.t(companionMessages, "quotesPrepared") ?? translateRef.current("quotesPrepared"),
+            { variant: "info" });
           return true;
         } catch {
-          restorePendingQuotes(agentId, currentQuotes);
-          if (composer && userText) {
-            composer.setPrompt(userText);
-          }
-          toast.error(i18n?.t(companionMessages, "sendQuotesFailed") ?? translateRef.current("sendQuotesFailed"));
+          toast.error(translateRef.current("composerUnavailable"));
           return false;
-        } finally {
-          sendingRef.current = false;
         }
       },
-      [agentId, composers, paseo, toast],
-    );
-    const PopoverContent = useMemo(
-      () => createQuotePopover(agentId, composers, sendWithQuotes),
-      [agentId, composers, sendWithQuotes],
+      [target, anchorId, agentRef, active, layout.platform, composers, agentId, toast],
     );
 
-    // On Desktop / Web, transparently merge pending quotes when pressing Enter or clicking Send
-    // inside THIS exact agent's composer container.
+    const PopoverContent = useMemo(() => createQuotePopover(target, prepare), [target, prepare]);
+
     useEffect(() => {
-      if (layout.platform !== "web" || quotes.length === 0) return;
-
-      let attachedRoot: DomNodeLike | null = null;
-      let retryTimer: ReturnType<typeof setTimeout> | null = null;
-      let retryCount = 0;
-      const MAX_BIND_RETRIES = 25;
-
-      const onKeyDown = (event: any) => {
-        if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229) {
-          return;
-        }
-        if (getPendingQuotes(agentId).length === 0) return;
-
-        const target = event.target as DomNodeLike | null;
-        if (!target || target.tagName !== "TEXTAREA") return;
-        const liveText = typeof target.value === "string" ? target.value : "";
-        // Never intercept slash commands.
-        if (liveText.trim().startsWith("/")) return;
-
-        event.preventDefault();
-        event.stopPropagation();
-        if (typeof event.stopImmediatePropagation === "function") {
-          event.stopImmediatePropagation();
-        }
-        void sendWithQuotes(liveText);
+      if (layout.platform !== "web" || !agentRef || quotes.length === 0) return;
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229) return;
+        void prepare(event);
       };
-
-      const onClick = (event: any) => {
-        if (!attachedRoot || getPendingQuotes(agentId).length === 0) return;
-        if (!isSendActionButton(event.target, attachedRoot)) return;
-        const textarea = attachedRoot.querySelector("textarea");
-        const liveText = typeof textarea?.value === "string" ? textarea.value : "";
-        if (liveText.trim().startsWith("/")) return;
-
-        event.preventDefault();
-        event.stopPropagation();
-        if (typeof event.stopImmediatePropagation === "function") {
-          event.stopImmediatePropagation();
-        }
-        void sendWithQuotes(liveText);
-      };
-
+      const onClick = (event: MouseEvent) => { void prepare(event); };
+      let bound: HTMLElement | undefined;
+      let retryTimer: ReturnType<typeof setTimeout> | undefined;
+      let retries = 0;
       function bind() {
-        const root = findScopedComposerRoot(anchorId);
-        if (!root) {
-          if (retryCount >= MAX_BIND_RETRIES) return;
-          retryCount += 1;
-          retryTimer = setTimeout(bind, 120);
+        bound = findScopedComposer(anchorId, target)?.root;
+        if (!bound) {
+          if (retries++ < 25) retryTimer = setTimeout(bind, 120);
           return;
         }
-        attachedRoot = root;
-        root.addEventListener("keydown", onKeyDown, true);
-        root.addEventListener("click", onClick, true);
+        bound.addEventListener("keydown", onKeyDown, true);
+        bound.addEventListener("click", onClick, true);
       }
-
       bind();
-
       return () => {
-        if (retryTimer) clearTimeout(retryTimer);
-        if (attachedRoot) {
-          attachedRoot.removeEventListener("keydown", onKeyDown, true);
-          attachedRoot.removeEventListener("click", onClick, true);
-          attachedRoot = null;
-        }
+        clearTimeout(retryTimer);
+        bound?.removeEventListener("keydown", onKeyDown, true);
+        bound?.removeEventListener("click", onClick, true);
       };
-    }, [agentId, anchorId, layout.platform, quotes.length, sendWithQuotes]);
+    }, [target, anchorId, agentRef, layout.platform, quotes.length, prepare]);
 
-    if (quotes.length === 0) return null;
+    if (!agentRef || quotes.length === 0) return null;
 
     const latest = quotes[quotes.length - 1];
     const snippet = singleLineQuotePreview(latest.quote, 22);
@@ -386,9 +311,9 @@ export function createPendingQuotesPill(composers: PluginClientContext["composer
           accessibilityLabel={t(quotes.length > 1 ? "clearAllPending" : "removePending")}
           onPress={() => {
             if (quotes.length === 1) {
-              removePendingQuote(agentId, latest.id);
+              removePendingQuote(target, latest.id);
             } else {
-              clearPendingQuotes(agentId);
+              clearPendingQuotes(target);
             }
           }}
           style={({ pressed }) => [styles.pillClose, pressed && { opacity: 0.65 }]}

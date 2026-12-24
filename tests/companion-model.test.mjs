@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
+import * as pending from "../client/companion/pending-quotes.ts";
+import * as attachment from "../client/companion/quote-attachment.ts";
+import { companionMessages } from "../client/companion/messages.ts";
+import * as format from "../client/companion/quote-format.ts";
+import * as selection from "../client/companion/selection.ts";
 import {
   asideDisplayTitle,
   asideTitleKey,
@@ -13,7 +21,6 @@ import {
   isReviewAgent,
   legacySourceKey,
   nextAsideTitle,
-  normalizeCompanionView,
   normalizeProviderModel,
   planSideChatCloseAndReturn,
   quoteRecentReply,
@@ -143,7 +150,7 @@ test("stripMarkdownForPreview 与 formatBlockForDisplay 清理展示噪音且保
   assert.ok(blocks[2].text.startsWith("```ts"));
 });
 
-test("isNativeSubagent 与 normalizeCompanionView 准确识别原生子代理并兼容旧视图参数", () => {
+test("isNativeSubagent 准确识别原生子代理并排除旁聊与历史后台审阅会话", () => {
   assert.equal(isNativeSubagent({ parentAgent: { hostId: "local", id: "parent" }, metadata: {} }), true);
   assert.equal(isNativeSubagent({ parentAgent: null, metadata: {} }), false);
   assert.equal(
@@ -156,11 +163,6 @@ test("isNativeSubagent 与 normalizeCompanionView 准确识别原生子代理并
   );
   assert.equal(isReviewAgent({ metadata: { [reviewSourceKey]: "parent" } }), true);
   assert.equal(isReviewAgent({ metadata: {} }), false);
-
-  assert.equal(normalizeCompanionView("review"), "review");
-  assert.equal(normalizeCompanionView("aside"), "aside");
-  assert.equal(normalizeCompanionView("progress"), "aside");
-  assert.equal(normalizeCompanionView(undefined), "aside");
 });
 
 test("isGenericAsideTitle、deriveAdaptiveAsideTitle 与 formatRelativeTimeZh 正确提取自适应旁聊标题与时间", () => {
@@ -245,4 +247,271 @@ test("planSideChatCloseAndReturn handles missing parent tab and compact overlay 
   assert.deepEqual(plan.tabIdsToClose, ["tab-side"]);
   assert.equal(plan.hideExplorer, true);
   assert.equal(plan.parentTabId, null);
+});
+
+// Run the real TSX handlers without loading React Native or contacting a host.
+function mountCompanion(name, target, globals, modules) {
+  const fileName = name + ".tsx";
+  const source = readFileSync(new URL("../client/companion/" + fileName, import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(source, {
+    fileName,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+  });
+  const effects = [];
+  const ref = { kind: "agent", hostId: target.hostId, id: target.agentId, key: "ref" };
+  const imports = {
+    react: {
+      useRef: (current) => ({ current }), useId: () => "instance", useState: (v) => [v],
+      useMemo: (fn) => fn(), useCallback: (fn) => fn, useLayoutEffect: (fn) => fn(),
+      useEffect: (fn) => effects.push(fn),
+    },
+    "react/jsx-runtime": { jsx: (_, props) => props, jsxs: (_, props) => props },
+    "react-native": { StyleSheet: { create: (styles) => styles } },
+    "@getpaseo/plugin/client": {
+      useTranslation: () => ({ t: (key) => key }),
+      useAgent: (_, select) => select({ ...target, id: ref.id, ref, metadata: {} }),
+      usePaseo: () => ({}), ...modules.client,
+    },
+    "@getpaseo/plugin/client/ui": { useToast: () => modules.toast ?? { show() {}, error: assert.fail } },
+    "../icons": { companionIcons: {}, inlineSvgMarkup: () => "" },
+    "../ui-kit": { captionStyle: () => ({}), headingStyle: () => ({}) },
+    "../status/status-pill": { statusPillPalette: () => ({}) },
+    "../settings": { useCompanionPreferences: () => ({ enableCompanion: true, enableSelectionBar: true }) },
+    "./pending-quotes": { ...pending, usePendingQuotes: pending.getPendingQuotes },
+    "./quote-attachment": attachment, "./selection": selection, "./quote-format": format,
+    "./model": { sideChatSource: () => null, isReviewAgent, isNativeSubagent },
+    "./pill": modules.pill,
+  };
+  const exports = {};
+  runInNewContext(outputText, {
+    exports, require: (id) => imports[id] ?? {}, setTimeout: () => 1, clearTimeout() {}, ...globals,
+  }, { filename: fileName });
+  const props = {
+    agentId: target.agentId, workspaceId: target.workspaceId, host: { id: target.hostId },
+    layout: { platform: "web" }, theme: { colors: {} },
+  };
+  return { ...exports, props, ref, mount: () => effects.map((fn) => fn()) };
+}
+
+function eventNode() {
+  const handlers = {};
+  return {
+    handlers,
+    addEventListener(type, fn) { handlers[type] = fn; },
+    removeEventListener(type, fn) { if (handlers[type] === fn) delete handlers[type]; },
+  };
+}
+
+test("quote-pill 分屏绑定及触发时均要求会话归属和唯一输入框，Enter 与发送按钮共用校验", async () => {
+  const target = { hostId: "a", workspaceId: "w", agentId: "shared" };
+  const remote = { ...target, hostId: "b" };
+  const draft = pending.addPendingQuote(target, { quote: "本地" });
+  const other = pending.addPendingQuote(remote, { quote: "远端" });
+  const textarea = { ...eventNode(), value: "提问", hasAttribute: (name) => name === "data-composer-input" };
+  const root = { ...eventNode(), contains: (el) => el === textarea };
+  const button = { nodeType: 1, closest: (s) => s.includes("button") ? button : root,
+    getAttribute: (key) => key === "aria-label" ? "发送" : null };
+  const inputs = [textarea];
+  const roots = [root, {}];
+  const marker = { id: pending.quoteMarkerPrefix(target) + "footer" };
+  const chat = { contains: (el) => el === marker };
+  const chats = [chat];
+  const slot = { querySelectorAll: () => inputs, contains: (el) => el === root };
+  const content = { nextElementSibling: slot, contains: (el) => el === chat };
+  const rail = { parentElement: { parentElement: { parentElement: content } } };
+  const track = { closest: () => rail };
+  const anchor = { closest: () => track };
+  content.parentElement = {
+    firstElementChild: content,
+    querySelectorAll: (s) => ({
+      '[data-testid="composer-track-scroll"]': [track],
+      '[data-testid="agent-chat-scroll"]': chats,
+      '[id^="paseo-companion-sel-anchor-"]': [marker],
+      '[data-testid="message-input-root"]': roots,
+    })[s],
+  };
+  const composer = { attachments: [{ sourceId: "native", item: { id: "existing" } }], prompt: textarea.value, setPrompt(text) { this.prompt = text; } };
+  const composers = [composer];
+  const sent = [];
+  let resolutions = 0;
+  let anchorId;
+  const document = { getElementById: (id) => id === anchorId ? anchor : null };
+  const ui = mountCompanion("quote-pill", target, { document }, { client: {
+    useComposers: () => composers,
+    usePaseo: () => ({ agents: { ref: (ref) => ({ send: async (text) => sent.push({ ref, text }) }) } }),
+  } });
+  const Pill = ui.createPendingQuotesPill(() => {
+    resolutions++;
+    return composers;
+  });
+  assert.equal(Pill({ ...ui.props, host: { id: "b" } }), null);
+  anchorId = Pill(ui.props).nativeID;
+  assert.ok(anchorId.includes(encodeURIComponent(pending.quoteTargetKey(target))));
+  ui.mount();
+  assert.deepEqual(root.handlers, {}, "两个输入区域无法唯一绑定");
+  roots.pop();
+  const cleanup = ui.mount();
+  function fire(type, el, extra = {}) {
+    const calls = [];
+    root.handlers[type]({
+      type, key: "Enter", target: el, currentTarget: root, ...extra,
+      preventDefault: () => calls.push("prevent"), stopPropagation: () => calls.push("stop"),
+      stopImmediatePropagation: () => calls.push("immediate"),
+    });
+    return calls;
+  }
+  function passthrough() {
+    assert.deepEqual(fire("keydown", textarea), []);
+    assert.deepEqual(fire("click", button), []);
+    assert.equal(composer.prompt, "提问");
+    assert.deepEqual(sent, []);
+    assert.deepEqual(pending.getPendingQuotes(target), [draft]);
+  }
+  roots.push({});
+  passthrough();
+  roots.pop();
+  inputs.push({});
+  passthrough();
+  inputs.pop();
+  chats.push({});
+  passthrough();
+  chats.pop();
+  marker.id = pending.quoteMarkerPrefix(remote) + "footer";
+  passthrough();
+  marker.id = "";
+  passthrough();
+  marker.id = pending.quoteMarkerPrefix(target) + "footer";
+  composers.push({});
+  passthrough();
+  composers.pop();
+  composers.pop();
+  passthrough();
+  composers.push(composer);
+  textarea.value = "另一个会话";
+  passthrough();
+  textarea.value = "提问";
+  assert.deepEqual(fire("keydown", { ...textarea }), []);
+  assert.deepEqual(fire("keydown", textarea, { isComposing: true }), []);
+  resolutions = 0;
+  assert.deepEqual(fire("keydown", textarea), ["prevent", "stop", "immediate"]);
+  await new Promise(setImmediate);
+  assert.equal(resolutions, 1, "校验通过后只准备同一个输入框");
+  assert.deepEqual(sent, []);
+  assert.equal(composer.prompt, "> 本地\n\n提问");
+  assert.equal(composer.attachments[0].item.id, "existing");
+  assert.deepEqual(fire("keydown", textarea), [], "second submit stays native");
+  pending.addPendingQuote(target, { quote: "第二条" });
+  textarea.value = composer.prompt = "继续";
+  assert.deepEqual(fire("click", button), ["prevent", "stop", "immediate"]);
+  await new Promise(setImmediate);
+  assert.deepEqual(sent, []);
+  assert.equal(composer.prompt, "> 第二条\n\n继续");
+  assert.deepEqual(pending.getPendingQuotes(target), []);
+  assert.deepEqual(pending.clearPendingQuotes(remote), [other]);
+  assert.deepEqual(textarea.handlers, {});
+  for (const dispose of cleanup) dispose?.();
+  assert.deepEqual(root.handlers, {});
+});
+
+test("引用提示在中英文下均指向现有的插入操作，不承诺回车直发", () => {
+  for (const locale of ["en", "zh-CN"]) {
+    const messages = companionMessages.resources[locale];
+    assert.doesNotMatch(messages.composerUnavailable, /Send with quotes|带引用发送/i);
+    for (const key of ["queuedQuote", "queuedNote", "queuedInMain"]) {
+      assert.doesNotMatch(messages[key], /Enter.*send|回车.*发送/i);
+    }
+    for (const key of ["queuedPending", "queuedPendingInMain"]) {
+      assert.match(messages[key], /\{\{action\}\}/);
+    }
+  }
+});
+
+test("手动插入失败后保留引用和弹层，输入框恢复后可用原按钮重试", () => {
+  const target = { hostId: "h", workspaceId: "w", agentId: "retry-insert" };
+  const saved = pending.addPendingQuote(target, { quote: "本地" });
+  const composers = [], errors = [], notices = [];
+  const ui = mountCompanion("quote-pill", target, {}, {
+    toast: { show: message => notices.push(message), error: message => errors.push(message) },
+  });
+  let Popover, closed = 0;
+  const Pill = ui.createPendingQuotesPill(() => composers);
+  const pill = Pill({ ...ui.props, openPopover: component => { Popover = component; } });
+  pill.children[0].onPress();
+  const drawer = Popover({ ...ui.props, close: () => closed++ });
+  function findInsert(node) {
+    if (node?.testID === "companion-quote-insert-btn") return node;
+    if (node?.children) return [node.children].flat().map(findInsert).find(Boolean);
+  }
+  const insert = findInsert(drawer);
+  assert.equal(insert.label, "insertQuotes");
+  insert.onPress();
+  assert.deepEqual(errors, ["composerUnavailable"]);
+  assert.deepEqual(pending.getPendingQuotes(target), [saved]);
+  assert.equal(closed, 0);
+  composers.push({ prompt: "正文", setPrompt(text) { this.prompt = text; } });
+  insert.onPress();
+  assert.equal(composers[0].prompt, "> 本地\n\n正文");
+  assert.deepEqual(pending.getPendingQuotes(target), []);
+  assert.deepEqual(notices, ["quotesPrepared"]);
+  assert.equal(closed, 1);
+});
+
+test("selection-bar 区分暂存和原生附件，划词与旁聊使用当前主机和工作区", async () => {
+  const target = { hostId: "remote", workspaceId: "ws", agentId: "agent" };
+  const scroll = {};
+  const bubble = { nodeType: 1, closest: (s) => s.includes("agent-chat-scroll") ? scroll
+    : s.includes("assistant-message") ? bubble : null };
+  const selected = {
+    rangeCount: 1, anchorNode: bubble, focusNode: bubble, toString: () => "划词内容",
+    getRangeAt: () => ({ getBoundingClientRect: () => ({ width: 25, height: 10, top: 60 }) }),
+    removeAllRanges() {},
+  };
+  const buttons = [];
+  let markerId;
+  const document = {
+    ...eventNode(), body: { appendChild() {} },
+    getElementById: (id) => id === markerId ? { closest: () => scroll } : null,
+    createElement(tag) {
+      const el = { ...eventNode(), style: {}, appendChild() {}, remove() {}, setAttribute() {},
+        getBoundingClientRect: () => ({ width: 100 }) };
+      if (tag === "button") buttons.push(el);
+      return el;
+    },
+  };
+  const window = { ...eventNode(), getSelection: () => selected, innerWidth: 800 };
+  const opened = [];
+  const notices = [], composers = [], attachments = [];
+  const ui = mountCompanion("selection-bar", target, { document, window, setTimeout: (fn) => fn() }, {
+    toast: { show: message => notices.push(message), error: assert.fail },
+    client: { usePaseo: () => ({ agents: { ref: () => ({ timeline: { refetch: async () => ({ entries: [] }) } }) } }) },
+    pill: {
+      createForkedSideChat: async () => ({ id: "aside" }), focusComposer() {},
+      openSideChatInExplorer: (...args) => opened.push(args),
+    },
+  });
+  const Footer = ui.createSelectionCiteFooter({
+    i18n: { t: (_, key, options) => options?.action ? [key, options.action].join("/") : key },
+    composers: () => composers, workspaceLayout: (id) => id,
+  });
+  markerId = Footer(ui.props).nativeID;
+  assert.ok(markerId.startsWith(pending.quoteMarkerPrefix(target)));
+  ui.mount();
+  function clickQuote() {
+    buttons.length = 0;
+    document.handlers.mouseup({});
+    buttons[0].handlers.click();
+  }
+  clickQuote();
+  assert.equal(notices.pop(), "queuedPending/insertQuotes");
+  assert.deepEqual(pending.clearPendingQuotes(target).map((q) => q.quote), ["划词内容"]);
+  assert.equal(pending.getPendingQuotes(target.agentId).length, 0);
+  composers.push({ addAttachment: item => attachments.push(item), focus: async () => {} });
+  clickQuote();
+  assert.equal(notices.pop(), "queuedQuote");
+  assert.equal(attachments.length, 1);
+  assert.equal(pending.getPendingQuotes(target).length, 0);
+  document.handlers.mouseup({});
+  buttons.at(-1).handlers.click();
+  await new Promise(setImmediate);
+  assert.deepEqual(opened, [["ws", "aside", "remote"]]);
 });

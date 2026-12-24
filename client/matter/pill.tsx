@@ -6,17 +6,44 @@ import {
   type PluginClientContext,
   type PluginComposerPillItemProps,
 } from "@getpaseo/plugin/client";
-import { MATTER_PANEL_ID } from "../../shared/matter-contracts";
+import { MATTER_PANEL_ID, type WorkspaceBoardSnapshot } from "../../shared/matter-contracts";
 import { isNativeSubagent, isReviewAgent, sideChatSource } from "../companion/model";
 import { companionIcons } from "../icons";
 import { acquireHideNativeSubagentPillOnWeb } from "../pill-harmony";
 import { useCompanionPreferences } from "../settings";
 import { useSidebarDisplayPrefs } from "../status/display-prefs";
-import { classifyAgentLiveStatus } from "../status/model";
+import { classifyAgentLiveStatus, type LiveStatusKey } from "../status/model";
 import { StatusComposerPill } from "../status/status-pill";
 import { useSharedWorkspaceBoard } from "./board-store";
 import { matterMessages } from "./messages";
-import { formatMatterPillPresentation } from "./model";
+import { formatMatterPillPresentation, mapMatterCardToLiveStatus } from "./model";
+
+function countBoardAgents(
+  snapshot: WorkspaceBoardSnapshot | null,
+  groups: readonly { key: string; items: readonly { id: string }[] }[],
+) {
+  const rank = { idle: 0, unread: 1, running: 2, error: 3, permission: 4 };
+  const tones = new Map<string, LiveStatusKey>();
+  const excluded = new Set<string>();
+  for (const card of snapshot?.matters ?? []) {
+    if (card.archived || card.hidden || (snapshot?.hideDone && card.status === "done")) {
+      excluded.add(card.agentId);
+    } else {
+      tones.set(card.agentId, mapMatterCardToLiveStatus(card));
+    }
+  }
+  for (const group of groups) {
+    const tone = group.key as LiveStatusKey;
+    for (const { id } of group.items) {
+      if (excluded.has(id)) continue;
+      const prior = tones.get(id);
+      if (!prior || rank[tone] > rank[prior]) tones.set(id, tone);
+    }
+  }
+  const counts = { permission: 0, error: 0, running: 0, unread: 0, total: tones.size };
+  for (const tone of tones.values()) if (tone !== "idle") counts[tone]++;
+  return counts;
+}
 
 function ActiveMatterBoardPill({
   client,
@@ -28,42 +55,28 @@ function ActiveMatterBoardPill({
 }: PluginComposerPillItemProps & { client: PluginClientContext }) {
   const displayPrefs = useSidebarDisplayPrefs();
   const { t } = useTranslation(matterMessages);
-  const { snapshot, driver } = useSharedWorkspaceBoard(workspaceId, agentId);
+  const { snapshot, driver } = useSharedWorkspaceBoard(workspaceId, agentId, host.id);
 
-  // Zero-latency live status from Paseo's client agent store (same fast path as subagent-tree),
-  // merged with board snapshot so the pill lights up in <10ms even before server push arrives.
+  // The board already rolls grandchildren up to their L1. Only overlay the
+  // corresponding direct children, or known top-level cards in the all view.
+  const rootId = snapshot ? snapshot.effectiveRootAgentId : agentId;
+  const topLevel = new Set(snapshot?.matters.map(card => card.agentId));
   const liveGroups = useAgents({
     hosts: [host.id],
-    where: (candidate) => {
-      if (candidate.background) return false;
-      if (candidate.status === "closed") return false;
-      if (candidate.workspaceId !== workspaceId) return false;
-      if (candidate.id === agentId) return false;
-      if (sideChatSource(candidate) || isReviewAgent(candidate)) return false;
-      // Track direct children of this main session (and any visible descendant tagged with this root).
-      const isDirectChild =
-        candidate.parentAgent?.hostId === host.id && candidate.parentAgent.id === agentId;
-      const isRootTagged = candidate.labels?.["matter.root_agent_id"] === agentId;
-      return isDirectChild || isRootTagged;
+    where: candidate => {
+      if (candidate.background || candidate.status === "closed" || candidate.workspaceId !== workspaceId ||
+          sideChatSource(candidate) || isReviewAgent(candidate)) return false;
+      if (!rootId) return topLevel.has(candidate.id);
+      if (candidate.parentAgent && candidate.parentAgent.hostId !== host.id) return false;
+      const parent = candidate.parentAgent?.id ?? candidate.parentAgentId ??
+        candidate.labels["paseo.parent-agent-id"] ?? candidate.labels["matter.parent_lead_id"];
+      return parent === rootId && candidate.id !== rootId;
     },
-    groupBy: (candidate) =>
-      classifyAgentLiveStatus(
-        candidate,
-        candidate.requiresAttention && candidate.attentionReason === "finished",
-      ),
+    groupBy: candidate => classifyAgentLiveStatus(candidate),
   });
-
-  const countGroup = (key: string) => liveGroups.find((g) => g.key === key)?.items.length ?? 0;
-  const liveTotal = liveGroups.reduce((sum, g) => sum + g.items.length, 0);
   const presentation = formatMatterPillPresentation(
-    snapshot,
-    {
-      permission: countGroup("permission"),
-      error: countGroup("error"),
-      running: countGroup("running"),
-      unread: countGroup("unread"),
-      total: liveTotal,
-    },
+    null,
+    countBoardAgents(snapshot, liveGroups),
     { compact: layout.platform !== "web" },
     t,
   );
@@ -86,7 +99,7 @@ function ActiveMatterBoardPill({
         platform={layout.platform}
         theme={theme}
         lenPct={52}
-        durSec={2.4}
+        durSec={2.8}
         onPress={handleOpenBoard}
       />
     </>
@@ -103,9 +116,9 @@ export function createMatterBoardComposerPill(client: PluginClientContext) {
     const showBoardPill = preferences.enableMatterBoard && Boolean(role && !role.hidden);
 
     useEffect(() => {
-      if (props.layout.platform !== "web" || !preferences.enableMatterBoard) return;
+      if (props.layout.platform !== "web" || !showBoardPill) return;
       return acquireHideNativeSubagentPillOnWeb();
-    }, [preferences.enableMatterBoard, props.layout.platform]);
+    }, [showBoardPill, props.layout.platform]);
 
     if (!showBoardPill) return null;
     return <ActiveMatterBoardPill {...props} client={client} />;

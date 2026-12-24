@@ -30,7 +30,7 @@ export interface MatterPillFormatOptions {
 
 /**
  * Computes the unified 5-state 「任务看板」 ComposerPill presentation,
- * matching the exact priority & tone grammar of 「旁聊」 and 「AI 审阅」:
+ * matching the exact priority & tone grammar of 「旁聊」:
  * permission (amber) > error (red) > running (blue comet) > unread (green) > idle.
  *
  * Merges zero-latency client `useAgents()` counts (`liveCounts`) with the server
@@ -390,7 +390,7 @@ export function createSharedBoardRegistry<T>() {
  * guaranteeing Turn 2+ restarts cleanly from 1s instead of reusing stale creation/Turn-1 timestamps.
  */
 export function createRunStartTracker() {
-  const starts = new Map<string, number>();
+  const starts = new Map<string, { at: number; trusted: boolean; turnId?: string }>();
 
   return {
     resolve(
@@ -398,23 +398,29 @@ export function createRunStartTracker() {
       isRunning: boolean,
       lastTurnStartedAt: string | null | undefined,
       nowMs: number,
+      turnId?: string,
     ): number | null {
       if (!isRunning) {
         starts.delete(agentId);
         return null;
       }
       const turnMs = lastTurnStartedAt ? Date.parse(lastTurnStartedAt) : Number.NaN;
-      const existing = starts.get(agentId);
+      const prior = starts.get(agentId);
+      const existing = turnId && prior?.turnId && prior.turnId !== turnId ? undefined : prior;
       if (Number.isFinite(turnMs) && turnMs <= nowMs) {
-        if (existing === undefined || turnMs > existing) {
-          starts.set(agentId, turnMs);
+        if (!existing?.trusted || (!turnId && turnMs > existing.at)) {
+          starts.set(agentId, { at: turnMs, trusted: true, turnId });
           return turnMs;
         }
-        return existing;
+        return existing.at;
       }
-      if (existing !== undefined) return existing;
-      starts.set(agentId, nowMs);
+      if (existing) return existing.at;
+      starts.set(agentId, { at: nowMs, trusted: false, turnId });
       return nowMs;
+    },
+
+    peek(agentId: string): number | null {
+      return starts.get(agentId)?.at ?? null;
     },
 
     prune(liveAgentIds: ReadonlySet<string>): void {

@@ -1,12 +1,13 @@
 import type { PaseoAgent, PaseoApi } from "../paseo-types.ts";
 import { execCommand } from "@getpaseo/plugin/server";
 import { MatterActionError } from "./action-error.ts";
-import { extractParentId, fetchWorkspaceAgents } from "./board-engine";
+import {
+  assertMatterTarget, buildAgentTree, collectDescendants, fetchWorkspaceAgents,
+  isAgentRunning, isCompanionHelperAgent, requireMatterTarget,
+} from "./board-engine.ts";
 import type { MatterBoardStore } from "./store";
 
-const MATTER_ROLE_LABEL = "matter.role";
 const MATTER_TITLE_LABEL = "matter.title";
-const MATTER_PARENT_LEAD_ID_LABEL = "matter.parent_lead_id";
 
 const CLI_TIMEOUT_MS = 60_000;
 
@@ -43,12 +44,6 @@ export interface UnarchiveMatterWithPaseoResult {
   unarchivedInPaseo: boolean;
 }
 
-interface TreeNode {
-  agent: PaseoAgent;
-  id: string;
-  effectiveParentId: string | null;
-}
-
 function nonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -74,95 +69,8 @@ function resolveAgentTitle(agent: PaseoAgent, store: MatterBoardStore): string |
   );
 }
 
-function isDescendantOf(
-  candidateId: string,
-  ancestorId: string,
-  nodesById: Map<string, TreeNode>,
-): boolean {
-  let cursor: string | null = candidateId;
-  const visited = new Set<string>();
-  while (cursor && !visited.has(cursor)) {
-    if (cursor === ancestorId) return true;
-    visited.add(cursor);
-    cursor = nodesById.get(cursor)?.effectiveParentId ?? null;
-  }
-  return false;
-}
-
-function buildAgentSubtree(
-  agents: PaseoAgent[],
-  leadId: string,
-): {
-  lead: PaseoAgent | null;
-  descendants: Array<{ agent: PaseoAgent; depth: number }>;
-} {
-  const nodesById = new Map<string, TreeNode>();
-  for (const agent of agents) {
-    nodesById.set(agent.id, {
-      agent,
-      id: agent.id,
-      effectiveParentId: null,
-    });
-  }
-
-  for (const node of nodesById.values()) {
-    const labels = node.agent.labels ?? {};
-    const parentId = extractParentId(node.agent);
-    const parentLeadHintId = nonEmptyString(labels[MATTER_PARENT_LEAD_ID_LABEL]);
-    const role = nonEmptyString(labels[MATTER_ROLE_LABEL])?.toLowerCase();
-
-    if (parentId && parentId !== node.id && nodesById.has(parentId)) {
-      node.effectiveParentId = parentId;
-    } else if (
-      role === "worker" &&
-      parentLeadHintId &&
-      parentLeadHintId !== node.id &&
-      nodesById.has(parentLeadHintId)
-    ) {
-      node.effectiveParentId = parentLeadHintId;
-    }
-  }
-
-  // Defensively break any accidental cycles
-  for (const node of nodesById.values()) {
-    if (node.effectiveParentId && isDescendantOf(node.effectiveParentId, node.id, nodesById)) {
-      node.effectiveParentId = null;
-    }
-  }
-
-  const leadNode = nodesById.get(leadId);
-  if (!leadNode) {
-    return { lead: null, descendants: [] };
-  }
-
-  const childrenByParent = new Map<string, TreeNode[]>();
-  for (const node of nodesById.values()) {
-    if (!node.effectiveParentId) continue;
-    const list = childrenByParent.get(node.effectiveParentId) ?? [];
-    list.push(node);
-    childrenByParent.set(node.effectiveParentId, list);
-  }
-
-  const descendants: Array<{ agent: PaseoAgent; depth: number }> = [];
-  const visited = new Set<string>([leadId]);
-  const queue: Array<{ id: string; depth: number }> = [{ id: leadId, depth: 0 }];
-
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    const children = childrenByParent.get(current.id) ?? [];
-    for (const child of children) {
-      if (visited.has(child.id)) continue;
-      visited.add(child.id);
-      const depth = current.depth + 1;
-      descendants.push({ agent: child.agent, depth });
-      queue.push({ id: child.id, depth });
-    }
-  }
-
-  return { lead: leadNode.agent, descendants };
-}
-
 function hasPendingPermissions(agent: PaseoAgent, store: MatterBoardStore): boolean {
+  if (agent.attentionReason === "permission") return true;
   if (Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length > 0) {
     return true;
   }
@@ -202,28 +110,12 @@ function assertSafeToArchive(
 
   for (const agent of candidates) {
     if (agent.archivedAt) continue;
-    if (agent.status === "running" || agent.status === "initializing") {
+    const runtime = store.getRuntime(agent.id);
+    if (isAgentRunning(agent) || agent.activeTurn || agent.nextTurnPending ||
+        (runtime?.turnStartedAt && !runtime.turnEndedAt)) {
       throw new MatterActionError({ issue: "stillRunning", title: resolveAgentTitle(agent, store) });
     }
   }
-}
-
-async function resolveAgentForUnarchive(
-  paseo: PaseoApi,
-  workspaceId: string,
-  agentId: string,
-): Promise<PaseoAgent | null> {
-  try {
-    const refreshed = await paseo.agents.ref(agentId).refresh();
-    if (refreshed?.agent) {
-      return refreshed.agent;
-    }
-  } catch {
-    // Fall through to workspace list fallback
-  }
-
-  const agents = await fetchWorkspaceAgents(paseo, workspaceId);
-  return agents.find((item) => item.id === agentId) ?? null;
 }
 
 function defaultResolvePaseoCli(): string {
@@ -285,29 +177,18 @@ export async function archiveMatterWithPaseo(
   input: ArchiveMatterWithPaseoInput,
 ): Promise<ArchiveMatterWithPaseoResult> {
   const { paseo, workspaceId, agentId, store } = input;
-  let agents = input.agents ?? (await fetchWorkspaceAgents(paseo, workspaceId));
-
-  let { lead, descendants } = buildAgentSubtree(agents, agentId);
-
-  if (!lead) {
-    let refreshedLead: PaseoAgent | null = null;
-    try {
-      const refreshed = await paseo.agents.ref(agentId).refresh();
-      refreshedLead = refreshed?.agent ?? null;
-    } catch {
-      refreshedLead = null;
-    }
-
-    if (!refreshedLead) {
-      throw new MatterActionError({ issue: "sessionMissing" });
-    }
-
-    agents = [...agents, refreshedLead];
-    ({ lead, descendants } = buildAgentSubtree(agents, agentId));
-    if (!lead) {
-      throw new MatterActionError({ issue: "sessionMissing" });
-    }
+  const lead = await requireMatterTarget(paseo, workspaceId, agentId);
+  const agents = input.agents ?? await fetchWorkspaceAgents(paseo, workspaceId, true);
+  if (agents.length >= 2000) {
+    throw new MatterActionError({ issue: "actionFailed", details: ["Incomplete workspace agent list"] });
   }
+  const { nodesById, childrenByParent } = buildAgentTree(agents.filter(agent => !isCompanionHelperAgent(agent)), store);
+  const listed = nodesById.get(agentId)?.agent;
+  assertMatterTarget(listed, workspaceId, agentId);
+  const descendants = collectDescendants(agentId, childrenByParent)
+    .map(({ node, depth }) => ({ agent: node.agent, depth }));
+  for (const { agent } of descendants) assertMatterTarget(agent, workspaceId, agent.id);
+  assertSafeToArchive(listed, [], store);
 
   // Safety guard: reject if lead or any unarchived L2+ descendant is running/initializing or has pending permissions
   assertSafeToArchive(lead, descendants, store);
@@ -323,6 +204,9 @@ export async function archiveMatterWithPaseo(
 
   for (const { agent: sub } of sortedDescendants) {
     if (sub.archivedAt) continue;
+    const fresh = await requireMatterTarget(paseo, workspaceId, sub.id);
+    if (fresh.archivedAt) continue;
+    assertSafeToArchive(fresh, [], store);
     const subRef = paseo.agents.ref(sub.id);
     try {
       await subRef.archive();
@@ -332,7 +216,8 @@ export async function archiveMatterWithPaseo(
       let confirmedArchived = false;
       try {
         const refreshed = await subRef.refresh();
-        confirmedArchived = Boolean(refreshed?.agent?.archivedAt);
+        assertMatterTarget(refreshed?.agent, workspaceId, sub.id);
+        confirmedArchived = Boolean(refreshed.agent.archivedAt);
       } catch {
         confirmedArchived = false;
       }
@@ -351,8 +236,10 @@ export async function archiveMatterWithPaseo(
   }
 
   let resolvedArchivedAt: string;
-  if (lead.archivedAt) {
-    resolvedArchivedAt = lead.archivedAt;
+  const freshLead = await requireMatterTarget(paseo, workspaceId, lead.id);
+  assertSafeToArchive(freshLead, [], store);
+  if (freshLead.archivedAt) {
+    resolvedArchivedAt = freshLead.archivedAt;
   } else {
     const leadRef = paseo.agents.ref(lead.id);
     try {
@@ -363,7 +250,8 @@ export async function archiveMatterWithPaseo(
       let refreshedArchivedAt: string | null = null;
       try {
         const refreshed = await leadRef.refresh();
-        refreshedArchivedAt = nonEmptyString(refreshed?.agent?.archivedAt);
+        assertMatterTarget(refreshed?.agent, workspaceId, lead.id);
+        refreshedArchivedAt = nonEmptyString(refreshed.agent.archivedAt);
       } catch {
         refreshedArchivedAt = null;
       }
@@ -399,11 +287,7 @@ export async function unarchiveMatterWithPaseo(
   input: UnarchiveMatterWithPaseoInput,
 ): Promise<UnarchiveMatterWithPaseoResult> {
   const { paseo, workspaceId, agentId, store } = input;
-  const currentAgent = await resolveAgentForUnarchive(paseo, workspaceId, agentId);
-
-  if (!currentAgent) {
-    throw new MatterActionError({ issue: "sessionMissing" });
-  }
+  const currentAgent = await requireMatterTarget(paseo, workspaceId, agentId);
 
   // Legacy board-only archive: Paseo session is already active/unarchived.
   // Never call reload() on an unarchived session so we don't interrupt a running turn.
@@ -459,7 +343,8 @@ export async function unarchiveMatterWithPaseo(
     throw new MatterActionError({ issue: "restoreNotConfirmed", details: [formatErrorMessage(refreshError)] });
   }
 
-  if (!verifiedAgent || verifiedAgent.archivedAt) {
+  assertMatterTarget(verifiedAgent, workspaceId, agentId);
+  if (verifiedAgent.archivedAt) {
     throw new MatterActionError({ issue: "restoreNotConfirmed" });
   }
 

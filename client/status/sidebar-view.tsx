@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   openExternalUrl,
   useAgents,
@@ -9,6 +9,7 @@ import {
   useSettings,
   useTranslation,
   useWorkspace,
+  useWorkspaceLayout,
   useWorkspaces,
   type PluginSidebarViewProps,
   type ProjectRef,
@@ -24,9 +25,9 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
-import { isReviewAgent, sideChatSource } from "../companion/model";
+import { sideChatSource } from "../companion/model";
 import { companionIcons } from "../icons";
-import { CompactButton, captionStyle, headingStyle, type Theme } from "../ui-kit";
+import { CompactButton, captionStyle, headingStyle } from "../ui-kit";
 import { CometCardFrame, isDarkTheme, statusSurfaceColors } from "./comet-border";
 import {
   defaultSidebarDisplayPrefs,
@@ -38,10 +39,13 @@ import {
   classifyAgentLiveStatus,
   formatCompactAge,
   formatWorkspaceStatusBadge,
+  createArchiveGuard,
+  summarizeWorkspaceStatus,
+  type AsideCounts,
   type LiveStatusKey,
 } from "./model";
 import { formatWorkspaceChecks, formatWorkspacePr, formatWorkspaceServices } from "./runtime-parser";
-import { isSideChatUnread, useSideChatUnreadVersion } from "./unread-tracker";
+import { explorerAgentId, isSideChatUnread, markSideChatViewed, useSideChatObservations, useSideChatUnreadVersion } from "./unread-tracker";
 import {
   useWorkspaceRuntimeMap,
   type WorkspaceRuntimeExtras,
@@ -52,31 +56,41 @@ export { sidebarDisplaySettings };
 const COMPACT_HIT_SLOP = { top: 6, bottom: 6, left: 6, right: 6 } as const;
 const MONO_FONT_FAMILY = Platform.select({ ios: "Menlo", default: "monospace" });
 
-function mapIndicatorToLiveStatus(indicator: string): LiveStatusKey {
-  switch (indicator) {
-    case "needs_input":
-      return "permission";
-    case "failed":
-      return "error";
-    case "running":
-    case "waiting":
-      return "running";
-    case "attention":
-      return "unread";
-    default:
-      return "idle";
-  }
+function isHoverPointer(event: { nativeEvent?: { pointerType?: string } } | undefined): boolean {
+  return event?.nativeEvent?.pointerType !== "touch";
 }
 
-function mergeStatusPriority(a: LiveStatusKey, b: LiveStatusKey): LiveStatusKey {
-  const rank: Record<LiveStatusKey, number> = {
-    permission: 0,
-    error: 1,
-    running: 2,
-    unread: 3,
-    idle: 4,
+// One clock for all mounted age labels. A tick need not re-query the whole sidebar.
+let ageTimer: ReturnType<typeof setInterval> | undefined;
+const ageListeners = new Set<() => void>();
+function subscribeAge(refresh: () => void) {
+  ageListeners.add(refresh);
+  ageTimer ??= setInterval(() => {
+    for (const listener of ageListeners) listener();
+  }, 60_000);
+  return () => {
+    ageListeners.delete(refresh);
+    if (!ageListeners.size) {
+      clearInterval(ageTimer);
+      ageTimer = undefined;
+    }
   };
-  return rank[a] <= rank[b] ? a : b;
+}
+
+function ActivityAge({ iso, color }: { iso: string; color: string }) {
+  const { t } = useTranslation(statusMessages);
+  const [, refresh] = useReducer((n) => n + 1, 0);
+  useEffect(() => subscribeAge(refresh), []);
+  return <Text numberOfLines={1} style={[styles.wsAge, { color }]}>{formatCompactAge(iso, t, Date.now())}</Text>;
+}
+
+function ActiveExplorerReadMarker({ workspace }: { workspace: WorkspaceRef }) {
+  const visible = useWorkspaceLayout(workspace.id, explorerAgentId);
+  const version = useSideChatUnreadVersion();
+  useEffect(() => {
+    if (visible) markSideChatViewed(workspace.hostId, visible);
+  }, [workspace.hostId, visible, version]);
+  return null;
 }
 
 interface WorkspaceActionTarget {
@@ -97,6 +111,7 @@ interface ArchiveTargetState extends WorkspaceActionTarget {
 
 const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
   reference,
+  counts,
   active,
   hostLabel,
   runtime,
@@ -106,6 +121,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
   onOpenMenu,
 }: {
   reference: WorkspaceRef;
+  counts?: AsideCounts;
   active: boolean;
   hostLabel: string | null;
   runtime: WorkspaceRuntimeExtras | null;
@@ -117,8 +133,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
   const { theme, layout } = view;
   const { t } = useTranslation(statusMessages);
   const [hovered, setHovered] = useState(false);
-  const unreadVersion = useSideChatUnreadVersion();
-  void unreadVersion;
+  const [hoveredAction, setHoveredAction] = useState<"archive" | "more" | null>(null);
 
   const ws = useWorkspace(reference, (w) => ({
     id: w.id,
@@ -130,65 +145,33 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
     labels: w.labels,
     diffStat: w.diffStat,
     indicator: w.indicator,
+    status: w.status,
     background: w.background,
     pinnedAt: w.pinnedAt,
     lastPromptAt: w.lastPromptAt,
     createdAt: w.createdAt,
   }));
 
-  const companionGroups = useAgents({
-    hosts: [reference.hostId],
-    where: (a) =>
-      a.workspaceId === reference.id &&
-      a.status !== "closed" &&
-      (Boolean(sideChatSource(a)) || isReviewAgent(a)),
-    groupBy: (a) => {
-      if (isReviewAgent(a)) {
-        const st = classifyAgentLiveStatus(a, false);
-        if (st === "running") return "review_running";
-        if (st === "error") return "review_error";
-        return [];
-      }
-      return `aside_${classifyAgentLiveStatus(a, isSideChatUnread(a.id))}`;
-    },
-  });
-
   if (!ws) return null;
-
-  const count = (key: string) => companionGroups.find((g) => g.key === key)?.items.length ?? 0;
-  const asidePermission = count("aside_permission");
-  const asideError = count("aside_error");
-  const asideRunning = count("aside_running");
-  const asideUnread = count("aside_unread");
-  const reviewRunning = count("review_running");
-  const reviewError = count("review_error");
-
-  let companionLive: LiveStatusKey = "idle";
-  if (asidePermission > 0) companionLive = "permission";
-  else if (asideError > 0 || reviewError > 0) companionLive = "error";
-  else if (asideRunning > 0 || reviewRunning > 0) companionLive = "running";
-  else if (asideUnread > 0) companionLive = "unread";
-
-  const combinedStatus = mergeStatusPriority(mapIndicatorToLiveStatus(ws.indicator), companionLive);
+  const { status: combinedStatus, companion, hasRunning } = summarizeWorkspaceStatus(ws, counts, prefs.companionStatus);
   const surface = statusSurfaceColors(combinedStatus, theme, active, hovered);
-
-  const companionBadge = prefs.companionStatus
+  const companionBadge = prefs.companionStatus && counts
     ? formatWorkspaceStatusBadge({
-        asidePermission,
-        asideError,
-        asideRunning,
-        asideUnread,
-        reviewRunning,
-        reviewError,
+        asidePermission: counts.permission,
+        asideError: counts.error,
+        asideRunning: counts.running,
+        asideUnread: counts.unread,
       }, t)
     : null;
+  const badgeColor = companionBadge ? statusSurfaceColors(companion, theme).accentColor : undefined;
 
   const displayTitle = prefs.titleMode === "title" ? ws.title : ws.name;
-  const ageText = prefs.lastActivity ? formatCompactAge(ws.lastPromptAt ?? ws.createdAt, t, Date.now()) : "";
+  const activityAt = prefs.lastActivity ? ws.lastPromptAt ?? ws.createdAt : null;
   const prLabel = runtime?.pr ? formatWorkspacePr(runtime.pr, t) : "";
-  const showActions = hovered;
+
   const dark = isDarkTheme(theme);
-  const btnPressBg = dark ? "rgba(255, 255, 255, 0.10)" : "rgba(15, 23, 42, 0.07)";
+  const btnHoverBg = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.055)";
+  const btnPressBg = dark ? "rgba(255, 255, 255, 0.12)" : "rgba(15, 23, 42, 0.09)";
   const actionTarget: WorkspaceActionTarget = {
     ref: reference,
     id: ws.id,
@@ -196,124 +179,121 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
     directory: ws.directory,
     branch: ws.branch,
     hostLabel,
-    running: combinedStatus === "running",
+    running: hasRunning,
     pinned: Boolean(ws.pinnedAt),
   };
 
   return (
-    <CometCardFrame
-      active={combinedStatus === "running"}
-      selected={active}
-      barColor={surface.barColor}
-      rx={9}
-      lenPct={42}
-      durSec={3.4}
-      effectMode={prefs.runningEffect}
-      platform={layout.platform}
-      theme={theme}
-      backgroundColor={surface.backgroundColor}
-      solidBackgroundColor={surface.solidBackgroundColor}
-      borderColor={surface.borderColor}
+    <View
+      onPointerEnter={(e) => {
+        if (isHoverPointer(e)) setHovered(true);
+      }}
+      onPointerLeave={(e) => {
+        if (isHoverPointer(e)) {
+          setHovered(false);
+          setHoveredAction(null);
+        }
+      }}
     >
-      <Pressable
-        accessibilityRole="button"
-        onHoverIn={() => setHovered(true)}
-        onHoverOut={() => setHovered(false)}
-        onPress={() => view.navigation.openWorkspace(reference)}
-        style={styles.wsCardInner}
-        testID={`status-sidebar-ws-${ws.id}`}
+      <CometCardFrame
+        active={combinedStatus === "running"}
+        selected={active}
+        barColor={surface.barColor}
+        rx={9}
+        lenPct={42}
+        durSec={3.4}
+        effectMode={prefs.runningEffect}
+        platform={layout.platform}
+        theme={theme}
+        backgroundColor={surface.backgroundColor}
+        solidBackgroundColor={surface.solidBackgroundColor}
+        borderColor={surface.borderColor}
       >
-
-      {/* Zero-jitter title row: right actions overlay absolutely so title never shifts width */}
-      <View style={styles.wsTopRow}>
-        <Text
-          numberOfLines={1}
-          style={[
-            styles.wsTitle,
-            {
-              color: theme.colors.foreground,
-              fontWeight: combinedStatus !== "idle" || active ? "500" : "400",
-            },
-          ]}
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => view.navigation.openWorkspace(reference)}
+          style={styles.wsCardInner}
+          testID={`status-sidebar-ws-${ws.id}`}
         >
-          {displayTitle}
-        </Text>
 
-        <View style={styles.wsTrailingCluster}>
-          {prefs.waiting && runtime && runtime.waitingOn > 0 ? (
-            <View accessible accessibilityLabel={t("runtime.waiting", { count: runtime.waitingOn })} style={styles.titleCountChip}>
-              <Icon icon={companionIcons.waiting} size={11} color={theme.colors.foregroundMuted} />
-              <Text style={[styles.wsAge, { color: theme.colors.foregroundMuted }]}>{t("runtime.number", { value: runtime.waitingOn })}</Text>
-            </View>
-          ) : null}
-          {prefs.heartbeat && runtime && runtime.heartbeatCount > 0 ? (
-            <View accessible accessibilityLabel={t("runtime.heartbeat", { count: runtime.heartbeatCount })} style={styles.titleCountChip}>
-              <Icon icon={companionIcons.heartbeat} size={11} color={theme.colors.foregroundMuted} />
-              <Text style={[styles.wsAge, { color: theme.colors.foregroundMuted }]}>{t("runtime.number", { value: runtime.heartbeatCount })}</Text>
-            </View>
-          ) : null}
+        {/* Zero-jitter title row: keep More mounted alongside the age/archive slot */}
+        <View style={styles.wsTopRow}>
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.wsTitle,
+              {
+                color: theme.colors.foreground,
+                fontWeight: combinedStatus !== "idle" || active ? "500" : "400",
+              },
+            ]}
+          >
+            {displayTitle}
+          </Text>
 
-          {layout.compact ? (
+          <View style={styles.wsTrailingCluster}>
+            {prefs.waiting && runtime && runtime.waitingOn > 0 ? (
+              <View accessible accessibilityLabel={t("runtime.waiting", { count: runtime.waitingOn })} style={styles.titleCountChip}>
+                <Icon icon={companionIcons.waiting} size={11} color={theme.colors.foregroundMuted} />
+                <Text style={[styles.wsAge, { color: theme.colors.foregroundMuted }]}>{t("runtime.number", { value: runtime.waitingOn })}</Text>
+              </View>
+            ) : null}
+            {prefs.heartbeat && runtime && runtime.heartbeatCount > 0 ? (
+              <View accessible accessibilityLabel={t("runtime.heartbeat", { count: runtime.heartbeatCount })} style={styles.titleCountChip}>
+                <Icon icon={companionIcons.heartbeat} size={11} color={theme.colors.foregroundMuted} />
+                <Text style={[styles.wsAge, { color: theme.colors.foregroundMuted }]}>{t("runtime.number", { value: runtime.heartbeatCount })}</Text>
+              </View>
+            ) : null}
+
+            <View style={styles.wsRightSlot}>
+              {hovered && !layout.compact ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("sidebar.archiveNamed", { title: displayTitle })}
+                  onHoverIn={() => setHoveredAction("archive")}
+                  onHoverOut={() => setHoveredAction((curr) => (curr === "archive" ? null : curr))}
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    setHovered(false);
+                    setHoveredAction(null);
+                    onAskArchive(actionTarget);
+                  }}
+                  style={({ pressed }) => [
+                    styles.miniIconBtn,
+                    hoveredAction === "archive" && { backgroundColor: btnHoverBg },
+                    pressed && { backgroundColor: btnPressBg },
+                  ]}
+                >
+                  <Icon
+                    icon={companionIcons.archive}
+                    size={13}
+                    color={hoveredAction === "archive" ? theme.colors.foreground : theme.colors.foregroundMuted}
+                  />
+                </Pressable>
+              ) : activityAt ? (
+                <ActivityAge iso={activityAt} color={theme.colors.foregroundMuted} />
+              ) : null}
+            </View>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("sidebar.moreActions", { title: displayTitle })}
               hitSlop={COMPACT_HIT_SLOP}
+              onHoverIn={() => setHoveredAction("more")}
+              onHoverOut={() => setHoveredAction(null)}
               onPress={(e) => {
                 e.stopPropagation();
                 onOpenMenu(actionTarget);
               }}
               style={({ pressed }) => [
-                styles.miniIconBtnCompact,
+                layout.compact ? styles.miniIconBtnCompact : styles.miniIconBtn,
+                hoveredAction === "more" && { backgroundColor: btnHoverBg },
                 pressed && { backgroundColor: btnPressBg },
               ]}
             >
               <Icon icon={companionIcons.more} size={14} color={theme.colors.foregroundMuted} />
             </Pressable>
-          ) : (
-            <View style={styles.wsRightSlot}>
-              {ageText ? (
-                <Text style={[styles.wsAge, { color: theme.colors.foregroundMuted, opacity: showActions ? 0 : 1 }]}>
-                  {ageText}
-                </Text>
-              ) : null}
-
-              <View
-                pointerEvents={showActions ? "auto" : "none"}
-                style={[styles.hoverOverlay, { opacity: showActions ? 1 : 0 }]}
-              >
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("sidebar.archiveNamed", { title: displayTitle })}
-                  onPress={(e) => {
-                    e.stopPropagation();
-                    onAskArchive(actionTarget);
-                  }}
-                  style={({ pressed }) => [
-                    styles.miniIconBtn,
-                    pressed && { backgroundColor: btnPressBg },
-                  ]}
-                >
-                  <Icon icon={companionIcons.archive} size={13} color={theme.colors.foregroundMuted} />
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("sidebar.moreActions", { title: displayTitle })}
-                  onPress={(e) => {
-                    e.stopPropagation();
-                    onOpenMenu(actionTarget);
-                  }}
-                  style={({ pressed }) => [
-                    styles.miniIconBtn,
-                    pressed && { backgroundColor: btnPressBg },
-                  ]}
-                >
-                  <Icon icon={companionIcons.more} size={13} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              </View>
-            </View>
-          )}
+          </View>
         </View>
-      </View>
 
       {/* Flush-left metadata row with unified 1.35px linear SVG icons */}
       <View style={styles.metaRow}>
@@ -442,13 +422,13 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
         {companionBadge ? (
           <View style={styles.metaChip}>
             <Icon
-              icon={companionBadge.icon === "ShieldCheck" ? companionIcons.aiReview : companionBadge.icon === "AlertCircle" ? companionIcons.xCircle : companionBadge.icon === "ShieldAlert" ? companionIcons.alert : companionIcons.sideChat}
+              icon={companionBadge.icon === "AlertCircle" ? companionIcons.xCircle : companionBadge.icon === "ShieldAlert" ? companionIcons.alert : companionIcons.sideChat}
               size={11}
-              color={surface.accentColor}
+              color={badgeColor}
             />
             <Text
               numberOfLines={1}
-              style={[styles.metaChipText, { fontSize: 11, fontWeight: "600", color: surface.accentColor }]}
+              style={[styles.metaChipText, { fontSize: 11, fontWeight: "600", color: badgeColor }]}
             >
               {companionBadge.label}
             </Text>
@@ -461,8 +441,9 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
           </Text>
         ) : null}
       </View>
-      </Pressable>
-    </CometCardFrame>
+        </Pressable>
+      </CometCardFrame>
+    </View>
   );
 });
 
@@ -482,57 +463,64 @@ function ProjectSectionHeader({
   const { theme } = view;
   const { t } = useTranslation(statusMessages);
   const project = useProject(projectRef ?? ({ hostId: "", id: "", key: "" } as ProjectRef));
-  const [hovered, setHovered] = useState(false);
+  const [addHovered, setAddHovered] = useState(false);
   const displayName = project?.displayName || fallbackName;
-  const showAddButton = Boolean(projectRef) && (hovered || view.layout.compact);
-  const btnPressBg = isDarkTheme(theme) ? "rgba(255, 255, 255, 0.10)" : "rgba(15, 23, 42, 0.07)";
+  const dark = isDarkTheme(theme);
+  const btnHoverBg = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.055)";
+  const btnPressBg = dark ? "rgba(255, 255, 255, 0.12)" : "rgba(15, 23, 42, 0.09)";
 
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ expanded: !collapsed }}
-      onHoverIn={() => setHovered(true)}
-      onHoverOut={() => setHovered(false)}
-      onPress={onToggle}
-      style={styles.projectHeader}
-    >
-      <View style={styles.projectHeaderLeft}>
-        {projectRef ? <ProjectIcon project={projectRef} size={16} displayName={displayName} /> : null}
-        <Text numberOfLines={1} style={[styles.grow, { fontSize: 12.5, fontWeight: "600", color: theme.colors.foreground }]}>
-          {displayName}
-        </Text>
-      </View>
-      <View style={styles.projectHeaderRight}>
-        {projectRef ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("sidebar.addWorkspace", { project: displayName })}
-            accessibilityElementsHidden={!showAddButton}
-            disabled={!showAddButton}
-            hitSlop={COMPACT_HIT_SLOP}
-            pointerEvents={showAddButton ? "auto" : "none"}
-            onPress={(e) => {
-              e.stopPropagation();
-              view.navigation.openProject(projectRef);
-            }}
-            style={({ pressed }) => [
-              styles.miniIconBtn,
-              !showAddButton && styles.hiddenAction,
-              pressed && showAddButton && { backgroundColor: btnPressBg },
-            ]}
-          >
-            <Icon icon={companionIcons.plus} size={13} color={theme.colors.foregroundMuted} />
-          </Pressable>
-        ) : null}
-        <View style={styles.projectChevronSlot}>
-          <Icon
-            icon={collapsed ? companionIcons.chevronRight : companionIcons.chevronDown}
-            size={13}
-            color={theme.colors.foregroundMuted}
-          />
+    <View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: !collapsed }}
+        onPress={onToggle}
+        style={styles.projectHeader}
+      >
+        <View style={styles.projectHeaderLeft}>
+          {projectRef ? <ProjectIcon project={projectRef} size={16} displayName={displayName} /> : null}
+          <Text numberOfLines={1} style={[styles.grow, { fontSize: 12.5, fontWeight: "600", color: theme.colors.foreground }]}>
+            {displayName}
+          </Text>
         </View>
-      </View>
-    </Pressable>
+        <View style={styles.projectHeaderRight}>
+          {projectRef ? (
+            <View style={styles.projectAddSlot}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("sidebar.addWorkspace", { project: displayName })}
+                hitSlop={COMPACT_HIT_SLOP}
+                onHoverIn={() => setAddHovered(true)}
+                onHoverOut={() => setAddHovered(false)}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  setAddHovered(false);
+                  view.navigation.openProject(projectRef);
+                }}
+                style={({ pressed }) => [
+                  styles.miniIconBtn,
+                  addHovered && { backgroundColor: btnHoverBg },
+                  pressed && { backgroundColor: btnPressBg },
+                ]}
+              >
+                <Icon
+                  icon={companionIcons.plus}
+                  size={13}
+                  color={addHovered ? theme.colors.foreground : theme.colors.foregroundMuted}
+                />
+              </Pressable>
+            </View>
+          ) : null}
+          <View style={styles.projectChevronSlot}>
+            <Icon
+              icon={collapsed ? companionIcons.chevronRight : companionIcons.chevronDown}
+              size={13}
+              color={theme.colors.foregroundMuted}
+            />
+          </View>
+        </View>
+      </Pressable>
+    </View>
   );
 }
 
@@ -543,7 +531,12 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
     const paseo = usePaseo();
     const toast = useToast();
     const displaySettings = useSettings(sidebarDisplaySettings);
-    const prefs = displaySettings.status === "ready" ? displaySettings.values : defaultSidebarDisplayPrefs;
+    const [pending, setPending] = useState<Partial<SidebarDisplayPrefs>>({});
+    const saving = useRef(false);
+    const savedRevision = useRef<string | null>(null);
+    const [, wakeQueue] = useReducer((n) => n + 1, 0);
+    const base = displaySettings.status === "ready" ? displaySettings.values : defaultSidebarDisplayPrefs;
+    const prefs = useMemo(() => ({ ...base, ...pending }), [base, pending]);
 
     const [displayOpen, setDisplayOpen] = useState(false);
     const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
@@ -553,7 +546,15 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
     const [renameTarget, setRenameTarget] = useState<{ ref: WorkspaceRef; draft: string } | null>(null);
     const [busy, setBusy] = useState(false);
 
+    const [archiveGuard] = useState(createArchiveGuard);
+    useEffect(() => () => archiveGuard.invalidate(), [archiveGuard]);
+
+    function closeArchiveDialog() {
+      if (archiveGuard.select(null)) setArchiveTarget(null);
+    }
+
     function openArchiveDialog(target: WorkspaceActionTarget) {
+      if (busy || !archiveGuard.select(target.ref.key)) return;
       setArchiveTarget({
         ...target,
         warnings: [],
@@ -561,34 +562,57 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
       });
     }
 
-    async function patchDisplay(patch: Partial<SidebarDisplayPrefs>) {
-      if (displaySettings.status === "ready") {
-        const ok = await displaySettings.save(
-          { ...displaySettings.values, ...patch },
-          displaySettings.revision,
-        );
-        if (!ok) {
-          await displaySettings.reload();
-        }
+    function patchDisplay(patch: Partial<SidebarDisplayPrefs>) {
+      setPending((prev) => ({ ...prev, ...patch }));
+    }
+
+    // save() returns only a boolean. Wait for useSettings to publish a new revision
+    // before sending another full document, even if the first promise already resolved.
+    useEffect(() => {
+      const keys = Object.keys(pending) as (keyof SidebarDisplayPrefs)[];
+      if (!keys.length || saving.current || displaySettings.saving || displaySettings.status === "loading") return;
+      if (displaySettings.status === "error") {
+        setPending({});
+        void displaySettings.reload().catch(() => {});
+        toast.error(t("sidebar.settingsReloaded"));
         return;
       }
-      // Self-heal if device settings were previously stuck in an invalid state.
-      if (displaySettings.status === "invalid") {
-        const ok = await displaySettings.save(
-          { ...defaultSidebarDisplayPrefs, ...patch },
-          displaySettings.revision,
-        );
-        if (!ok) {
+      const { revision, status } = displaySettings;
+      if (savedRevision.current === revision) return;
+      if (status === "ready" && keys.every((key) => pending[key] === base[key])) {
+        setPending({});
+        return;
+      }
+      saving.current = true;
+      async function flush() {
+        if (await displaySettings.save(prefs, revision)) {
+          savedRevision.current = revision;
+          return;
+        }
+        if (status === "invalid") {
           await displaySettings.reset();
           toast.error(t("sidebar.settingsReset"));
+        } else {
+          await displaySettings.reload();
+          toast.error(t("sidebar.saveError"));
         }
-        return;
+        discardFailedPatch();
       }
-      if (displaySettings.status === "error") {
-        await displaySettings.reload();
-        toast.error(t("sidebar.settingsReloaded"));
+      function discardFailedPatch() {
+        setPending((latest) => {
+          const next = { ...latest };
+          for (const key of keys) if (next[key] === pending[key]) delete next[key];
+          return next;
+        });
       }
-    }
+      void flush().catch(() => {
+        discardFailedPatch();
+        toast.error(t("sidebar.saveError"));
+      }).finally(() => {
+        saving.current = false;
+        wakeQueue();
+      });
+    });
 
     const hosts = useHosts();
     const hostLabels = useMemo(() => new Map(hosts.map((h) => [h.serverId, h.label])), [hosts]);
@@ -616,6 +640,29 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
       return true;
     };
 
+    useSideChatUnreadVersion();
+    const companionGroups = useAgents({
+      where: (agent) => prefs.companionStatus && agent.status !== "closed" && Boolean(sideChatSource(agent)),
+      groupBy: (agent) => {
+        const status = classifyAgentLiveStatus(agent, isSideChatUnread(agent.hostId, agent.id));
+        const running = agent.status === "running" || agent.status === "initializing" || agent.backgroundWork.count > 0;
+        return JSON.stringify([agent.workspace.key, status, running]);
+      },
+    });
+    const { countsByWorkspace, observations } = useMemo(() => {
+      const countsByWorkspace = new Map<string, AsideCounts>();
+      const observations = companionGroups.map((group) => {
+        const [key, status, running]: [string, LiveStatusKey, boolean] = JSON.parse(group.key);
+        const counts = countsByWorkspace.get(key) ?? { permission: 0, error: 0, running: 0, unread: 0, hasRunning: false };
+        if (status !== "idle") counts[status] += group.items.length;
+        counts.hasRunning ||= running;
+        countsByWorkspace.set(key, counts);
+        return { status, items: group.items };
+      });
+      return { countsByWorkspace, observations };
+    }, [companionGroups]);
+    useSideChatObservations(observations, view.active.agent?.hostId, view.active.agent?.id, prefs.companionStatus);
+
     const pinnedRefs = useWorkspaces({
       where: (ws) => matchesFilters(ws) && Boolean(ws.pinnedAt),
       orderBy: prefs.sortMode === "activity" ? ["lastPromptAt", "desc"] : ["createdAt", "desc"],
@@ -631,7 +678,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
           return { key: `host:${ws.hostId}`, title: label };
         }
         if (prefs.groupMode === "status") {
-          const st = mapIndicatorToLiveStatus(ws.indicator);
+          const { status: st } = summarizeWorkspaceStatus(ws, countsByWorkspace.get(ws.ref.key), prefs.companionStatus);
           return { key: st, title: t(`sidebar.${st}`) };
         }
         return ws.project
@@ -665,23 +712,21 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
 
     async function confirmArchive() {
       if (!archiveTarget || busy) return;
+      const key = archiveTarget.ref.key;
+      const request = archiveGuard.begin(key);
+      if (request === null) return;
       setBusy(true);
       try {
         const res = await paseo.workspaces
           .ref(archiveTarget.ref)
           .archive(archiveTarget.requireForce ? { force: true } : {});
+        if (!archiveGuard.current(key, request)) return;
         if (!res?.archivedAt && Array.isArray(res?.warnings) && res.warnings.length > 0) {
           const msgs = res.warnings
             .map((w: any) => (typeof w?.message === "string" ? w.message.trim() : ""))
             .filter(Boolean);
           setArchiveTarget((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  warnings: msgs,
-                  requireForce: true,
-                }
-              : null,
+            prev?.ref.key === key ? { ...prev, warnings: msgs, requireForce: true } : prev,
           );
           return;
         }
@@ -691,10 +736,12 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
         }
         toast.show(t("actions.archived", { title: archiveTarget.title }), { variant: "info" });
         setArchiveTarget(null);
-      } catch {
-        toast.error(t("actions.archiveError"));
-      } finally {
+        archiveGuard.invalidate();
         setBusy(false);
+      } catch {
+        if (archiveGuard.current(key, request)) toast.error(t("actions.archiveError"));
+      } finally {
+        if (archiveGuard.finish(key, request)) setBusy(false);
       }
     }
 
@@ -733,6 +780,9 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
         ]}
         testID="paseo-status-flow-sidebar"
       >
+        {prefs.companionStatus && view.active.workspace ? (
+          <ActiveExplorerReadMarker workspace={view.active.workspace} />
+        ) : null}
         {/* Clean Header with Paseo-native SlidersHorizontal Display Options icon + Switch Default */}
         <View
           style={[
@@ -756,7 +806,13 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
               accessibilityRole="button"
               accessibilityLabel={t("sidebar.useNativeSidebar")}
               hitSlop={COMPACT_HIT_SLOP}
-              onPress={() => void onSwitchDefault()}
+              onPress={async () => {
+                try {
+                  await onSwitchDefault();
+                } catch {
+                  toast.error(t("sidebar.switchError"));
+                }
+              }}
               style={styles.miniIconBtn}
               testID="status-sidebar-switch-default"
             >
@@ -795,6 +851,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                 <SidebarWorkspaceCard
                   key={ref.key}
                   reference={ref}
+                  counts={countsByWorkspace.get(ref.key)}
                   active={ref.key === activeKey}
                   hostLabel={hostLabels.get(ref.hostId) ?? null}
                   runtime={runtimeMap[`${ref.hostId}:${ref.id}`] ?? null}
@@ -831,6 +888,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                       <SidebarWorkspaceCard
                         key={ref.key}
                         reference={ref}
+                        counts={countsByWorkspace.get(ref.key)}
                         active={ref.key === activeKey}
                         hostLabel={hostLabels.get(ref.hostId) ?? null}
                         runtime={runtimeMap[`${ref.hostId}:${ref.id}`] ?? null}
@@ -1151,10 +1209,10 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                 ) : null}
                 <Pressable
                   accessibilityRole="button"
+                  disabled={busy}
                   onPress={() => {
-                    const target = menuTarget;
-                    setMenuTarget(null);
-                    openArchiveDialog(target);
+                    openArchiveDialog(menuTarget);
+                    if (!busy) setMenuTarget(null);
                   }}
                   style={({ pressed }) => [
                     styles.actionSheetRow,
@@ -1240,7 +1298,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
         <Modal
           title={t(archiveWarnings.length > 0 ? "actions.archiveRisk" : "actions.confirmArchive")}
           open={Boolean(archiveTarget)}
-          onOpenChange={(open) => !open && setArchiveTarget(null)}
+          onOpenChange={(open) => !open && closeArchiveDialog()}
         >
           <Modal.Content>
             {archiveTarget ? (
@@ -1314,7 +1372,8 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                 <View style={styles.sheetActionRow}>
                   <Pressable
                     accessibilityRole="button"
-                    onPress={() => setArchiveTarget(null)}
+                    disabled={busy}
+                    onPress={closeArchiveDialog}
                     style={({ pressed }) => [
                       styles.sheetBtn,
                       layout.compact && styles.sheetBtnCompact,
@@ -1394,9 +1453,9 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   projectHeaderLeft: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 },
-  projectHeaderRight: { flexDirection: "row", alignItems: "center", gap: 2, height: 22, flexShrink: 0 },
-  projectChevronSlot: { width: 18, height: 22, alignItems: "center", justifyContent: "center" },
-  hiddenAction: { opacity: 0 },
+  projectHeaderRight: { flexDirection: "row", alignItems: "center", gap: 2, height: 24, flexShrink: 0 },
+  projectAddSlot: { width: 24, height: 24, alignItems: "center", justifyContent: "center" },
+  projectChevronSlot: { width: 18, height: 24, alignItems: "center", justifyContent: "center" },
   wsCardInner: {
     width: "100%",
     paddingLeft: 10.5,
@@ -1422,23 +1481,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 2,
   },
-  wsRightSlot: {
-    position: "relative",
-    minWidth: 46,
-    height: 20,
-    alignItems: "flex-end",
-    justifyContent: "center",
-  },
+  wsRightSlot: { minWidth: 24, alignItems: "flex-end", justifyContent: "center" },
   wsAge: { fontSize: 11 },
-  hoverOverlay: {
-    position: "absolute",
-    right: 0,
-    top: -2,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 2,
-    backgroundColor: "transparent",
-  },
   miniIconBtn: {
     width: 24,
     height: 24,

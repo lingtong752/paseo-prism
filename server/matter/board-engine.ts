@@ -1,3 +1,4 @@
+import { MatterActionError } from "./action-error.ts";
 import type { PaseoAgent, PaseoApi } from "../paseo-types.ts";
 import {
   legacySideChatSourceKey,
@@ -85,13 +86,10 @@ function normalizeStatus(status: PaseoAgent["status"]): AgentRuntimeStatus {
 
 export function extractParentId(agent: PaseoAgent): string | null {
   const labels = agent.labels ?? {};
-  const direct = nonEmptyString(labels[PARENT_AGENT_ID_LABEL]);
-  if (direct) return direct;
-  const role = nonEmptyString(labels[MATTER_ROLE_LABEL])?.toLowerCase();
-  if (role === "worker") {
-    return nonEmptyString(labels[MATTER_PARENT_LEAD_ID_LABEL]);
-  }
-  return null;
+  const direct = nonEmptyString((agent as { parentAgentId?: string }).parentAgentId)
+    ?? nonEmptyString(labels[PARENT_AGENT_ID_LABEL]);
+  return direct ?? nonEmptyString(labels[MATTER_PARENT_LEAD_ID_LABEL])
+    ?? nonEmptyString(labels[MATTER_ROOT_AGENT_ID_LABEL]);
 }
 
 function buildAgentTitle(
@@ -128,6 +126,7 @@ function makePermissionAttention(
   return {
     source: isSubagent ? "subagent_permission" : "permission",
     agentId: node.id,
+    workspaceId: node.agent.workspaceId ?? undefined,
     agentTitle: node.title,
     agentTitleMessage: node.titleMessage,
     isSubagent,
@@ -136,9 +135,9 @@ function makePermissionAttention(
       ? { key: "subagentPermissionSummary", values: { ...childTitleValues(node), label } }
       : { key: "permissionSummary", values: { label } },
     detail: nonEmptyString(request.description),
-    recommendation: isSubagent ? "可展开执行明细打开该子会话批准。" : "点击打开事项主会话进行权限审批。",
+    recommendation: isSubagent ? "点击子代理标题，进入会话核对审批请求。" : "点击打开事项主会话进行权限审批。",
     recommendationMessage: { key: isSubagent ? "subagentPermissionRecommendation" : "permissionRecommendation" },
-    permissionId: request.id,
+    permissionId: request.id || null,
     timestamp: request.requestedAt,
   };
 }
@@ -149,11 +148,15 @@ function collectPendingPermissions(
 ): MatterAttentionItem[] {
   const items: MatterAttentionItem[] = [];
   const seen = new Set<string>();
+  if (node.archived) return items;
   const livePending = Array.isArray(node.agent.pendingPermissions) ? node.agent.pendingPermissions : [];
 
   for (const req of livePending) {
     seen.add(req.id);
-    items.push(makePermissionAttention(node, isSubagent, { ...req, requestedAt: node.lastActivityAt }));
+    const requestedAt = nonEmptyString((req as { requestedAt?: unknown }).requestedAt) ??
+      node.runtime?.pendingPermissions[req.id]?.requestedAt ??
+      node.agent.attentionTimestamp ?? node.lastActivityAt;
+    items.push(makePermissionAttention(node, isSubagent, { ...req, requestedAt }));
   }
 
   // Fallback to hook-recorded permissions only when live snapshot has not reported closed/archived
@@ -170,6 +173,11 @@ function collectPendingPermissions(
     }
   }
 
+  if (!items.length && node.agent.attentionReason === "permission" && !node.archived) {
+    items.push(makePermissionAttention(node, isSubagent, {
+      id: "", name: "", requestedAt: node.agent.attentionTimestamp ?? node.lastActivityAt,
+    }));
+  }
   return items;
 }
 
@@ -187,20 +195,19 @@ function collectNodeError(
   const hasError = liveStatusError || Boolean(liveErrorText) || Boolean(hookErrorText);
   if (!hasError) return null;
 
-  const errorTimestamp = pickLatestIso(
-    node.runtime?.lastErrorAt,
-    node.agent.attentionTimestamp,
-    node.agent.updatedAt,
-  );
+  const errorTimestamp = node.runtime?.lastErrorAt ??
+    (liveStatusError ? node.agent.attentionTimestamp : null) ??
+    node.agent.updatedAt ?? node.lastActivityAt;
   // If user explicitly acknowledged this error and agent is no longer actively in error status, allow clearing.
   if (!liveStatusError && !isAfterAck(errorTimestamp, ackAt)) {
     return null;
   }
 
-  const errorDetail = liveErrorText ?? hookErrorText;
+  const errorDetail = hookErrorText ?? liveErrorText;
   return {
     source: isSubagent ? "subagent_error" : "error",
     agentId: node.id,
+    workspaceId: node.agent.workspaceId ?? undefined,
     agentTitle: node.title,
     agentTitleMessage: node.titleMessage,
     isSubagent,
@@ -209,7 +216,7 @@ function collectNodeError(
     detail: errorDetail ?? "执行出现异常，请查看会话详情。",
     detailMessage: errorDetail ? undefined : { key: "errorDetail" },
     recommendation: isSubagent
-      ? "建议进入事项主会话决策重试/接管，或展开执行明细直接排查该子会话。"
+      ? "点击子代理标题排查异常，或进入主会话重试或接管。"
       : "点击打开事项主会话查看报错并恢复执行。",
     recommendationMessage: { key: isSubagent ? "subagentErrorRecommendation" : "errorRecommendation" },
     permissionId: null,
@@ -238,29 +245,67 @@ export function isCompanionHelperAgent(agent: {
   return false;
 }
 
-export async function fetchWorkspaceAgents(
+export function isAgentRunning(agent: PaseoAgent): boolean {
+  return agent.status === "running" || agent.status === "initializing" || !!agent.activeTurn || !!agent.nextTurnPending ||
+    (agent.backgroundWork?.count ?? 0) > 0;
+}
+
+function runtimeStatus(agent: PaseoAgent): AgentRuntimeStatus {
+  if (agent.status === "error" || agent.attentionReason === "error") return "error";
+  return isAgentRunning(agent) && agent.status !== "initializing" ? "running" : normalizeStatus(agent.status);
+}
+
+export function assertMatterTarget(agent: PaseoAgent | null | undefined, workspaceId: string | null,
+  agentId: string): asserts agent is PaseoAgent {
+  if (!workspaceId?.trim() || !agentId.trim() || !agent || agent.id !== agentId ||
+      agent.workspaceId !== workspaceId || isCompanionHelperAgent(agent)) {
+    throw new MatterActionError({ issue: "sessionMissing" });
+  }
+}
+
+export async function requireMatterTarget(paseo: PaseoApi, workspaceId: string | null, agentId: string) {
+  if (!workspaceId?.trim() || !agentId.trim()) throw new MatterActionError({ issue: "sessionMissing" });
+  const refreshed = await paseo.agents.ref(agentId).refresh().catch(() => null);
+  const agent = refreshed?.agent;
+  assertMatterTarget(agent, workspaceId, agentId);
+  return agent;
+}
+
+// A Paseo API instance is scoped to one host. Never expose the raw host list to clients.
+async function fetchAgents(
   paseo: PaseoApi,
-  workspaceId: string,
+  workspaceId: string | undefined,
+  strict = false,
 ): Promise<PaseoAgent[]> {
   const results: PaseoAgent[] = [];
   const seen = new Set<string>();
   let cursor: string | undefined;
+  let received = 0;
 
-  for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
+  const cursors = new Set<string>();
+  const maxPages = workspaceId ? 20 : 100;
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
     const response = await paseo.agents.list({
       filter: {
-        workspaceId,
+        ...(workspaceId ? { workspaceId } : {}),
         includeArchived: true,
-        includeBackground: false,
-        includeInternal: false,
+        includeBackground: strict,
+        includeInternal: strict,
       },
       page: cursor ? { limit: 100, cursor } : { limit: 100 },
     });
 
+    received += response.entries.length;
+    const { hasMore, nextCursor } = response.pageInfo;
+    if ((strict && received >= 2000) ||
+        (hasMore && (!nextCursor || cursors.has(nextCursor) || pageIndex + 1 >= maxPages))) {
+      throw new MatterActionError({ issue: "actionFailed", details: ["Incomplete workspace agent list"] });
+    }
     for (const entry of response.entries) {
       const agent = entry.agent;
       if (isCompanionHelperAgent(agent)) continue;
-      if (agent.workspaceId && agent.workspaceId !== workspaceId) continue;
+      if (!strict && workspaceId && agent.workspaceId !== workspaceId) continue;
+      if (strict && agent.workspaceId !== workspaceId) throw new MatterActionError({ issue: "sessionMissing" });
       if (seen.has(agent.id)) continue;
       seen.add(agent.id);
       results.push(agent);
@@ -270,12 +315,45 @@ export async function fetchWorkspaceAgents(
       break;
     }
     cursor = response.pageInfo.nextCursor;
+    cursors.add(cursor);
   }
 
   return results;
 }
 
-function collectDescendants(
+export function fetchWorkspaceAgents(paseo: PaseoApi, workspaceId: string, strict = false) {
+  return fetchAgents(paseo, workspaceId, strict);
+}
+
+export function fetchHostAgents(paseo: PaseoApi) {
+  return fetchAgents(paseo, undefined);
+}
+
+// Traverse down only. A local child never imports its foreign ancestors or their other branches.
+function scopeBoardAgents(agents: readonly PaseoAgent[], workspaceId: string) {
+  const children = new Map<string, PaseoAgent[]>();
+  const scoped = new Map<string, PaseoAgent>();
+  for (const agent of agents) {
+    if (isCompanionHelperAgent(agent) || !agent.workspaceId) continue;
+    if (agent.workspaceId === workspaceId) scoped.set(agent.id, agent);
+    const parent = extractParentId(agent);
+    if (!parent) continue;
+    const list = children.get(parent) ?? [];
+    list.push(agent);
+    children.set(parent, list);
+  }
+  // Map iteration also visits children appended during traversal.
+  for (const id of scoped.keys()) {
+    for (const child of children.get(id) ?? []) scoped.set(child.id, child);
+  }
+  return [...scoped.values()];
+}
+
+export async function fetchBoardAgents(paseo: PaseoApi, workspaceId: string) {
+  return scopeBoardAgents(await fetchHostAgents(paseo), workspaceId);
+}
+
+export function collectDescendants(
   rootId: string,
   childrenByParent: Map<string, AgentNode[]>,
 ): Array<{ node: AgentNode; depth: number }> {
@@ -330,7 +408,7 @@ function hasNodeActivityAfter(node: AgentNode, thresholdMs: number): boolean {
   const candidates = [
     node.agent.activeTurn?.startedAt,
     node.agent.lastUserMessageAt,
-    node.runtime?.lastTurnStartedAt,
+    node.runtime?.turnStartedAt,
   ];
   for (const iso of candidates) {
     if (parseIsoMs(iso) > thresholdMs) {
@@ -347,9 +425,9 @@ function hasPostCompletionWork(
 ): boolean {
   const completedMs = parseIsoMs(completedAtIso);
   const runningDescendants = descendants.filter(
-    ({ node: sub }) => !sub.archived && (sub.agent.status === "running" || sub.agent.status === "initializing"),
+    ({ node: sub }) => !sub.archived && isAgentRunning(sub.agent),
   );
-  const selfRunning = node.agent.status === "running" || node.agent.status === "initializing";
+  const selfRunning = isAgentRunning(node.agent);
   if (!selfRunning && runningDescendants.length === 0) {
     return false;
   }
@@ -405,8 +483,7 @@ function deriveCardStatus(input: {
         return "waiting_user";
       case "review":
         if (
-          node.agent.status === "running" ||
-          node.agent.status === "initializing" ||
+          isAgentRunning(node.agent) ||
           hasRunningDescendant
         ) {
           return "working";
@@ -432,16 +509,15 @@ function deriveCardStatus(input: {
   }
 
   if (
-    node.agent.status === "running" ||
-    node.agent.status === "initializing" ||
+    isAgentRunning(node.agent) ||
     hasRunningDescendant ||
-    (node.agent.waitingOn ?? 0) > 0 ||
-    (node.agent.backgroundWork?.count ?? 0) > 0
+    (node.agent.waitingOn ?? 0) > 0
   ) {
     return "working";
   }
 
-  if (node.agent.attentionReason === "finished" || node.runtime?.lastTurnOutcome === "completed") {
+  if (persisted?.attentionAckAt || node.agent.attentionReason === "finished" ||
+      node.runtime?.lastTurnOutcome === "completed") {
     return "review";
   }
 
@@ -474,7 +550,7 @@ function defaultSummaryForCard(
         ? { text: "事项会话已归档", message: { key: "summaryArchived" } }
         : { text: "事项已标记完成", message: { key: "summaryDone" } };
     case "working":
-      if (node.agent.status === "running") {
+      if (isAgentRunning(node.agent)) {
         return { text: "事项主会话正在推进中", message: { key: "summaryRunning" } };
       }
       return { text: "事项持续推进中", message: { key: "summaryWorking" } };
@@ -587,17 +663,49 @@ export function sortMatterCards(
   return sorted;
 }
 
-export function buildWorkspaceBoardSnapshot(input: {
-  workspaceId: string;
-  agents: PaseoAgent[];
-  store: MatterBoardStore;
-  focusedAgentId?: string | null;
-  liveActivities?: ReadonlyMap<string, LiveActivity>;
-}): WorkspaceBoardSnapshot {
-  const { workspaceId, agents, store, focusedAgentId } = input;
-  const prefs = store.getWorkspacePrefs(workspaceId);
-  const nowIso = new Date().toISOString();
+function hasExplicitMatterReport(persisted: PersistedMatterRecord | undefined): boolean {
+  if (!persisted) return false;
+  return Boolean(
+    persisted.reportedAt ||
+    persisted.reportedStatus ||
+    nonEmptyString(persisted.title) ||
+    nonEmptyString(persisted.stage) ||
+    nonEmptyString(persisted.summary) ||
+    typeof persisted.progress === "number" ||
+    persisted.needsUser === true ||
+    nonEmptyString(persisted.needsUserReason) ||
+    nonEmptyString(persisted.recommendation),
+  );
+}
 
+function resolveNodeArchiveState(
+  node: AgentNode,
+  persisted: PersistedMatterRecord | undefined,
+): { paseoArchived: boolean; revivedFromNativeUnarchive: boolean; cardArchived: boolean } {
+  const paseoArchived = node.archived;
+  const revivedFromNativeUnarchive =
+    !paseoArchived &&
+    persisted?.archived === true &&
+    (isAgentRunning(node.agent) ||
+      parseIsoMs(node.lastActivityAt) > parseIsoMs(persisted.archivedAt));
+  const cardArchived =
+    paseoArchived || (persisted?.archived === true && !revivedFromNativeUnarchive);
+  return { paseoArchived, revivedFromNativeUnarchive, cardArchived };
+}
+
+function turnFields({ agent, runtime }: AgentNode) {
+  // buildAgentTree has already excluded a saved runtime for a different active turn.
+  // Keep the hook timestamp throughout the turn so settlement uses the same origin.
+  return {
+    turnId: agent.activeTurn?.turnId ?? runtime?.turnId ?? null,
+    turnStartedAt: runtime?.turnStartedAt ?? agent.activeTurn?.startedAt ?? null,
+    turnEndedAt: agent.activeTurn ? null : runtime?.turnEndedAt ?? null,
+    turnOutcome: agent.activeTurn ? null : runtime?.lastTurnOutcome ?? null,
+    turnBatchId: runtime?.batchId ?? null,
+  };
+}
+
+export function buildAgentTree(agents: readonly PaseoAgent[], store: MatterBoardStore) {
   // 1. Build base node map
   const nodesById = new Map<string, AgentNode>();
   for (const agent of agents) {
@@ -608,7 +716,9 @@ export function buildWorkspaceBoardSnapshot(input: {
     const rootHintId = nonEmptyString(labels[MATTER_ROOT_AGENT_ID_LABEL]);
     const role = nonEmptyString(labels[MATTER_ROLE_LABEL]);
     const labelTitle = nonEmptyString(labels[MATTER_TITLE_LABEL]);
-    const runtime = store.getRuntime(agent.id);
+    const savedRuntime = store.getRuntime(agent.id);
+    const runtime = agent.activeTurn && agent.activeTurn.turnId !== savedRuntime?.turnId
+      ? undefined : savedRuntime;
     const lastActivityAt = pickLatestIso(
       agent.updatedAt,
       agent.lastUserMessageAt,
@@ -634,7 +744,7 @@ export function buildWorkspaceBoardSnapshot(input: {
     });
   }
 
-  // 2. Resolve effective parent inside this workspace (avoid cycles & external dangling refs)
+  // 2. Only link to parents present in this scoped tree.
   for (const node of nodesById.values()) {
     if (node.parentId && node.parentId !== node.id && nodesById.has(node.parentId)) {
       node.effectiveParentId = node.parentId;
@@ -675,11 +785,33 @@ export function buildWorkspaceBoardSnapshot(input: {
     }
   }
 
+  return { nodesById, childrenByParent, topLevelNodes };
+}
+
+export function buildWorkspaceBoardSnapshot(input: {
+  workspaceId: string;
+  agents: PaseoAgent[];
+  store: MatterBoardStore;
+  focusedAgentId?: string | null;
+  liveActivities?: ReadonlyMap<string, LiveActivity>;
+}): WorkspaceBoardSnapshot {
+  const { workspaceId, agents, store, focusedAgentId } = input;
+  const prefs = store.getWorkspacePrefs(workspaceId);
+  const nowIso = new Date().toISOString();
+
+  const { nodesById, childrenByParent, topLevelNodes: roots } = buildAgentTree(scopeBoardAgents(agents, workspaceId), store);
+  const topLevelNodes = roots.filter(node => node.agent.workspaceId === workspaceId);
+  const eligibleRoots = new Set<string>();
+  const isArchived = (node: AgentNode) => resolveNodeArchiveState(node, store.getMatter(node.id)).cardArchived;
+
   // 4. Identify L0 root candidates
   const rootCandidateList: Array<RootCandidate & { _score: number }> = [];
   for (const node of topLevelNodes) {
     const directChildren = childrenByParent.get(node.id) ?? [];
     const descendants = collectDescendants(node.id, childrenByParent);
+    if (node.role !== "lead" && !isArchived(node) && descendants.some(({ node: child }) => !isArchived(child))) {
+      eligibleRoots.add(node.id);
+    }
     const hasLeadChild = directChildren.some((child) => child.role === "lead");
     const isMarkedRoot =
       node.role === "root" ||
@@ -698,7 +830,7 @@ export function buildWorkspaceBoardSnapshot(input: {
       agentId: node.id,
       title: node.title,
       titleMessage: node.titleMessage,
-      status: normalizeStatus(node.agent.status),
+      status: runtimeStatus(node.agent),
       directChildCount: directChildren.length,
       totalDescendantCount: descendants.length,
       lastActivityAt: node.lastActivityAt,
@@ -721,25 +853,21 @@ export function buildWorkspaceBoardSnapshot(input: {
     const focusedRootId = findRootAncestor(focusedAgentId, nodesById);
     if (focusedRootId) {
       const candidate = rootCandidateList.find((item) => item.agentId === focusedRootId);
-      if (candidate && candidate.directChildCount > 0) {
+      if (candidate && eligibleRoots.has(candidate.agentId)) {
         autoRootId = candidate.agentId;
       }
     }
   }
   if (!autoRootId) {
-    const withChildren = rootCandidateList.find((item) => item.directChildCount > 0);
+    const withChildren = rootCandidateList.find((item) => eligibleRoots.has(item.agentId));
     if (withChildren) {
       autoRootId = withChildren.agentId;
     }
   }
 
-  const rootCandidates: RootCandidate[] = rootCandidateList.map(({ _score: _ignored, ...rest }) => ({
-    ...rest,
-    isAutoDefault: rest.agentId === autoRootId,
-  }));
-
   // 5. Resolve effective view mode & matter nodes (L1)
   let effectiveRootAgentId: string | null = null;
+  let resolvedAutoRootId: string | null = autoRootId;
   let matterNodes: AgentNode[] = [];
 
   if (prefs.viewMode === "all_top_level") {
@@ -748,7 +876,7 @@ export function buildWorkspaceBoardSnapshot(input: {
   } else if (
     prefs.viewMode === "root" &&
     prefs.selectedRootAgentId &&
-    nodesById.has(prefs.selectedRootAgentId)
+    nodesById.get(prefs.selectedRootAgentId)?.agent.workspaceId === workspaceId
   ) {
     effectiveRootAgentId = prefs.selectedRootAgentId;
     matterNodes = childrenByParent.get(effectiveRootAgentId) ?? [];
@@ -758,11 +886,39 @@ export function buildWorkspaceBoardSnapshot(input: {
       effectiveRootAgentId = autoRootId;
       matterNodes = childrenByParent.get(autoRootId) ?? [];
     } else {
-      // Zero-config fallback: no parent-child tree exists yet -> show all top-level agents as matters
-      effectiveRootAgentId = null;
-      matterNodes = topLevelNodes;
+      const activeTopLevelNodes = topLevelNodes.filter((n) => {
+        if (normalizeStatus(n.agent.status) === "closed") return false;
+        const persisted = store.getMatter(n.id);
+        if (persisted?.hidden === true) return false;
+        return !resolveNodeArchiveState(n, persisted).cardArchived;
+      });
+      const soleActiveNode = activeTopLevelNodes.length === 1 ? activeTopLevelNodes[0] : null;
+      if (soleActiveNode && soleActiveNode.role !== "lead" && !hasExplicitMatterReport(store.getMatter(soleActiveNode.id)) &&
+          !collectPendingPermissions(soleActiveNode, false).length &&
+          !collectNodeError(soleActiveNode, false, store.getMatter(soleActiveNode.id)?.attentionAckAt ?? null)) {
+        // Standalone single-session workspace (0 subagents, 0 active parallel peers, no explicit matter_update):
+        // treat the sole active main session as the implicit L0 root so the Task Board pill stays calm ("看板")
+        // instead of counting itself as "看板 · 1" and glowing on its own Thinking turn, while keeping historical
+        // archived top-level matters visible & restorable in the Archived group.
+        effectiveRootAgentId = soleActiveNode.id;
+        resolvedAutoRootId = soleActiveNode.id;
+        matterNodes = topLevelNodes.filter(
+          (n) =>
+            n.id !== soleActiveNode.id &&
+            resolveNodeArchiveState(n, store.getMatter(n.id)).cardArchived,
+        );
+      } else {
+        // Zero-config fallback: parallel top-level sessions or explicit matter_update -> show top-level agents as matters
+        effectiveRootAgentId = null;
+        matterNodes = topLevelNodes;
+      }
     }
   }
+
+  const rootCandidates: RootCandidate[] = rootCandidateList.map(({ _score: _ignored, ...rest }) => ({
+    ...rest,
+    isAutoDefault: rest.agentId === resolvedAutoRootId,
+  }));
 
   const effectiveRoot = effectiveRootAgentId ? nodesById.get(effectiveRootAgentId) : undefined;
 
@@ -783,15 +939,7 @@ export function buildWorkspaceBoardSnapshot(input: {
     //    unarchive immediately restores visibility & attentions.
     // 3) Legacy board-only archived records (`persisted.archived === true` while `!node.archived`) remain
     //    archived for backward compatibility and are tagged with `paseoArchived: false`.
-    const paseoArchived = node.archived;
-    const revivedFromNativeUnarchive =
-      !paseoArchived &&
-      persisted?.archived === true &&
-      (node.agent.status === "running" ||
-        node.agent.status === "initializing" ||
-        parseIsoMs(node.lastActivityAt) > parseIsoMs(persisted.archivedAt));
-    const cardArchived =
-      paseoArchived || (persisted?.archived === true && !revivedFromNativeUnarchive);
+    const { paseoArchived, cardArchived } = resolveNodeArchiveState(node, persisted);
     let cardArchivedAt: string | null = null;
     if (paseoArchived) {
       cardArchivedAt =
@@ -826,7 +974,7 @@ export function buildWorkspaceBoardSnapshot(input: {
       persisted?.reportedStatus === "waiting_user" ||
       persisted?.reportedStatus === "blocked";
 
-    if (reportedWantsUser && isAfterAck(persisted?.updatedAt, ackAt)) {
+    if (reportedWantsUser && isAfterAck(persisted?.reportedAt ?? persisted?.updatedAt, ackAt)) {
       const reason = nonEmptyString(persisted?.needsUserReason);
       const blocked = persisted?.reportedStatus === "blocked";
       attentions.push({
@@ -840,7 +988,7 @@ export function buildWorkspaceBoardSnapshot(input: {
         detail: nonEmptyString(persisted?.summary),
         recommendation: nonEmptyString(persisted?.recommendation),
         permissionId: null,
-        timestamp: persisted?.updatedAt ?? node.lastActivityAt,
+        timestamp: persisted?.reportedAt ?? persisted?.updatedAt ?? node.lastActivityAt,
       });
     }
 
@@ -877,7 +1025,7 @@ export function buildWorkspaceBoardSnapshot(input: {
     });
 
     const hasRunningDescendant = descendants.some(
-      ({ node: sub }) => !sub.archived && (sub.agent.status === "running" || sub.agent.status === "initializing"),
+      ({ node: sub }) => !sub.archived && isAgentRunning(sub.agent),
     );
 
     const cardStatus: MatterCardStatus = cardArchived
@@ -914,13 +1062,10 @@ export function buildWorkspaceBoardSnapshot(input: {
           node.agent.createdAt
         : node.agent.createdAt;
 
-    const observedTiming = store.syncObservedCardStatus(
-      node.id,
-      workspaceId,
-      cardStatus,
-      initialChangedAt,
-      fallbackCompletedAt,
-    );
+    const cardWorkspace = node.agent.workspaceId ?? workspaceId;
+    const observedTiming = cardWorkspace !== workspaceId
+      ? { statusChangedAt: persisted?.statusChangedAt ?? initialChangedAt, completedAt: fallbackCompletedAt }
+      : store.syncObservedCardStatus(node.id, workspaceId, cardStatus, initialChangedAt, fallbackCompletedAt);
     const statusChangedAt = observedTiming.statusChangedAt;
     const completedAt = cardArchived
       ? nonEmptyString(persisted?.completedAt) ??
@@ -931,17 +1076,18 @@ export function buildWorkspaceBoardSnapshot(input: {
         ? observedTiming.completedAt
         : null;
 
-    const subagents: MatterSubagentItem[] = descendants
+    const members = descendants
       .map(({ node: sub, depth }) => {
         const subPerms = collectPendingPermissions(sub, true);
         const subErr =
-          nonEmptyString(sub.agent.lastError) ??
-          (sub.runtime?.lastTurnOutcome === "failed" ? nonEmptyString(sub.runtime.lastError) : null);
-        const status = normalizeStatus(sub.agent.status);
+          (sub.runtime?.lastTurnOutcome === "failed" ? nonEmptyString(sub.runtime.lastError) : null) ??
+          nonEmptyString(sub.agent.lastError);
+        const status = sub.runtime?.lastTurnOutcome === "failed" ? "error" : runtimeStatus(sub.agent);
         return {
           createdAt: sub.agent.createdAt,
           item: {
             agentId: sub.id,
+            workspaceId: sub.agent.workspaceId ?? undefined,
             parentAgentId: sub.effectiveParentId,
             depth,
             title: sub.title,
@@ -953,12 +1099,10 @@ export function buildWorkspaceBoardSnapshot(input: {
             archived: sub.archived,
             provider: sub.agent.provider,
             model: sub.agent.model ?? null,
+            modeId: sub.agent.currentModeId ?? null,
+            ...turnFields(sub),
           } satisfies MatterSubagentItem,
         };
-      })
-      .filter(({ item }) => {
-        if (item.pendingPermissionCount > 0) return true;
-        return !item.archived && (item.status === "running" || item.status === "initializing");
       })
       .sort((a, b) => {
         const aRank =
@@ -984,8 +1128,22 @@ export function buildWorkspaceBoardSnapshot(input: {
       })
       .map(({ item }) => item);
 
+    const subagents = members.filter((item) => !item.archived &&
+      (item.pendingPermissionCount > 0 || isAgentRunning(nodesById.get(item.agentId)!.agent)));
+    const activeIds = new Set(subagents.map((item) => item.agentId));
+    const latestBatch = descendants.map(({ node: child }) => child.runtime)
+      .filter((runtime) => runtime?.batchId)
+      .sort((a, b) => parseIsoMs(b?.turnStartedAt ?? b?.turnEndedAt) -
+        parseIsoMs(a?.turnStartedAt ?? a?.turnEndedAt))[0]?.batchId;
+    const errorIds = new Set(attentions.filter(a => a.source === "subagent_error").map(a => a.agentId));
+    const batchMembers = members.filter((item) => activeIds.has(item.agentId) || errorIds.has(item.agentId) ||
+      (latestBatch && nodesById.get(item.agentId)?.runtime?.batchId === latestBatch));
+
     const primaryAttention = attentions[0] ?? null;
-    const reportedSummary = nonEmptyString(persisted?.summary);
+    const priorAutoSummary = persisted?.autoSummary && node.agent.activeTurn && !node.runtime;
+    const reportedSummary = node.runtime?.lastTurnOutcome === "failed"
+      ? nonEmptyString(node.runtime.lastError)
+      : priorAutoSummary ? null : nonEmptyString(persisted?.summary);
     const summary = reportedSummary
       ? { text: reportedSummary }
       : input.liveActivities?.get(node.id) ?? defaultSummaryForCard(node, cardStatus, attentions, cardArchived);
@@ -995,7 +1153,7 @@ export function buildWorkspaceBoardSnapshot(input: {
       agentId: node.id,
       parentAgentId: node.effectiveParentId,
       rootAgentId: effectiveRootAgentId ?? node.rootHintId,
-      workspaceId,
+      workspaceId: cardWorkspace,
       title: node.title,
       titleMessage: node.titleMessage,
       status: cardStatus,
@@ -1015,15 +1173,19 @@ export function buildWorkspaceBoardSnapshot(input: {
       recommendationMessage: cardArchived ? undefined : primaryAttention?.recommendationMessage,
       attentions: cardArchived ? [] : attentions,
       lastActivityAt,
-      lastTurnStartedAt: node.runtime?.lastTurnStartedAt ?? null,
+      lastTurnStartedAt: node.agent.activeTurn?.startedAt ?? node.runtime?.turnStartedAt ?? null,
+      ...turnFields(node),
+      batchMembers,
       createdAt: node.agent.createdAt,
       statusChangedAt,
       completedAt,
       archivedAt: cardArchivedAt,
-      agentStatus: normalizeStatus(node.agent.status),
+      agentStatus: runtimeStatus(node.agent),
       archived: cardArchived,
       paseoArchived,
       hidden: persisted?.hidden === true,
+      hasLiveError: runtimeStatus(node.agent) === "error" ||
+        descendants.some(({ node: sub }) => !sub.archived && runtimeStatus(sub.agent) === "error"),
       hasRunningDescendant,
       subagents,
     });
@@ -1123,55 +1285,33 @@ export function shouldSuppressCompletionCard(input: {
   if ((input.backgroundWorkCount ?? 0) > 0) return true;
   if (input.needsUser) return true;
 
-  const agents = input.workspaceAgents ?? [];
-  if (agents.length === 0) return false;
+  return hasActiveDescendant(input.agentId, input.workspaceAgents ?? []);
+}
 
-  const childrenByParent = new Map<string, PaseoAgent[]>();
-  for (const candidate of agents) {
-    if (candidate.id === input.agentId) continue;
-    if (isCompanionHelperAgent(candidate)) continue;
-    if (candidate.status === "closed") continue;
-
-    const parentIds = new Set<string>();
-    const directParent = extractParentId(candidate);
-    if (directParent) parentIds.add(directParent);
-    const leadHint = nonEmptyString(candidate.labels?.[MATTER_PARENT_LEAD_ID_LABEL]);
-    if (leadHint) parentIds.add(leadHint);
-
-    for (const pid of parentIds) {
-      let list = childrenByParent.get(pid);
-      if (!list) {
-        list = [];
-        childrenByParent.set(pid, list);
-      }
-      list.push(candidate);
+function hasActiveDescendant(root: string, agents: readonly PaseoAgent[], finished?: ReadonlySet<string>) {
+  const children = new Map<string, PaseoAgent[]>();
+  for (const agent of agents) {
+    if (isCompanionHelperAgent(agent)) continue;
+    const parent = extractParentId(agent);
+    if (!parent) continue;
+    const list = children.get(parent) ?? [];
+    list.push(agent);
+    children.set(parent, list);
+  }
+  const seen = new Set([root]);
+  for (const id of seen) {
+    for (const agent of children.get(id) ?? []) {
+      if (seen.has(agent.id)) continue;
+      seen.add(agent.id);
+      if (finished?.has(agent.id) || agent.archivedAt || agent.status === "closed") continue;
+      if (isAgentRunning(agent) || agent.attentionReason === "permission" || agent.pendingPermissions?.length) return true;
     }
   }
-
-  const visited = new Set<string>([input.agentId]);
-  const queue: string[] = [input.agentId];
-  while (queue.length > 0) {
-    const currentId = queue.shift()!;
-    const children = childrenByParent.get(currentId);
-    if (!children) continue;
-    for (const child of children) {
-      if (visited.has(child.id)) continue;
-      visited.add(child.id);
-      const isChildActive =
-        child.status === "running" ||
-        child.status === "initializing" ||
-        child.attentionReason === "permission" ||
-        (child.backgroundWork?.count ?? 0) > 0;
-      if (isChildActive) return true;
-      queue.push(child.id);
-    }
-  }
-
   return false;
 }
 
 /**
- * Checks whether the parent session still has any other active direct child subagent
+ * Checks whether the parent session still has any active child or deeper descendant
  * (running, initializing, waiting on permission, or owning active background work).
  * Used by Scheme A so intermediate completions stay inside the live bottom batch tree
  * instead of emitting fragmented timeline cards while siblings are still running.
@@ -1179,22 +1319,9 @@ export function shouldSuppressCompletionCard(input: {
 export function hasActiveSiblingSubagents(input: {
   parentAgentId: string;
   finishedAgentId: string;
+  finishedIds?: ReadonlySet<string>;
   workspaceAgents?: readonly PaseoAgent[];
 }): boolean {
-  const agents = input.workspaceAgents ?? [];
-  for (const candidate of agents) {
-    if (candidate.id === input.finishedAgentId) continue;
-    if (candidate.id === input.parentAgentId) continue;
-    if (isCompanionHelperAgent(candidate)) continue;
-    if (candidate.status === "closed") continue;
-    if (extractParentId(candidate) !== input.parentAgentId) continue;
-
-    const isActive =
-      candidate.status === "running" ||
-      candidate.status === "initializing" ||
-      candidate.attentionReason === "permission" ||
-      (candidate.backgroundWork?.count ?? 0) > 0;
-    if (isActive) return true;
-  }
-  return false;
+  return hasActiveDescendant(input.parentAgentId, input.workspaceAgents ?? [],
+    input.finishedIds ?? new Set([input.finishedAgentId]));
 }

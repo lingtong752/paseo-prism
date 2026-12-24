@@ -11,7 +11,7 @@ function svgIcon(body: string): PluginSvgIcon {
 /**
  * Unified 16x16 / 1.35px geometric line icon set for paseo-companion.
  * Every glyph fills the 1.75..14.25 optical frame with identical stroke weight and rounded caps/joins
- * so composer pills (subagent / side chat / AI review / quote), selection bar, cards, and badges stay cohesive.
+ * so composer pills (task board / side chat / quote), selection bar, cards, and badges stay cohesive.
  */
 export const companionIcons = {
   /** Subagent branch / delegated nodes */
@@ -28,12 +28,6 @@ export const companionIcons = {
     `<path ${S} d="M2.25 3.65A1.9 1.9 0 0 1 4.15 1.75h7.7a1.9 1.9 0 0 1 1.9 1.9v5.9a1.9 1.9 0 0 1-1.9 1.9H6.45L3.1 14c-.34.26-.85.02-.85-.41V3.65Z"/>` +
       `<path ${S} d="M5.25 5.45h5.5"/>` +
       `<path ${S} d="M5.25 8.15h3.5"/>`,
-  ),
-
-  /** Independent AI code review shield + check */
-  aiReview: svgIcon(
-    `<path ${S} d="M8 1.65 13.5 3.7v4.05c0 3.3-2.25 5.8-5.5 6.95-3.25-1.15-5.5-3.65-5.5-6.95V3.7L8 1.65Z"/>` +
-      `<path ${S} d="M5.5 8.1 7.2 9.8 10.65 6.35"/>`,
   ),
 
   /** Left-border quote block (matches rendered quoted user message) */
@@ -67,17 +61,6 @@ export const companionIcons = {
       `<path ${S} d="M4.25 13.5V8.75"/>` +
       `<path ${S} d="M8 13.5V3.5"/>` +
       `<path ${S} d="M11.75 13.5V6.25"/>`,
-  ),
-
-  /** One-click fix wrench */
-  fix: svgIcon(
-    `<path ${S} d="M10.5 2.75a2.9 2.9 0 0 0-3.65 3.75l-4 4a1.4 1.4 0 0 0 1.98 1.98l4-4a2.9 2.9 0 0 0 3.75-3.65l-1.65 1.65-1.68-.43-.43-1.68L10.5 2.75Z"/>`,
-  ),
-
-  /** Model picker chip */
-  model: svgIcon(
-    `<rect ${S} x="4.25" y="4.25" width="7.5" height="7.5" rx="1.5"/>` +
-      `<path ${S} d="M6.25 2v2.25M9.75 2v2.25M6.25 11.75V14M9.75 11.75V14M2 6.25h2.25M2 9.75h2.25M11.75 6.25H14M11.75 9.75H14"/>`,
   ),
 
   /** Settings sliders */

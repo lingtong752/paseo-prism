@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId } from "react";
 import type { PluginIcon } from "@getpaseo/plugin/client";
 import { ComposerPill, Icon } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
@@ -13,13 +13,15 @@ import {
 } from "./comet-border";
 import type { RunningEffectMode } from "./display-prefs";
 import type { LiveStatusKey } from "./model";
+import { acquireWebCometVisibilityPause, COMET_PAUSED_ATTR } from "./web-motion";
+import { createWebStyleOwner } from "./web-style-owner";
 
 const PILL_STYLE_ID = "paseo-companion-status-pill-styles";
 const PILL_STATUS_ATTR = "data-pc-pill-status";
 const PILL_EFFECT_ATTR = "data-pc-pill-effect";
 const PILL_THEME_ATTR = "data-pc-pill-theme";
 const PILL_COMET_ATTR = "data-paseo-comet-overlay";
-const PILL_COMET_SIG_ATTR = "data-pc-comet-sig";
+const pillOwner = Symbol.for("paseo.prism.statusPill.owner");
 
 export interface StatusPillPalette {
   readonly bg: string;
@@ -115,12 +117,19 @@ const STATUS_PILL_WEB_CSS = `
   padding-right: 12px !important;
 }
 
-/* Active status pills step up to 1.5px tinted border / running comet */
-[${PILL_STATUS_ATTR}="running"],
+/* Active status pills: keep running at crisp 1px hairline to match Scheme 1B silk; warning/error/unread at 1.25px */
+[${PILL_STATUS_ATTR}="running"] {
+  border-width: 1px !important;
+  gap: 5px !important;
+  column-gap: 5px !important;
+  padding-left: 10px !important;
+  padding-right: 11px !important;
+}
+
 [${PILL_STATUS_ATTR}="permission"],
 [${PILL_STATUS_ATTR}="unread"],
 [${PILL_STATUS_ATTR}="error"] {
-  border-width: 1.5px !important;
+  border-width: 1.25px !important;
   gap: 5px !important;
   column-gap: 5px !important;
   padding-left: 10px !important;
@@ -205,11 +214,23 @@ const STATUS_PILL_WEB_CSS = `
 }
 
 [${PILL_STATUS_ATTR}="running"][${PILL_EFFECT_ATTR}="breathe"][${PILL_THEME_ATTR}="light"] {
-  animation: paseoCompanionBreathe 2.0s ease-in-out infinite !important;
+  animation: paseoCompanionBreathe 2.1s ease-in-out infinite !important;
 }
 
 [${PILL_STATUS_ATTR}="running"][${PILL_EFFECT_ATTR}="breathe"][${PILL_THEME_ATTR}="dark"] {
-  animation: paseoCompanionBreatheDark 2.0s ease-in-out infinite !important;
+  animation: paseoCompanionBreatheDark 2.1s ease-in-out infinite !important;
+}
+
+html[${COMET_PAUSED_ATTR}="true"] [${PILL_STATUS_ATTR}="running"][${PILL_EFFECT_ATTR}="breathe"] {
+  animation-play-state: paused !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [${PILL_STATUS_ATTR}] { transition: none !important; }
+  [${PILL_STATUS_ATTR}="running"][${PILL_EFFECT_ATTR}="breathe"][${PILL_THEME_ATTR}] {
+    animation: none !important;
+    border-color: var(--pc-pill-border) !important;
+  }
 }
 
 [${PILL_STATUS_ATTR}="running"] div[dir="auto"],
@@ -220,32 +241,9 @@ const STATUS_PILL_WEB_CSS = `
 }
 `;
 
-let ownedPillStyleEl: any = null;
-
-function ensurePillStylesOnWeb(doc: any): boolean {
-  if (!doc?.head) return false;
-  let styleEl = doc.getElementById(PILL_STYLE_ID);
-  if (!styleEl) {
-    styleEl = doc.createElement("style");
-    styleEl.id = PILL_STYLE_ID;
-    styleEl.textContent = STATUS_PILL_WEB_CSS;
-    doc.head.appendChild(styleEl);
-  } else if (styleEl.textContent !== STATUS_PILL_WEB_CSS) {
-    styleEl.textContent = STATUS_PILL_WEB_CSS;
-  }
-  ownedPillStyleEl = styleEl;
-  return true;
-}
-
-/** Removes the global status-pill `<style>` on plugin unload if still owned by this bundle instance. */
-export function cleanupStatusPillStylesOnWeb(): void {
-  const doc = (globalThis as unknown as { document?: any }).document;
-  if (!doc || !ownedPillStyleEl) return;
-  if (doc.getElementById(PILL_STYLE_ID) === ownedPillStyleEl) {
-    ownedPillStyleEl.remove?.();
-  }
-  ownedPillStyleEl = null;
-}
+const pillStyles = createWebStyleOwner(PILL_STYLE_ID, STATUS_PILL_WEB_CSS);
+export const ensurePillStylesOnWeb = pillStyles.ensure;
+export const cleanupStatusPillStylesOnWeb = pillStyles.cleanup;
 
 export interface StatusComposerPillProps {
   readonly icon: PluginIcon;
@@ -263,14 +261,14 @@ export interface StatusComposerPillProps {
 }
 
 /**
- * Unified composer pill implementing the soft-tinted status surface + gradient comet design:
+ * Unified composer pill implementing the soft-tinted status surface + 1B aurora hairline comet design:
  * - On Desktop/Web: wraps Paseo's native `ComposerPill` inside a `nativeID`-scoped wrapper so Paseo's
  *   exact per-pill Popover anchor & native Tooltip remain 100% intact, while applying hover-safe
- *   CSS-variable status styling + 9-layer SVG border comet (reused across re-renders without flicker)
+ *   CSS-variable status styling + dual-star hairline SVG border comet (reused across re-renders without flicker)
  *   or light/dark breathing animation directly to that exact pill node.
  * - On Mobile (iOS/Android): renders a native React Native pill with full soft-tinted status colors,
- *   colored icon & label, and the 100% hollow 4-phase clockwise rounded-border wave (`RunningCometOverlay`)
- *   aligned pixel-for-pixel over the 1.5px pill border.
+ *   colored icon & label, and the 100% hollow dual-star perimeter comet (`RunningCometOverlay`)
+ *   aligned over the 1px pill border.
  */
 export function StatusComposerPill({
   icon,
@@ -281,7 +279,7 @@ export function StatusComposerPill({
   theme,
   disabled = false,
   lenPct = 52,
-  durSec = 2.4,
+  durSec = 2.8,
   effectMode = "comet",
   testID,
   onPress,
@@ -290,26 +288,26 @@ export function StatusComposerPill({
   const wrapperId = `pc-status-pill-${reactId}`;
   const dark = isDarkTheme(theme);
   const palette = statusPillPalette(status, theme);
-  const appliedElRef = useRef<any>(null);
 
   useEffect(() => {
     if (platform !== "web") return;
-    const doc = (globalThis as unknown as { document?: any }).document;
+    const doc = globalThis.document;
     if (!doc) return;
     ensurePillStylesOnWeb(doc);
 
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    const cometSig = `${lenPct}|${durSec}|${dark ? "d" : "l"}|${effectMode}`;
+    const token = Symbol();
+    let cleanup: (() => void) | undefined;
 
     function sync() {
       const wrapper = doc.getElementById(wrapperId);
       if (!wrapper) return false;
-      const pillEl = wrapper.querySelector(
+      const pillEl = wrapper.querySelector<HTMLElement & { [pillOwner]?: symbol }>(
         '[data-testid^="plugin-composer-pill-"], [role="button"], button',
       );
       if (!pillEl) return false;
 
-      appliedElRef.current = pillEl;
+      pillEl[pillOwner] = token;
       pillEl.setAttribute(PILL_STATUS_ATTR, status);
       pillEl.setAttribute(PILL_EFFECT_ATTR, effectMode);
       pillEl.setAttribute(PILL_THEME_ATTR, dark ? "dark" : "light");
@@ -320,26 +318,22 @@ export function StatusComposerPill({
       pillEl.style.setProperty("--pc-pill-fg", palette.fg);
       pillEl.style.setProperty("--pc-pill-hover-fg", palette.hoverFg);
 
-      const existingSvg = pillEl.querySelector(`[${PILL_COMET_ATTR}]`);
-      const wantsComet = status === "running" && effectMode !== "breathe";
-
-      if (wantsComet && ensureCometKeyframesOnWeb()) {
-        if (!existingSvg || existingSvg.getAttribute(PILL_COMET_SIG_ATTR) !== cometSig) {
-          existingSvg?.remove();
-          const cometEl = buildCometSvgElement(doc, {
-            rx: 16,
-            lenPct,
-            durSec,
-            dark,
-            subtle: effectMode === "subtle",
-            insetPx: 0,
-          });
-          cometEl.setAttribute(PILL_COMET_SIG_ATTR, cometSig);
-          pillEl.appendChild(cometEl);
+      const running = status === "running" && ensureCometKeyframesOnWeb(doc);
+      const release = running ? acquireWebCometVisibilityPause(doc) : undefined;
+      const overlay: Element | null = running && effectMode !== "breathe"
+        ? buildCometSvgElement(doc, { rx: 16, lenPct, durSec, dark, subtle: effectMode === "subtle", insetPx: 0 })
+        : null;
+      if (overlay) pillEl.appendChild(overlay);
+      cleanup = () => {
+        release?.();
+        if (overlay?.parentElement === pillEl) overlay.remove();
+        if (pillEl[pillOwner] !== token) return;
+        delete pillEl[pillOwner];
+        for (const attr of [PILL_STATUS_ATTR, PILL_EFFECT_ATTR, PILL_THEME_ATTR]) pillEl.removeAttribute(attr);
+        for (const name of ["bg", "hover-bg", "border", "hover-border", "fg", "hover-fg"]) {
+          pillEl.style.removeProperty(`--pc-pill-${name}`);
         }
-      } else {
-        existingSvg?.remove();
-      }
+      };
       return true;
     }
 
@@ -350,7 +344,8 @@ export function StatusComposerPill({
     }
 
     return () => {
-      if (retryTimer) clearTimeout(retryTimer);
+      if (retryTimer !== null) clearTimeout(retryTimer);
+      cleanup?.();
     };
   }, [
     dark,
@@ -368,25 +363,6 @@ export function StatusComposerPill({
     wrapperId,
   ]);
 
-  // Only tear down DOM attributes & comet SVG on actual unmount.
-  useEffect(() => {
-    return () => {
-      const appliedEl = appliedElRef.current;
-      if (!appliedEl) return;
-      appliedEl.querySelector?.(`[${PILL_COMET_ATTR}]`)?.remove?.();
-      appliedEl.removeAttribute?.(PILL_STATUS_ATTR);
-      appliedEl.removeAttribute?.(PILL_EFFECT_ATTR);
-      appliedEl.removeAttribute?.(PILL_THEME_ATTR);
-      appliedEl.style?.removeProperty?.("--pc-pill-bg");
-      appliedEl.style?.removeProperty?.("--pc-pill-hover-bg");
-      appliedEl.style?.removeProperty?.("--pc-pill-border");
-      appliedEl.style?.removeProperty?.("--pc-pill-hover-border");
-      appliedEl.style?.removeProperty?.("--pc-pill-fg");
-      appliedEl.style?.removeProperty?.("--pc-pill-hover-fg");
-      appliedElRef.current = null;
-    };
-  }, []);
-
   if (platform === "web") {
     return (
       <View nativeID={wrapperId} style={styles.webWrapper}>
@@ -402,6 +378,8 @@ export function StatusComposerPill({
   }
 
   const isIdle = status === "idle";
+  const isRunning = status === "running";
+  const nativeBorderWidth = isIdle || isRunning ? 1 : 1.25;
   const labelFontSize = theme.fontSize?.sm ?? 13;
 
   return (
@@ -419,21 +397,22 @@ export function StatusComposerPill({
           {
             backgroundColor: pressed ? palette.hoverBg : palette.bg,
             borderColor: palette.border,
-            borderWidth: isIdle ? 1 : 1.5,
-            paddingHorizontal: isIdle ? 12 : 11,
-            gap: isIdle ? 6 : 5,
+            borderWidth: nativeBorderWidth,
+            paddingHorizontal: 10,
+            gap: isIdle ? 5 : 4.5,
             opacity: disabled ? 0.55 : pressed ? 0.88 : 1,
           },
         ]}
       >
         <RunningCometOverlay
-          active={status === "running"}
+          active={isRunning}
           rx={16}
           lenPct={lenPct}
           durSec={durSec}
           effectMode={effectMode}
           platform={platform}
           theme={theme}
+          insetPx={-0.5}
         />
         <Icon icon={icon} size={14} color={palette.fg} />
         <Text

@@ -2,15 +2,13 @@ import type { PaseoAgent, PaseoApi } from "../paseo-types.ts";
 import {
   defineAgentTool,
   type AgentToolDefinition,
+  type AgentToolResult,
   type PluginServerContext,
   type PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
+import type { ProviderMode } from "@getpaseo/plugin/server/provider";
+import { extractParentId, requireMatterTarget, isAgentRunning, isCompanionHelperAgent } from "./board-engine.ts";
 import { z } from "zod";
-import {
-  legacySideChatSourceKey,
-  reviewSourceKey,
-  sideChatSourceKey,
-} from "../../shared/contracts.ts";
 import { matterReportStatusSchema } from "../../shared/matter-contracts.ts";
 import {
   DEFAULT_MATTER_ORCHESTRATION_SETTINGS,
@@ -23,12 +21,19 @@ import type { MatterBoardStore, PersistedAgentSessionMeta } from "./store";
 
 export interface MatterToolsDeps {
   store: MatterBoardStore;
+  tracked?: <A extends unknown[], T>(fn: (...args: A) => Promise<T>) => (...args: A) => Promise<T>;
   notifyWorkspaceChanged(workspaceId: string | null): void;
   getOrchestrationSettings?: () => MatterOrchestrationSettings;
 }
 
 export const MATTER_ROLE_LABEL = "matter.role";
 export const MATTER_PARENT_LEAD_ID_LABEL = "matter.parent_lead_id";
+const MATTER_ROOT_AGENT_ID_LABEL = "matter.root_agent_id";
+const MATTER_SPAWN_TOOL = "matter_spawn_agent";
+const reservedSpawnLabels = new Set([
+  MATTER_ROLE_LABEL, MATTER_ROOT_AGENT_ID_LABEL, MATTER_PARENT_LEAD_ID_LABEL,
+  "paseo.parent-agent-id", "paseo.parent-server-id",
+]);
 
 export const MATTER_COMMON_PROMPT_MARKER = "【事项看板协同约定】";
 export const MATTER_ORCHESTRATION_PROMPT_MARKER = "【事项编排配置约束】";
@@ -86,13 +91,6 @@ function normalizeLabels(raw: unknown): Record<string, string> {
   return result;
 }
 
-function formatProviderModel(provider: string | null, model: string | null): string | null {
-  if (!provider) return null;
-  if (provider.includes("/")) return provider;
-  if (model) return `${provider}/${model}`;
-  return provider;
-}
-
 export function classifyMatterSessionRole(rawRole: string | null | undefined): MatterSessionRole {
   const normalized = nonEmptyString(rawRole)?.toLowerCase();
   if (normalized === "lead") return "lead";
@@ -107,7 +105,7 @@ function resolveOrchestrationSettings(
     const raw = deps?.getOrchestrationSettings?.();
     return normalizeOrchestrationSettings(raw ?? DEFAULT_MATTER_ORCHESTRATION_SETTINGS);
   } catch {
-    return normalizeOrchestrationSettings(DEFAULT_MATTER_ORCHESTRATION_SETTINGS);
+    return normalizeOrchestrationSettings({ enableOrchestration: false });
   }
 }
 
@@ -123,24 +121,293 @@ function formatRoleConfigPayload(config: RoleAgentConfig) {
   };
 }
 
-function collectCustomRoleParamSnippets(config: RoleAgentConfig): string[] {
-  if (config.strategy !== "custom") return [];
-  const snippets: string[] = [];
-  const providerSpec = formatRoleProviderSpec(config);
-  if (providerSpec) {
-    snippets.push(`provider: "${providerSpec}"`);
+const spawnString = z.string().trim().min(1);
+const matterSpawnInput = z.object({
+  title: spawnString.max(60),
+  prompt: spawnString,
+  role: z.enum(["lead", "worker"]).optional(),
+  workspaceId: spawnString.optional(),
+  provider: spawnString.optional(),
+  model: spawnString.optional(),
+  modeId: spawnString.optional(),
+  thinkingOptionId: spawnString.optional(),
+  labels: z.record(z.string(), z.string()).optional(),
+});
+type SpawnInput = z.infer<typeof matterSpawnInput>;
+
+function spawnTarget(caller: PaseoAgent, input: SpawnInput, settings: MatterOrchestrationSettings) {
+  const callerRole = nonEmptyString(caller.labels?.[MATTER_ROLE_LABEL]) ?? extractRoleFromMetadata(caller.metadata);
+  const role = input.role ?? (classifyMatterSessionRole(callerRole) === "lead" || extractParentId(caller) ? "worker" : "lead");
+  const config = role === "lead" ? settings.l1 : settings.l2;
+  const custom = config.strategy === "custom" ? config : null;
+  // Role settings may already contain a provider/model spec. Model IDs can contain slashes.
+  const [configuredProvider, ...configuredModel] = (custom?.provider ?? caller.provider).split("/");
+  const [provider, ...explicitModel] = (input.provider ?? configuredProvider).split("/");
+  const model = input.model ?? nonEmptyString(explicitModel.join("/")) ??
+    (provider === configuredProvider ? custom?.model ?? nonEmptyString(configuredModel.join("/")) : null) ??
+    (provider === caller.provider ? nonEmptyString(caller.model) : null);
+  return { role, provider, model, custom };
+}
+
+// SDK 0.22.1 AgentMode exposes isUnattended. ProviderMode may additionally carry
+// permissionTier. Never infer a permission tier from the visual colorTier.
+const tierRank = { planning: 0, safe: 1, moderate: 2, dangerous: 3 };
+type ModeAccess = Pick<ProviderMode, "id" | "permissionTier" | "isUnattended">;
+function isHighAccess(mode: ModeAccess): boolean {
+  return mode.id === "full-access" || mode.id === "dangerous" ||
+    mode.permissionTier === "dangerous";
+}
+
+function wouldElevate(source: ModeAccess, target: ProviderMode): boolean {
+  if (target.isUnattended && source.isUnattended !== true) return true;
+  if (target.permissionTier && (!Object.hasOwn(tierRank, target.permissionTier) ||
+      tierRank[target.permissionTier] > (source.permissionTier ? tierRank[source.permissionTier] : tierRank.planning))) return true;
+  if (source.permissionTier && (!Object.hasOwn(tierRank, source.permissionTier) || !target.permissionTier)) return true;
+  // A danger indicator can veto a match. It cannot authorize one.
+  return (isHighAccess(target) || target.colorTier === "dangerous") &&
+    (!isHighAccess(source) || (source.id === "auto" && target.id !== source.id));
+}
+
+function sameSafeTier(source: ProviderMode, target: ProviderMode): boolean {
+  if (wouldElevate(source, target) || !!source.isUnattended !== !!target.isUnattended) return false;
+  return !!source.permissionTier && Object.hasOwn(tierRank, source.permissionTier) &&
+    source.permissionTier === target.permissionTier;
+}
+
+type SpawnMode = {
+  modeId: string | null;
+  modeSource: "explicit" | "config" | "inherited" | "mapped" | "unmapped";
+  modeWarning?: string;
+};
+
+function inheritSpawnMode(caller: PaseoAgent, provider: string, modes: readonly ProviderMode[]): SpawnMode {
+  const modeId = nonEmptyString(caller.currentModeId);
+  if (modeId && provider === caller.provider) return { modeId, modeSource: "inherited" };
+  if (modeId) {
+    const source = caller.availableModes?.find(mode => mode.id === modeId);
+    const named = modes.filter(mode => mode.id === modeId);
+    // The live ID alone can establish a same-name match, never a different-name mapping.
+    if (named.length === 1 && !wouldElevate(source ?? { id: modeId }, named[0])) return { modeId, modeSource: "inherited" };
+    if (!named.length && source) {
+      const matches = modes.filter(mode => mode.id.trim() && sameSafeTier(source, mode));
+      if (matches.length === 1) return { modeId: matches[0].id, modeSource: "mapped" };
+    }
   }
-  if (config.modeId) {
-    snippets.push(`settings.modeId: "${config.modeId}"`);
+  return {
+    modeId: null,
+    modeSource: "unmapped",
+    modeWarning: modeId
+      ? `${provider} 无法确认同名模式安全或双方 permissionTier 唯一同档（原模式 ${modeId}），已省略 modeId。请核对目标默认权限。`
+      : "调用方实时 currentModeId 为空，已省略 modeId。请核对目标默认权限。",
+  };
+}
+
+export function resolveMatterSpawnConfig({ caller, input, settings, targetModes }: {
+  caller: PaseoAgent;
+  input: SpawnInput;
+  settings: MatterOrchestrationSettings;
+  targetModes?: readonly ProviderMode[];
+}) {
+  const { role, provider, model, custom } = spawnTarget(caller, input, settings);
+  const modes = targetModes ?? (provider === caller.provider ? caller.availableModes ?? [] : []);
+  const requested = input.modeId ?? custom?.modeId;
+  if (requested && modes.length && !modes.some(mode => mode.id === requested)) {
+    const availableModes = modes.map(mode => mode.id);
+    return { error: `${provider} 不支持 modeId=${requested}，可用模式为 ${availableModes.join(", ")}。`, availableModes };
   }
-  if (config.thinkingOptionId) {
-    snippets.push(`settings.thinkingOptionId: "${config.thinkingOptionId}"`);
-  }
-  const featureEntries = Object.entries(config.features ?? {});
-  if (featureEntries.length > 0) {
-    snippets.push(`settings.features: ${JSON.stringify(config.features)}`);
-  }
-  return snippets;
+  const mode: SpawnMode = requested
+    ? { modeId: requested, modeSource: input.modeId ? "explicit" : "config" }
+    : inheritSpawnMode(caller, provider, modes);
+  const extraLabels = Object.entries(input.labels ?? {}).filter(([key]) => !reservedSpawnLabels.has(key));
+  const parentLabel = role === "lead" ? MATTER_ROOT_AGENT_ID_LABEL : MATTER_PARENT_LEAD_ID_LABEL;
+  const options = { ...(provider === caller.provider ? caller.options : {}), ...custom?.features };
+  return {
+    role, provider, model, ...mode,
+    thinkingOptionId: input.thinkingOptionId ?? custom?.thinkingOptionId ?? nonEmptyString(caller.thinkingOptionId),
+    labels: { ...Object.fromEntries(extraLabels), [MATTER_ROLE_LABEL]: role, [parentLabel]: caller.id },
+    options: Object.keys(options).length ? options : undefined,
+  };
+}
+
+function spawnError(code: string, text: string, details: Record<string, unknown> = {}): AgentToolResult {
+  return { isError: true, text, structuredContent: { code, error: text, ...details } };
+}
+
+async function countActiveChildren(paseo: PaseoApi, callerId: string, limit: number, reserved?: Map<string, number>): Promise<number> {
+  // One lead can dispatch into several workspaces. Count each direct child once across the host.
+  const active = new Set(reserved?.keys());
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const { entries, pageInfo } = await paseo.agents.list({
+      filter: { includeArchived: false },
+      page: { limit: 100, cursor },
+    });
+    for (const { agent } of entries) {
+      if (agent.archivedAt || agent.status === "closed") {
+        reserved?.delete(agent.id);
+        active.delete(agent.id);
+        continue;
+      }
+      if (!isCompanionHelperAgent(agent) && extractParentId(agent) === callerId &&
+          (isAgentRunning(agent) || agent.attentionReason === "permission" || agent.pendingPermissions?.length)) {
+        active.add(agent.id);
+        // Keep the reservation through transient idle/missing list snapshots.
+        if (!reserved?.size && active.size >= limit) return active.size;
+      }
+    }
+    if (!pageInfo.hasMore) break;
+    if (!pageInfo.nextCursor || cursors.has(pageInfo.nextCursor)) throw new Error("Incomplete agent list");
+    cursor = pageInfo.nextCursor;
+    cursors.add(cursor);
+  } while (cursor);
+  return active.size;
+}
+
+function createMatterSpawnTool(deps: MatterToolsDeps): AgentToolDefinition {
+  // Only serialize the capped caller's count + create. Never wait for a worker to finish.
+  const creating = new Map<string, Promise<AgentToolResult>>();
+  const recent = new Map<string, Map<string, number>>();
+  const reservationMs = 30_000;
+  return defineAgentTool({
+    name: MATTER_SPAWN_TOOL,
+    title: "派发可见事项子会话",
+    description: "在已有工作区派发可见子会话，自动打标。必填 title 和 prompt。L1 或有父会话的调用方默认派 worker，其他会话默认派 lead。省略的参数按角色配置与调用方实时状态解析，收到 modeWarning 时请核对权限。",
+    input: matterSpawnInput,
+    async execute(raw, { agent, paseo, signal }) {
+      const parsed = matterSpawnInput.safeParse(raw);
+      if (!parsed.success) {
+        const issues = parsed.error.issues.map(i => `${i.path.join(".")} ${i.message}`);
+        return spawnError("invalid_input", issues.join("，"));
+      }
+      const input = parsed.data;
+      const settings = resolveOrchestrationSettings(deps);
+      const disabled = () => spawnError("orchestration_disabled", "主机未启用事项编排，已拒绝派发。");
+      if (!settings.enableOrchestration) return disabled();
+      let caller: PaseoAgent | undefined;
+      try {
+        caller = (await paseo.agents.ref(agent.id).refresh())?.agent;
+      } catch {
+        return spawnError("caller_unavailable", "无法刷新调用方实时快照，已拒绝派发。");
+      }
+      if (!caller || caller.id !== agent.id || caller.archivedAt || caller.status === "closed" ||
+          isCompanionHelperAgent(caller) || isCompanionHelperAgent(agent)) {
+        return spawnError("caller_unavailable", "调用方不存在、已归档、已关闭或为辅助会话，已拒绝派发。");
+      }
+      const workspaceId = input.workspaceId ?? nonEmptyString(caller.workspaceId);
+      if (!workspaceId) return spawnError("workspace_required", "调用方没有工作区，请显式指定 workspaceId。");
+      let workspace: ReturnType<PaseoApi["workspaces"]["ref"]>;
+      let cwd = caller.cwd;
+      try {
+        workspace = paseo.workspaces.ref(workspaceId);
+        if (input.workspaceId) {
+          const snapshot = await workspace.refresh();
+          if (!snapshot || snapshot.id !== workspaceId || snapshot.archivingAt || !snapshot.workspaceDirectory) {
+            return spawnError("workspace_unavailable", `工作区 ${workspaceId} 不存在或目录不可用，已拒绝派发。`);
+          }
+          cwd = snapshot.workspaceDirectory;
+        }
+      } catch {
+        return spawnError("workspace_unavailable", `无法访问工作区 ${workspaceId}，已拒绝派发。`);
+      }
+
+      const { provider } = spawnTarget(caller, input, settings);
+      if (!provider) return spawnError("provider_required", "缺少有效的 provider。");
+      const sameContext = provider === caller.provider && workspaceId === caller.workspaceId;
+      let targetModes = sameContext ? caller.availableModes : [];
+      if (!targetModes?.length) {
+        try {
+          const result = await paseo.providers.listModes(provider, { cwd });
+          if (!result.error && result.provider === provider) targetModes = result.modes ?? [];
+        } catch {
+          // Missing mode data can never justify a cross-provider mapping.
+        }
+      }
+      const resolved = resolveMatterSpawnConfig({ caller, input, settings, targetModes });
+      if (resolved.error !== undefined) {
+        return spawnError("invalid_mode", resolved.error, { availableModes: resolved.availableModes });
+      }
+      const { role, modeId, thinkingOptionId, labels, options, modeSource, modeWarning } = resolved;
+      // SDK 0.22.1 rejects a bare provider and overwrites config.model when parsing provider/model.
+      let model = resolved.model;
+      if (!model) {
+        try {
+          const result = await paseo.providers.listModels(provider, { cwd });
+          const defaults = result.models?.filter(m => m.provider === provider && m.isDefault && m.isSelectable !== false);
+          if (!result.error && result.provider === provider && defaults?.length === 1) model = nonEmptyString(defaults[0].id);
+        } catch {
+          // Require an explicit model if the target's default cannot be verified.
+        }
+        if (!model) return spawnError("model_required", `无法确定 ${provider} 的唯一默认模型，请指定 model。`);
+      }
+
+      const create = async (): Promise<AgentToolResult> => {
+        if (!resolveOrchestrationSettings(deps).enableOrchestration) return disabled();
+        if (signal?.aborted) return spawnError("cancelled", "派发请求已取消。");
+        try {
+          const child = await workspace.agents.create({
+            parent: agent.id, title: input.title, prompt: input.prompt, labels, background: false,
+            config: {
+              provider: `${provider}/${model}`,
+              ...(modeId ? { modeId } : {}),
+              ...(thinkingOptionId ? { thinkingOptionId } : {}),
+              ...(options ? { options } : {}),
+            },
+          });
+          if (role === "worker" && limit) {
+            const reserved = recent.get(agent.id) ?? new Map<string, number>();
+            reserved.set(child.id, Date.now() + reservationMs);
+            recent.set(agent.id, reserved);
+          }
+          return {
+            text: `已派发 ${role}（agentId=${child.id}，workspaceId=${workspaceId}，${provider}/${model}，modeId=${modeId ?? "未指定"}，${modeSource}，thinkingOptionId=${thinkingOptionId ?? "未指定"}）。如需子会话完成后自动唤醒当前会话，请顺手调用 \`subscribe_agent({ agentId: "${child.id}" })\`。${modeWarning ?? ""}`,
+            structuredContent: {
+              agentId: child.id, workspaceId, role, provider, model, modeId, thinkingOptionId, modeSource,
+              ...(modeWarning ? { modeWarning } : {}),
+            },
+          };
+        } catch (error) {
+          return spawnError("create_failed", `派发失败，请核对创建结果后再试。 ${error instanceof Error ? error.message : String(error)}`);
+        }
+      };
+      const limit = settings.maxL2Concurrency;
+      if (role !== "worker" || !limit) return create();
+      const previous = creating.get(agent.id);
+      const checked = async () => {
+        await previous;
+        try {
+          const now = Date.now();
+          for (const [callerId, reserved] of recent) {
+            for (const [id, expires] of reserved) if (expires <= now) reserved.delete(id);
+            if (!reserved.size) recent.delete(callerId);
+          }
+          const active = await countActiveChildren(paseo, agent.id, limit, recent.get(agent.id));
+          if (active >= limit) {
+            return spawnError("concurrency_limit", `直属子会话已达并发上限 ${limit}，请等待空位后再派发。`, { limit });
+          }
+        } catch {
+          return spawnError("concurrency_check_failed", "无法核实直属子会话的并发数，已拒绝派发。");
+        }
+        return create();
+      };
+      const current = checked();
+      creating.set(agent.id, current);
+      try {
+        return await current;
+      } finally {
+        if (creating.get(agent.id) === current) creating.delete(agent.id);
+      }
+    },
+  });
+}
+
+function dispatchToolsGuidance(agentId: string, role: "lead" | "worker"): string {
+  const parentLabel = role === "lead" ? MATTER_ROOT_AGENT_ID_LABEL : MATTER_PARENT_LEAD_ID_LABEL;
+  return [
+    `优先调用 \`matter_spawn_agent\`，传 title、prompt 和 role="${role}"（跨仓库任务优先传入目标仓库的 workspaceId，减少跨目录审批）。工具自动打标，按用户显式指定、看板 custom 配置、调用方实时快照的顺序取值。可用 \`matter_get_config\` 核对配置。遇到 modeWarning 请核对权限。如需子会话完成后自动唤醒当前会话，派发后顺手调用 \`subscribe_agent({ agentId })\`。`,
+    `仅在该工具不可用时才回退 Paseo MCP \`create_agent\`，不得绕过拒绝或并发上限。回退前 L0 和 L1 都必须先调用 \`get_agent_status({ agentId: "${agentId}" })\` 读取实时 currentModeId。继承时显式传入 \`settings.modeId\`，跨 provider 先用 \`inspect_provider\` 确认同名或唯一安全同档模式，无法确认则省略并说明。禁止默认填 "auto" 或隐式提权。`,
+    `原生回退按相同优先级传入 provider/model、workspaceId、settings.thinkingOptionId 和 settings.features，任务写入 initialPrompt。保持 \`detached: false\`、\`subscribe: true\`，设置 \`labels: { "matter.role": "${role}", "${parentLabel}": "${agentId}" }\`。禁止使用对 Paseo 不可见的内部隐藏代理。`,
+  ].join("\n");
 }
 
 export function buildOrchestrationGuidance(
@@ -149,37 +416,24 @@ export function buildOrchestrationGuidance(
   settings: MatterOrchestrationSettings = DEFAULT_MATTER_ORCHESTRATION_SETTINGS,
 ): string | null {
   const normalized = normalizeOrchestrationSettings(settings);
+  if (!normalized.enableOrchestration || role === "worker") return null;
+  return role === "lead"
+    ? buildLeadParallelGuidance(resolved, normalized)
+    : buildSmartDispatchGuidance(resolved, normalized);
+}
 
-  if (role === "worker") {
-    return null;
-  }
-
-  if (role === "lead") {
-    return buildLeadParallelGuidance(resolved, normalized);
-  }
-
-  // Normal top-level session: concise Smart Dispatch guidance.
-  // Small questions/edits stay fast in the main chat; complex or >=2 parallel tasks auto-dispatch visible subagents.
-  const l1Snippets = collectCustomRoleParamSnippets(normalized.l1);
-  const l2Snippets = collectCustomRoleParamSnippets(normalized.l2);
-  const hasConcurrencyCap = normalized.maxL2Concurrency > 0;
-
-  const lines: string[] = [
-    `${MATTER_ORCHESTRATION_PROMPT_MARKER}当前工作区已开启「智能分流 + 任务看板」子代理调度：`,
-    "- **小事直做**：单轮问答、查 1~2 个文件或小范围单文件修改，直接在当前主会话快速完成，不要过度拆子代理。",
-    "- **大事 / 多任务自动派子代理**：遇到独立复杂事项，或存在 **≥2 个可并行推进的子任务**（如多源调研、多模块开发、实现与独立 E2E/Code Review 并行）时，**默认调用 Paseo `create_agent` 派发可见子智能体**（保持默认 `detached: false` 与 `subscribe: true`，**禁止**使用对 Paseo 不可见的内部隐藏代理），主会话专注统筹与验收汇总。",
-    `- **看板打标与并发**：派发事项主子代理时打标 \`labels: { "matter.role": "lead", "matter.root_agent_id": "${resolved.agentId}" }\`（或执行子代理打标 \`matter.role: "worker"\`）；派发前可调 \`matter_get_config\` 核对主机配置。`,
+export function buildSmartDispatchGuidance(
+  ctx: ResolvedSessionContext,
+  settings: MatterOrchestrationSettings = DEFAULT_MATTER_ORCHESTRATION_SETTINGS,
+): string {
+  const lines = [
+    `${MATTER_ORCHESTRATION_PROMPT_MARKER}当前工作区已开启「智能分流 + 任务看板」子代理调度。`,
+    "- **小事直做**。单轮问答、查 1~2 个文件或小范围单文件修改，直接在当前主会话快速完成，不要过度拆子代理。",
+    "- 遇到独立复杂事项，或有至少 2 个可并行推进的子任务时，默认派发可见事项主会话，主会话负责统筹与验收汇总。",
+    dispatchToolsGuidance(ctx.agentId, "lead"),
   ];
-  if (l1Snippets.length > 0) {
-    lines.push(`- 主机已配置 L1 优先参数：${l1Snippets.join("，")}（未填字段继承当前会话）。`);
-  }
-  if (l2Snippets.length > 0) {
-    lines.push(`- 主机已配置 L2 优先参数：${l2Snippets.join("，")}（未填字段继承调用方）。`);
-  }
-  if (hasConcurrencyCap) {
-    lines.push(
-      `- 并发上限：同一时间最多并发运行 ${normalized.maxL2Concurrency} 个并行子智能体，超出部分请分批调度。`,
-    );
+  if (settings.maxL2Concurrency > 0) {
+    lines.push(`每个 L1 最多同时运行 ${settings.maxL2Concurrency} 个 L2，超出部分请分批调度。`);
   }
   return lines.join("\n");
 }
@@ -188,39 +442,15 @@ export function buildLeadParallelGuidance(
   ctx: ResolvedSessionContext,
   settings: MatterOrchestrationSettings = DEFAULT_MATTER_ORCHESTRATION_SETTINGS,
 ): string {
-  const normalized = normalizeOrchestrationSettings(settings);
-  const providerModel = formatProviderModel(ctx.provider, ctx.model);
-  const runtimeHints: string[] = [`agentId=\`${ctx.agentId}\``];
-  if (ctx.workspaceId) runtimeHints.push(`workspaceId=\`${ctx.workspaceId}\``);
-  if (providerModel) runtimeHints.push(`provider=\`${providerModel}\``);
-  if (ctx.modeId) runtimeHints.push(`modeId=\`${ctx.modeId}\``);
-  if (ctx.thinkingOptionId) runtimeHints.push(`thinkingOptionId=\`${ctx.thinkingOptionId}\``);
-
-  const l2CustomSnippets = collectCustomRoleParamSnippets(normalized.l2);
-  const maxL2Concurrency = normalized.maxL2Concurrency;
-
-  const parallelRuleLine =
-    maxL2Concurrency > 0
-      ? `1. 接到任务先拆解与分批并发：凡存在 **2 个及以上独立可并行子工作流**（如多源调研、前后端/多模块实现、多仓排查、并行验证/Review），**必须默认并发拆出 L2 执行子会话**，不得自己串行闷头做完；**并发上限红线：同一时间最多并发运行 ${maxL2Concurrency} 个 L2 执行子会话**，若拆解出的独立子任务超过 ${maxL2Concurrency} 个，必须分批调度（等待已有 L2 完成后再补发下一批），不得突破并发上限。`
-      : "1. 接到任务先拆解：凡存在 **2 个及以上独立可并行子工作流**（如多源调研、前后端/多模块实现、多仓排查、并行验证/Review），**必须默认并发拆出多个 L2 执行子会话**（当前不设并发上限，效率优先），不得自己串行闷头做完。";
-
-  const l2ConfigRuleLine =
-    l2CustomSnippets.length > 0
-      ? `3. L2 看板配置与打标规范：拉起 L2 时**优先使用用户在看板配置的 L2 参数**（${l2CustomSnippets.join("，")}），未填字段再继承当前 L1（\`provider/model\`、\`modeId\`、\`thinkingOptionId\`、\`workspaceId\`），并保持 \`notifyOnFinish: true\`；调用 \`mcp__paseo__create_agent\` 前可先调用 \`matter_get_config\` 复核最新热更新配置；同时必须打上 \`labels: { "matter.role": "worker", "${MATTER_PARENT_LEAD_ID_LABEL}": "${ctx.agentId}" }\`。`
-      : `3. L2 继承与打标规范：每个 L2 必须默认继承当前 L1 的 \`provider/model\`、\`modeId\`、\`thinkingOptionId\`、\`workspaceId\`，并保持 \`notifyOnFinish: true\`（仅当用户明确指定其他模型/参数或看板已改配时才覆盖，可随时调用 \`matter_get_config\` 复核最新热更新配置）；同时必须打上 \`labels: { "matter.role": "worker", "${MATTER_PARENT_LEAD_ID_LABEL}": "${ctx.agentId}" }\`。`;
-
-  const inheritanceNote =
-    ctx.model || ctx.modeId || ctx.thinkingOptionId
-      ? `当前已识别到的 L1 运行上下文：${runtimeHints.join("，")}（如部分字段未列出，可通过 \`mcp__paseo__get_agent_status\` 查询自身最新配置后完整继承）。`
-      : `当前 L1 会话标识：${runtimeHints.join("，")}（创建 L2 前如未掌握自身完整 \`provider/model\`、\`modeId\`、\`thinkingOptionId\`，先调用 \`mcp__paseo__get_agent_status({ agentId: "${ctx.agentId}" })\` 自查并完整继承）。`;
-
+  const { maxL2Concurrency } = normalizeOrchestrationSettings(settings);
   return [
-    `${MATTER_LEAD_PROMPT_MARKER}你当前是事项主会话（L1，\`matter.role=lead\`），核心职责是把控全局、并行编排与最终验收：`,
-    parallelRuleLine,
-    "2. 调度工具红线：拉起 L2 **必须使用 Paseo MCP `mcp__paseo__create_agent`**，**禁止**使用对 Paseo 不可见的 Claude 内部 `Agent` 工具。",
-    l2ConfigRuleLine,
-    `4. ${inheritanceNote}`,
-    "5. 仅在单步原子操作或强串行写同一文件时，才由你（L1）直接动手执行；其余独立子任务优先并发派发 L2 并由你负责验收汇总与事项看板状态同步。",
+    `${MATTER_LEAD_PROMPT_MARKER}你当前是事项主会话（L1，\`matter.role=lead\`），负责并行编排与最终验收。`,
+    "存在 2 个及以上独立可并行子工作流时，默认并发拆出可见 L2 执行子会话。仅在单步原子操作或强串行写同一文件时直接动手。",
+    maxL2Concurrency > 0
+      ? `同一时间最多并发运行 ${maxL2Concurrency} 个 L2，等待已有 L2 完成后再补发下一批，不得突破并发上限。`
+      : "当前不设 L2 并发上限。",
+    dispatchToolsGuidance(ctx.agentId, "worker"),
+    "跟踪子会话，验收汇总并同步事项看板状态。",
   ].join("\n");
 }
 
@@ -266,7 +496,7 @@ export function mergeMatterSystemPrompts(
 
 export function cacheAgentSnapshotsMeta(store: MatterBoardStore, agents: readonly PaseoAgent[]): void {
   for (const agent of agents) {
-    if (agent.background || agent.internal) continue;
+    if (isCompanionHelperAgent(agent)) continue;
     const labels = normalizeLabels(agent.labels);
     const role = nonEmptyString(labels[MATTER_ROLE_LABEL]);
     const model = nonEmptyString(agent.model) ?? nonEmptyString(agent.runtimeInfo?.model);
@@ -337,18 +567,8 @@ export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefiniti
     }),
     async execute(input, context) {
       await deps.store.ensureLoaded();
-      const targetAgentId = input.agentId?.trim() || context.agent.id;
-      let targetWorkspaceId =
-        targetAgentId === context.agent.id ? context.agent.workspaceId : null;
-
-      if (!targetWorkspaceId) {
-        try {
-          const refreshed = await context.paseo.agents.ref(targetAgentId).refresh();
-          targetWorkspaceId = refreshed?.agent.workspaceId ?? context.agent.workspaceId;
-        } catch {
-          targetWorkspaceId = context.agent.workspaceId;
-        }
-      }
+      const targetAgentId = input.agentId?.trim() ?? context.agent.id;
+      const target = await requireMatterTarget(context.paseo, context.agent.workspaceId, targetAgentId);
 
       const effectiveNeedsUser =
         input.needsUser !== undefined
@@ -360,7 +580,8 @@ export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefiniti
               : undefined;
 
       const patch: Parameters<MatterBoardStore["upsertMatter"]>[1] = {
-        workspaceId: targetWorkspaceId,
+        workspaceId: target.workspaceId,
+        reportedAt: new Date().toISOString(),
       };
       if (input.title !== undefined) patch.title = input.title.trim() || null;
       if (input.stage !== undefined) patch.stage = input.stage.trim() || null;
@@ -421,13 +642,22 @@ export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefiniti
         .describe("目标事项主会话 ID；不填则默认当前会话。"),
     }),
     async execute(input, context) {
-      await deps.store.ensureLoaded();
-      const targetAgentId = input.agentId?.trim() || context.agent.id;
-      const saved = deps.store.clearAttention(targetAgentId, context.agent.workspaceId);
+      if (!deps.store.isLoaded()) await deps.store.ensureLoaded();
+      const targetAgentId = input.agentId?.trim() ?? context.agent.id;
+      const version = deps.store.attentionVersion(targetAgentId);
+      const target = await requireMatterTarget(context.paseo, context.agent.workspaceId, targetAgentId);
+      if (version !== deps.store.attentionVersion(targetAgentId)) {
+        return spawnError("stale_attention", "等待刷新时事项或提醒已更新，未清除。请核对最新状态后重试。");
+      }
+      if (target.status === "error" || target.attentionReason === "error" ||
+          target.attentionReason === "permission" || target.pendingPermissions?.length) {
+        return spawnError("active_attention", "会话仍有实时错误或待审批操作，请先打开原会话处理。");
+      }
+      const saved = deps.store.clearAttention(targetAgentId, target.workspaceId ?? null);
       deps.notifyWorkspaceChanged(saved.workspaceId ?? context.agent.workspaceId);
       return {
         text: `已清除事项（agentId=${targetAgentId}）的待处理高亮提醒。`,
-        structuredContent: saved,
+        structuredContent: { agentId: targetAgentId, cleared: true },
       };
     },
   });
@@ -461,7 +691,7 @@ export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefiniti
     },
   });
 
-  return [matterUpdateTool, matterClearAttentionTool, matterGetConfigTool];
+  return [matterUpdateTool, matterClearAttentionTool, matterGetConfigTool, createMatterSpawnTool(deps)];
 }
 
 function extractRoleFromMetadata(
@@ -553,7 +783,11 @@ function resolveSessionContext(input: {
 }
 
 export function attachMatterToolsHook(server: PluginServerContext, deps: MatterToolsDeps): () => void {
-  const tools = createMatterAgentTools(deps);
+  const tracked = deps.tracked ?? ((fn) => fn);
+  const tools = createMatterAgentTools(deps).map((tool): AgentToolDefinition => ({
+    ...tool,
+    execute: tracked(async (input, context) => tool.execute(input, context)),
+  }));
   const toolNames = new Set(tools.map((t) => t.name));
   const pendingCreates: PendingCreateSnapshot[] = [];
   const memorySessionMeta = new Map<string, PersistedAgentSessionMeta>();
@@ -629,9 +863,9 @@ export function attachMatterToolsHook(server: PluginServerContext, deps: MatterT
   });
 
   // Mirror newly created agent identity/role metadata non-blockingly into memory & store cache.
-  const removeCreateAfter = server.addHook("agent.create.after", async ({ agent }) => {
+  const removeCreateAfter = server.addHook("agent.create.after", tracked(async ({ agent }) => {
     try {
-      if (agent.background) return;
+      if (isCompanionHelperAgent(agent)) return;
       await deps.store.ensureLoaded();
       const matchedCreate = consumeMatchingCreateSnapshot(
         pendingCreates,
@@ -657,23 +891,13 @@ export function attachMatterToolsHook(server: PluginServerContext, deps: MatterT
     } catch (error) {
       console.error("[matter-board] agent.create.after cache failed:", error);
     }
-  });
+  }));
 
   // Non-blocking session-open hook: never await writes or daemon RPCs on the opening agent.
   const removeOpenBefore = server.addHook("agent.open.before", async ({ request }) => {
     try {
       // Never inject tools or prompt guidance into background helper agents, side chats, reviewers, or history opens.
-      if (request.background || request.purpose === "history") {
-        return;
-      }
-      const meta = request.metadata ?? {};
-      if (
-        (typeof meta[sideChatSourceKey] === "string" && meta[sideChatSourceKey].trim()) ||
-        (typeof meta[legacySideChatSourceKey] === "string" && meta[legacySideChatSourceKey].trim()) ||
-        (typeof meta[reviewSourceKey] === "string" && meta[reviewSourceKey].trim())
-      ) {
-        return;
-      }
+      if (request.purpose === "history" || isCompanionHelperAgent(request)) return;
 
       // Level-2 switch: only inject matter_* tools & orchestration prompts when enabled (or when explicitly tagged lead/worker).
       const orchestrationSettings = resolveOrchestrationSettings(deps);
@@ -688,7 +912,9 @@ export function attachMatterToolsHook(server: PluginServerContext, deps: MatterT
 
       const canTools = request.capabilities?.tools === true;
       const disabled = new Set(request.capabilities?.disabledTools ?? []);
-      const enabledTools = canTools ? tools.filter((tool) => !disabled.has(tool.name)) : [];
+      // Tagged sessions can keep reporting while orchestration is off, but cannot spawn.
+      const enabledTools = canTools ? tools.filter((tool) => !disabled.has(tool.name) &&
+        (tool.name !== MATTER_SPAWN_TOOL || orchestrationSettings.enableOrchestration)) : [];
       const shouldAppendPrompt = request.capabilities?.appendSystemPrompt === true;
 
       if (enabledTools.length === 0 && !shouldAppendPrompt) {
@@ -763,6 +989,7 @@ export async function sendMessageWithQueueFallback(
   paseo: PaseoApi,
   agentId: string,
   message: string,
+  workspaceId?: string,
 ): Promise<{ ok: boolean; deliveryMode: "queue" | "default"; error: string | null }> {
   const trimmed = message.trim();
   if (!trimmed) {
@@ -774,17 +1001,17 @@ export async function sendMessageWithQueueFallback(
     return { ok: true, deliveryMode: "queue", error: null };
   } catch (queueError) {
     const queueMsg = queueError instanceof Error ? queueError.message : String(queueError);
-    // Compatibility fallback only for older hosts or providers rejecting activeTurnBehavior: "queue"
-    const looksLikeUnsupportedOption =
-      /activeTurnBehavior|queue|unsupported|unknown option|invalid/i.test(queueMsg);
-    if (!looksLikeUnsupportedOption) {
-      return {
-        ok: false,
-        deliveryMode: "queue",
-        error: queueMsg,
-      };
-    }
+    // Only an explicit parameter rejection proves that the queued request was never accepted.
+    const unsupported =
+      /^(?:(?:unknown|unrecognized|unsupported|unexpected) (?:option|parameter|argument|field|key)[: ]+["'`]?activeTurnBehavior["'`]?|["'`]?activeTurnBehavior["'`]? (?:is )?(?:unsupported|not supported))[.!]?$/i;
+    const rejected = { ok: false, deliveryMode: "queue" as const, error: queueMsg };
+    if (!unsupported.test(queueMsg.trim())) return rejected;
     try {
+      // The legacy default can interrupt an active turn. Never downgrade without fresh idle proof.
+      const agent = (await ref.refresh().catch(() => null))?.agent;
+      if (!agent || agent.id !== agentId || isCompanionHelperAgent(agent) ||
+          (workspaceId && agent.workspaceId !== workspaceId) || agent.status !== "idle" || agent.activeTurn ||
+          agent.archivedAt || agent.nextTurnPending || isAgentRunning(agent) || agent.pendingPermissions?.length) return rejected;
       await ref.send(trimmed);
       return { ok: true, deliveryMode: "default", error: null };
     } catch (fallbackError) {

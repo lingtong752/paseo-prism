@@ -58,6 +58,8 @@ export function translateMatterGeneratedMessage(
       const tool = text("tool");
       return tool ? t(key, { tool }) : null;
     }
+    case "canceledWithReason":
+      return text("reason") ? t(key, { reason: text("reason") }) : t("canceledSummary");
     case "summaryArchived":
     case "summaryWaiting":
     case "summaryError":
@@ -73,6 +75,9 @@ export function translateMatterGeneratedMessage(
     case "subagentPermissionRecommendation":
     case "errorRecommendation":
     case "subagentErrorRecommendation":
+    case "canceledSummary":
+    case "archivedSummary":
+    case "closedSummary":
     case "completedSummary":
     case "failedSummary":
       return t(key);

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   useAgent,
   usePaseo,
@@ -14,13 +14,15 @@ import { useCompanionPreferences } from "../settings";
 import { captionStyle } from "../ui-kit";
 import { companionMessages, type CompanionTranslate } from "./messages";
 import { asideDisplayTitle, asideHasMessagesKey, isNativeSubagent, isReviewAgent, sideChatSource } from "./model";
+import { quoteAttachmentParams, quoteMarkerPrefix } from "./pending-quotes";
+import { selectionSeq, uniqueQuoteSeq } from "./selection";
 import { stageQuoteToComposer } from "./quote-attachment";
-import { createForkedSideChat, openSideChatInExplorer } from "./pill";
+import { createForkedSideChat, focusComposer, openSideChatInExplorer } from "./pill";
 
 const OVERLAY_ID = "paseo-companion-selection-bar";
 const ASSISTANT_MSG_SELECTOR = '[data-testid="assistant-message"]';
 const CHAT_SCROLL_SELECTOR = '[data-testid="agent-chat-scroll"]';
-const MESSAGE_ROW_SELECTOR = "[data-message-id]";
+const MESSAGE_ROW_SELECTOR = "[data-message-id], [data-seq]";
 
 interface DomRectLike {
   readonly top: number;
@@ -38,7 +40,6 @@ interface DomElementLike {
   style: Record<string, string>;
   dataset?: Record<string, string | undefined>;
   closest(selector: string): DomElementLike | null;
-  contains(node: unknown): boolean;
   appendChild(child: DomElementLike): void;
   remove(): void;
   focus(): void;
@@ -87,18 +88,10 @@ function nearestElement(node: unknown): DomElementLike | null {
   return maybe.parentElement ?? null;
 }
 
-function parseSeqFromMessageId(messageId: string | null): number | null {
-  if (!messageId) return null;
-  const match = /(\d+)$/.exec(messageId.trim());
-  if (!match) return null;
-  const parsed = Number.parseInt(match[1], 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
-}
-
 export function createSelectionCiteFooter(client: PluginClientContext) {
-  return function SelectionCiteFooter({ agentId, theme, layout }: PluginChatFooterItemProps) {
+  return function SelectionCiteFooter({ agentId, host, theme, layout }: PluginChatFooterItemProps) {
     const { t } = useTranslation(companionMessages);
-    const updateBarLabels = useRef<((translate: CompanionTranslate) => void) | null>(null);
+    const updateBar = useRef<((translate: CompanionTranslate) => void) | null>(null);
     const { i18n } = client;
     const preferences = useCompanionPreferences();
     const paseo = usePaseo();
@@ -109,10 +102,13 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
     const [hasMessages, setHasMessages] = useState(false);
 
     const meta = useAgent(agentId, (agent) => {
+      if (agent.hostId !== host.id || agent.ref.hostId !== host.id || agent.ref.id !== agentId) return null;
       const origin = sideChatSource(agent);
       const quoteRaw = agent.metadata[forkQuoteKey];
       return {
         title: origin ? asideDisplayTitle(agent, "") : agent.title?.trim(),
+        ref: agent.ref,
+        hostId: agent.hostId,
         workspaceId: agent.workspaceId,
         sideChatOrigin: origin,
         isSideChat: Boolean(origin),
@@ -132,7 +128,7 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       }
       let cancelled = false;
       void paseo.agents
-        .ref(agentId)
+        .ref(meta.ref)
         .timeline.refetch({ direction: "tail", projection: "projected", limit: 2 })
         .then((res) => {
           if (!cancelled && !res.error) {
@@ -143,16 +139,19 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       return () => {
         cancelled = true;
       };
-    }, [agentId, meta?.isSideChat, meta?.forkQuote, meta?.hasMessagesMeta, meta?.updatedAt, paseo]);
+    }, [meta?.ref, meta?.isSideChat, meta?.forkQuote, meta?.hasMessagesMeta, meta?.updatedAt, paseo]);
 
     const latestMetaRef = useRef(meta);
     latestMetaRef.current = meta;
     const latestThemeRef = useRef(theme);
     latestThemeRef.current = theme;
 
-    const markerId = `paseo-companion-sel-anchor-${agentId}`;
+    const instanceId = useId();
+    const markerId = meta
+      ? quoteMarkerPrefix({ hostId: meta.hostId, workspaceId: meta.workspaceId, agentId }) + instanceId
+      : undefined;
 
-    const hasMeta = Boolean(meta);
+    const workspaceId = meta?.workspaceId;
     const metaIsReviewer = meta?.isReviewer ?? false;
     const metaIsSideChat = meta?.isSideChat ?? false;
     const metaSideChatOrigin = meta?.sideChatOrigin ?? null;
@@ -162,7 +161,8 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       if (layout.platform !== "web" || !preferences.enableCompanion || !preferences.enableSelectionBar) {
         return;
       }
-      if (!hasMeta || metaIsReviewer) return;
+      if (!workspaceId || !markerId || metaIsReviewer) return;
+      const ownMarkerId = markerId;
       const isSide = metaIsSideChat;
       const sideOriginId = metaSideChatOrigin;
 
@@ -172,21 +172,22 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       const translate: CompanionTranslate = (key, ...args) => i18n.t(companionMessages, key, ...args);
 
       let activeBar: DomElementLike | null = null;
-      const localize: Array<(translate: CompanionTranslate) => void> = [];
+      const barUpdates: Array<(translate: CompanionTranslate) => void> = [];
       let noteMode = false;
-      let currentQuote = "";
-      let currentMessageId: string | null = null;
+      let disposed = false;
       let evalTimer: ReturnType<typeof setTimeout> | null = null;
 
       // Only remove THIS instance's own bar so other mounted chat instances (e.g. side chat / retained tabs)
       // never destroy an active overlay on mousedown before its button click event fires.
       function removeOwnBar() {
         noteMode = false;
+        if (evalTimer !== null) clearTimeout(evalTimer);
+        evalTimer = null;
         if (activeBar) {
           activeBar.remove();
           activeBar = null;
-          localize.length = 0;
-          updateBarLabels.current = null;
+          barUpdates.length = 0;
+          updateBar.current = null;
         }
       }
 
@@ -196,54 +197,59 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         if (stale) stale.remove();
       }
 
+      function selectionOwner() {
+        const current = latestMetaRef.current;
+        if (disposed || !current || current.ref.id !== agentId || current.hostId !== host.id ||
+            current.workspaceId !== workspaceId || current.sideChatOrigin !== sideOriginId) return null;
+        return current;
+      }
+
       function addChipToMain(quote: string, note: string) {
-        const currentMeta = latestMetaRef.current;
-        const targetId = isSide && sideOriginId ? sideOriginId : agentId;
+        const currentMeta = selectionOwner();
+        if (!currentMeta) return;
+        const target = {
+          hostId: currentMeta.hostId,
+          workspaceId: currentMeta.workspaceId,
+          agentId: isSide && sideOriginId ? sideOriginId : agentId,
+        };
         const result = stageQuoteToComposer({
-          composers: client.composers,
           i18n,
           translate,
-          targetAgentId: targetId,
-          input: {
+          ...quoteAttachmentParams(client.composers, target, {
             quote,
             note: note || undefined,
-            sourceLabel: isSide ? currentMeta?.title || undefined : undefined,
+            sourceLabel: isSide ? currentMeta.title || undefined : undefined,
             sourceKind: isSide ? "side-chat" : undefined,
-          },
+          }),
         });
         if (result === "empty") return;
         win.getSelection()?.removeAllRanges();
         removeOwnBar();
-        latestToastRef.current.show(
-          translate(isSide ? "queuedInMain" : note ? "queuedNote" : "queuedQuote"),
-          { variant: "success" },
-        );
+        const message = result === "fallback"
+          ? translate(isSide ? "queuedPendingInMain" : "queuedPending", { action: translate("insertQuotes") })
+          : translate(isSide ? "queuedInMain" : note ? "queuedNote" : "queuedQuote");
+        latestToastRef.current.show(message, { variant: result === "fallback" ? "info" : "success" });
       }
 
-      async function askInForkedSideChat(quote: string, messageId: string | null) {
-        const currentMeta = latestMetaRef.current;
+      async function askInForkedSideChat(quote: string, forkSeq: number | null) {
+        const currentMeta = selectionOwner();
         if (!currentMeta) return;
         win.getSelection()?.removeAllRanges();
         removeOwnBar();
 
         try {
           // Resolve exact fork seq if available so side chat forks strictly up to the selected message.
-          let forkSeq = parseSeqFromMessageId(messageId);
           if (forkSeq === null) {
-            const tail = await paseo.agents
-              .ref(agentId)
-              .timeline.refetch({ direction: "tail", projection: "projected", limit: 20 })
-              .catch(() => null);
-            const matched = tail?.entries.findLast(
-              (entry) =>
-                entry.item.type === "assistant_message" &&
-                typeof entry.item.text === "string" &&
-                entry.item.text.includes(quote.slice(0, 28)),
-            );
-            if (matched && typeof matched.seqEnd === "number") {
-              forkSeq = matched.seqEnd;
+            try {
+              const tail = await paseo.agents.ref(currentMeta.ref).timeline.refetch({
+                direction: "tail", projection: "projected", limit: 60,
+              });
+              if (!tail.error) forkSeq = uniqueQuoteSeq(tail.entries, quote);
+            } catch {
+              // No reliable boundary: fork at the latest point without guessing a seq.
             }
           }
+          if (disposed) return;
 
           const aside = await createForkedSideChat({
             paseo,
@@ -254,18 +260,16 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
             forkSeq,
           });
 
-          openSideChatInExplorer(client.workspaceLayout(currentMeta.workspaceId), aside.id);
+          if (disposed) return;
+          openSideChatInExplorer(client.workspaceLayout(currentMeta.workspaceId), aside.id, currentMeta.hostId);
 
           // Plan A: Keep side chat composer completely clean!
           // The selected quote is displayed in the sleek context strip and injected silently via appendSystemPrompt.
-          setTimeout(() => {
-            const [asideComposer] = client.composers({ agentId: aside.id });
-            if (asideComposer) void asideComposer.focus().catch(() => {});
-          }, 120);
+          void focusComposer(client, aside.id);
 
-          latestToastRef.current.show(translate("forked"), { variant: "success" });
+          latestToastRef.current.show(translate(forkSeq === null ? "forkedLatest" : "forked"), { variant: "success" });
         } catch {
-          latestToastRef.current.error(translate("forkFailed"));
+          if (!disposed) latestToastRef.current.error(translate("forkFailed"));
         }
       }
 
@@ -285,8 +289,8 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         btn.style.lineHeight = "1.2";
       }
 
-      function bindLabel(update: (translate: CompanionTranslate) => void) {
-        localize.push(update);
+      function bindBarUpdate(update: (translate: CompanionTranslate) => void) {
+        barUpdates.push(update);
         update(translate);
       }
 
@@ -302,16 +306,13 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         iconWrap.style.flexShrink = "0";
         iconWrap.innerHTML = inlineSvgMarkup(svgIcon, 13);
         const textNode = doc.createElement("span");
-        bindLabel((currentT) => { textNode.textContent = currentT(label); });
+        bindBarUpdate((currentT) => { textNode.textContent = currentT(label); });
         btn.appendChild(iconWrap);
         btn.appendChild(textNode);
       }
 
-      function renderBar(rect: DomRectLike, quote: string, messageId: string | null) {
+      function renderBar(rect: DomRectLike, quote: string, forkSeq: number | null) {
         removeAnyBarBeforeRender();
-        currentQuote = quote;
-        currentMessageId = messageId;
-        const colors = latestThemeRef.current.colors;
 
         const bar = doc.createElement("div");
         bar.id = OVERLAY_ID;
@@ -323,8 +324,11 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         bar.style.gap = "6px";
         bar.style.padding = "5px";
         bar.style.borderRadius = "9px";
-        bar.style.border = `1px solid ${colors.border}`;
-        bar.style.background = colors.surface0;
+        bindBarUpdate(() => {
+          const colors = latestThemeRef.current.colors;
+          bar.style.border = `1px solid ${colors.border}`;
+          bar.style.background = colors.surface0;
+        });
         bar.style.boxShadow = "0 8px 24px rgba(0,0,0,0.18)";
 
         // Position 8px above-right of selection so it never covers the highlighted line.
@@ -345,14 +349,14 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         const citeBtn = doc.createElement("button");
         citeBtn.setAttribute("type", "button");
         setButtonIconLabel(citeBtn, companionIcons.quote, isSide ? "quoteToMain" : "quote");
-        styleButton(citeBtn, true, colors);
+        bindBarUpdate(() => styleButton(citeBtn, true, latestThemeRef.current.colors));
         citeBtn.addEventListener("mousedown", (e) => e.preventDefault());
-        citeBtn.addEventListener("click", () => addChipToMain(currentQuote, ""));
+        citeBtn.addEventListener("click", () => addChipToMain(quote, ""));
 
         const noteBtn = doc.createElement("button");
         noteBtn.setAttribute("type", "button");
         setButtonIconLabel(noteBtn, companionIcons.note, isSide ? "annotateToMain" : "annotate");
-        styleButton(noteBtn, false, colors);
+        bindBarUpdate(() => styleButton(noteBtn, false, latestThemeRef.current.colors));
         noteBtn.addEventListener("mousedown", (e) => e.preventDefault());
         noteBtn.addEventListener("click", () => {
           if (noteMode) return;
@@ -364,14 +368,17 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
 
           const input = doc.createElement("input");
           input.setAttribute("type", "text");
-          bindLabel((currentT) => {
+          bindBarUpdate((currentT) => {
             input.setAttribute("placeholder", currentT("notePlaceholder"));
             input.setAttribute("aria-label", currentT("note"));
           });
           input.style.width = "210px";
-          input.style.border = `1px solid ${colors.border}`;
-          input.style.background = colors.surface1;
-          input.style.color = colors.foreground;
+          bindBarUpdate(() => {
+            const colors = latestThemeRef.current.colors;
+            input.style.border = `1px solid ${colors.border}`;
+            input.style.background = colors.surface1;
+            input.style.color = colors.foreground;
+          });
           input.style.borderRadius = "6px";
           input.style.padding = "5px 8px";
           input.style.fontSize = "12px";
@@ -379,10 +386,10 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
 
           const confirmBtn = doc.createElement("button");
           confirmBtn.setAttribute("type", "button");
-          bindLabel((currentT) => { confirmBtn.textContent = currentT("addNote"); });
-          styleButton(confirmBtn, true, colors);
+          bindBarUpdate((currentT) => { confirmBtn.textContent = currentT("addNote"); });
+          bindBarUpdate(() => styleButton(confirmBtn, true, latestThemeRef.current.colors));
 
-          const submitNote = () => addChipToMain(currentQuote, (input.value ?? "").trim());
+          const submitNote = () => addChipToMain(quote, (input.value ?? "").trim());
           confirmBtn.addEventListener("click", submitNote);
           input.addEventListener("keydown", (event: any) => {
             if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
@@ -404,13 +411,13 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         row.appendChild(citeBtn);
         row.appendChild(noteBtn);
 
-        if (!isSide) {
+        if (!isSide && !latestMetaRef.current?.isSubagent) {
           const asideBtn = doc.createElement("button");
           asideBtn.setAttribute("type", "button");
           setButtonIconLabel(asideBtn, companionIcons.sideChat, "askSideChat");
-          styleButton(asideBtn, false, colors);
+          bindBarUpdate(() => styleButton(asideBtn, false, latestThemeRef.current.colors));
           asideBtn.addEventListener("mousedown", (e) => e.preventDefault());
-          asideBtn.addEventListener("click", () => void askInForkedSideChat(currentQuote, currentMessageId));
+          asideBtn.addEventListener("click", () => void askInForkedSideChat(quote, forkSeq));
           row.appendChild(asideBtn);
         }
 
@@ -418,8 +425,8 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         doc.body.appendChild(bar);
         activeBar = bar;
         positionBar();
-        updateBarLabels.current = (currentT) => {
-          for (const update of localize) update(currentT);
+        updateBar.current = (currentT) => {
+          for (const update of barUpdates) update(currentT);
           positionBar();
         };
       }
@@ -427,12 +434,12 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       function evaluateSelection() {
         if (noteMode) return;
         const selection = win.getSelection();
-        if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+        if (!selection || selection.isCollapsed || selection.rangeCount !== 1) {
           removeOwnBar();
           return;
         }
-        const text = selection.toString().trim();
-        if (text.length < 2) {
+        const text = selection.toString().trimEnd();
+        if (Array.from(text.trim()).length < 2) {
           removeOwnBar();
           return;
         }
@@ -444,26 +451,17 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
           return;
         }
 
-        // Never pop up inside inputs, terminals, diffs, or our own overlay.
-        if (
-          anchorEl.closest(`#${OVERLAY_ID}`) ||
-          anchorEl.closest("textarea, input, [contenteditable='true']")
-        ) {
-          return;
-        }
-
+        const excluded = "#" + OVERLAY_ID + ", textarea, input, [contenteditable='true']";
         const assistantBubble = anchorEl.closest(ASSISTANT_MSG_SELECTOR);
-        const focusBubble = focusEl.closest(ASSISTANT_MSG_SELECTOR);
-        if (!assistantBubble || !focusBubble) {
+        const chatScroll = anchorEl.closest(CHAT_SCROLL_SELECTOR);
+        const marker = doc.getElementById(ownMarkerId);
+        if (
+          anchorEl.closest(excluded) || focusEl.closest(excluded) ||
+          !assistantBubble || assistantBubble !== focusEl.closest(ASSISTANT_MSG_SELECTOR) ||
+          !chatScroll || chatScroll !== focusEl.closest(CHAT_SCROLL_SELECTOR) ||
+          chatScroll !== marker?.closest(CHAT_SCROLL_SELECTOR)
+        ) {
           removeOwnBar();
-          return;
-        }
-
-        // Scope strictly to THIS exact agent's chat scroll container so main chat, side chat,
-        // split panes, and retained background tabs never collide.
-        const markerEl = doc.getElementById(markerId);
-        const chatScroll = assistantBubble.closest(CHAT_SCROLL_SELECTOR);
-        if (!markerEl || !chatScroll || !chatScroll.contains(markerEl)) {
           return;
         }
 
@@ -475,10 +473,11 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
 
         const rowEl = assistantBubble.closest(MESSAGE_ROW_SELECTOR);
         const messageId = rowEl?.getAttribute("data-message-id") ?? null;
-        renderBar(rect, text, messageId);
+        const seqAttr = rowEl?.getAttribute("data-seq") ?? null;
+        renderBar(rect, text, selectionSeq(seqAttr, messageId));
       }
 
-      const onMouseUp = (event: any) => {
+      const scheduleEvaluation = (event: any) => {
         const targetEl = nearestElement(event?.target);
         if (targetEl?.closest(`#${OVERLAY_ID}`)) return;
         if (evalTimer) clearTimeout(evalTimer);
@@ -486,6 +485,10 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
           evalTimer = null;
           evaluateSelection();
         }, 10);
+      };
+
+      const onKeyUp = (event: any) => {
+        if (event.shiftKey && /^Arrow/.test(event.key)) scheduleEvaluation(event);
       };
 
       const onMouseDown = (event: any) => {
@@ -508,18 +511,19 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
         if (activeBar && !noteMode) removeOwnBar();
       };
 
-      doc.addEventListener("mouseup", onMouseUp);
+      doc.addEventListener("mouseup", scheduleEvaluation);
+      doc.addEventListener("selectionchange", scheduleEvaluation);
+      doc.addEventListener("keyup", onKeyUp);
       doc.addEventListener("mousedown", onMouseDown);
       doc.addEventListener("keydown", onKeyDown);
       win.addEventListener("scroll", onScroll, true);
 
       return () => {
-        if (evalTimer) {
-          clearTimeout(evalTimer);
-          evalTimer = null;
-        }
         removeOwnBar();
-        doc.removeEventListener("mouseup", onMouseUp);
+        disposed = true;
+        doc.removeEventListener("mouseup", scheduleEvaluation);
+        doc.removeEventListener("selectionchange", scheduleEvaluation);
+        doc.removeEventListener("keyup", onKeyUp);
         doc.removeEventListener("mousedown", onMouseDown);
         doc.removeEventListener("keydown", onKeyDown);
         win.removeEventListener("scroll", onScroll, true);
@@ -527,7 +531,8 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
     }, [
       agentId,
       i18n,
-      hasMeta,
+      host.id,
+      workspaceId,
       layout.platform,
       markerId,
       metaIsReviewer,
@@ -539,8 +544,8 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
     ]);
 
     useEffect(() => {
-      updateBarLabels.current?.(t);
-    }, [t]);
+      updateBar.current?.(t);
+    }, [t, theme.colors]);
 
     const showQuoteStrip =
       preferences.enableCompanion &&
@@ -549,7 +554,8 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       !dismissedQuote &&
       !hasMessages &&
       !meta.hasMessagesMeta;
-    const showMarker = layout.platform === "web" && preferences.enableCompanion && preferences.enableSelectionBar;
+    // The quote pill also checks this session marker when the selection toolbar is disabled.
+    const showMarker = layout.platform === "web" && preferences.enableCompanion && markerId;
 
     if (!showQuoteStrip && !showMarker) {
       return null;

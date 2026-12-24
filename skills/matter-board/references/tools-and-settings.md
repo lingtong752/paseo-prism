@@ -4,11 +4,24 @@ This reference documents the injected Agent tools, Explorer board interactions, 
 
 ## 1. Injected Agent Tools
 
-Matter Board attaches its tools automatically on interactive session open (`agent.open.before`) when the host capability allows tools. Background helper agents and history opens never receive these tools.
+Matter Board attaches its tools on interactive session open (`agent.open.before`) when host capabilities allow them. Board updates require a verified non-helper target in the caller’s workspace. Side chats, reviewers, background helpers and history opens never receive these tools.
+
+### `matter_spawn_agent`
+
+Prefer this tool for visible L1 and L2 sessions when host orchestration is enabled.
+
+For cross-repository work, pass the target repository’s existing `workspaceId`. If `role` is omitted, a lead or a caller with a real parent session defaults to `worker`. Other callers default to `lead`. For automatic wakeup when a child finishes, call `subscribe_agent({ agentId })` immediately with the returned ID.
+
+- Supply a trimmed `title` (1–60 characters) and a nonblank `prompt`. Optional string `labels` cannot override `matter.role`, `matter.root_agent_id` or `matter.parent_lead_id`.
+- Omit `workspaceId` to use the refreshed caller workspace. An explicit target must exist. A failed caller refresh or workspace check stops creation.
+- Optional `provider`, `model`, `modeId` and `thinkingOptionId` take precedence over role `custom` settings and then live caller values. On provider changes, specify a model or use the new provider's unique selectable default. The tool rejects unsupported explicit or configured modes when the mode list is available.
+- Track `agentId`, `workspaceId`, `role`, `provider`, `model`, `modeId`, `thinkingOptionId` and `modeSource` (`explicit`, `config`, `inherited`, `mapped` or `unmapped`). With `unmapped`, the tool omits the mode, returns `modeId: null` and reports a `modeWarning`. Check the resulting permissions. Verify completion by ID.
+- Different mode names require one unique match with explicit equal `permissionTier` values on both providers. Matching `isUnattended` flags alone cannot establish the tier.
+- Only if the tool is unavailable may L0 and L1 use Paseo MCP `create_agent`. First call `get_agent_status` and pass live `currentModeId` explicitly as `settings.modeId` when inheriting. Across providers, first check `inspect_provider` for a safe same-name or unique same-tier match. Omit and report uncertain modes. Never default to `"auto"`, elevate access implicitly or bypass errors and concurrency caps. Keep `detached: false`, `subscribe: true` and the [role labels](three-tier-protocol.md).
 
 ### `matter_get_config`
 
-Reads the host-scoped orchestration settings configured under **Settings → Plugins → Matter Board**.
+Reads the host-scoped orchestration settings configured under **Settings → Plugins → Prism**.
 
 - **Input**: `{}` (no required parameters)
 - **Output fields**:
@@ -62,7 +75,7 @@ Example — escalating a user decision (also triggers a native Paseo notificatio
 
 ### `matter_clear_attention`
 
-Clears the `"Needs Attention"` highlight on a matter card once the user has answered or the blocker is resolved.
+Clears the `"Needs Attention"` highlight on a matter card once the user has answered or the blocker is resolved. If the report changes during refresh, review the new reminder before retrying.
 
 ```json
 {
@@ -72,27 +85,25 @@ Clears the `"Needs Attention"` highlight on a matter card once the user has answ
 
 ## 2. Explorer Matter Board Features
 
-- **3-Tab Lifecycle View**:
+- **Lifecycle groups in the right-hand board**
   - **Active (`进行中`)**: matters currently running, waiting on user, in review, or errored.
   - **Done (`已完结`)**: matters marked completed by L1 or manually completed from the card.
   - **Archived (`已归档`)**: matters archived via Matter Board or Paseo native archiving.
-- **Global Search & Time Filtering**:
-  - Keyword search across title, stage, summary, and attention reason across all 3 tabs.
-  - Time range presets (`1d`, `7d`, `30d`, custom day count, custom date range, or `all`) anchored to each tab's natural timestamp (`lastActivityAt` for Active, `completedAt` for Done, `archivedAt` for Archived).
+- Search covers all three groups, including titles, summaries, stages and attention reasons. Time presets (`today`, `1d`, `7d`, `30d`, `all`) apply only to the Done group using `completedAt`.
 - **Bidirectional Paseo Native Archive Linkage**:
-  - Archiving a matter from the board archives the L1 session and its descendant L2 sessions in Paseo natively.
-  - Archiving an agent natively in Paseo automatically moves the corresponding matter card into the Archived tab; unarchiving restores it cleanly.
+  - Archiving a matter from the board archives the L1 session and its eligible descendants in the same workspace. Side chats and review helpers are excluded.
+  - Archiving an agent natively in Paseo automatically moves the corresponding matter card into the Archived group. Unarchiving restores the card.
 - **Three Sorting Modes**:
-  - `default`: attention priority (`waiting_user` / `error` first) followed by latest activity.
-  - `created`: ordered by matter creation timestamp.
-  - `manual`: drag-and-drop manual card ordering persisted per workspace.
+  - `default` puts unarchived cards in `waiting_user`, `error`, `review`, `working`, `done` order. Within each group the newest status change comes first (completion time for done cards). Archived cards follow by descending archive time. Ties use newest creation time, then ascending agent ID.
+  - `created` sorts all cards by descending creation time, then ascending agent ID.
+  - `manual` puts explicitly ordered cards first in workspace order and applies the default comparator to remaining cards.
 - **Quick Intervention**:
   - Send queued follow-up messages directly from a matter card (`activeTurnBehavior: "queue"` with compatibility fallback).
-  - Expand folded L2+ subagents on demand to inspect individual status or jump to their tab.
+  - Expand L2+ subagents to inspect their status. For a linked child in another workspace, open its session there to approve or intervene.
 
 ## 3. Native Settings Screen & Skill Sync
 
-Open **Settings → Plugins → Matter Board** in Paseo to configure:
+Open **Settings → Plugins → Prism** in Paseo to configure:
 
 1. **L1 & L2 Role Agent Configuration**:
    - Choose `Inherit from caller` or `Custom` independently for L1 leads and L2 workers.
@@ -100,12 +111,12 @@ Open **Settings → Plugins → Matter Board** in Paseo to configure:
 2. **L2 Concurrency Cap (`maxL2Concurrency`)**:
    - Set `0` for unlimited parallel L2 workers or a positive integer (`1–50`) to cap concurrent L2 execution per L1 lead.
 3. **Bundled Agent Skill Management**:
-   - Inspect installation status (`missing`, `current`, `outdated`, `foreign`) across standard local agent skill directories (e.g., `~/.agents/skills/matter-board`, `~/.claude/skills/matter-board`, `~/.codex/skills/matter-board`).
-   - Install or update the bundled `skills/matter-board` package in one click while safely skipping externally managed (`foreign`) directories.
+   - Inspect installation status (`missing`, `current`, `outdated`, `foreign`) across standard local agent skill directories (e.g., `~/.agents/skills/matter-board`, `~/.claude/skills/matter-board`, `~/.gemini/config/skills/matter-board`).
+   - Install or update the bundled `skills/matter-board` package in one click while safely skipping externally managed or locally modified (`foreign`) directories. Startup only refreshes unmodified owned copies and never installs missing copies.
    - Preview the bundled `SKILL.md` markdown directly inside the settings screen.
 
 ## 4. Local Data & Privacy
 
-- Workspace board state, matter metadata, sort order, and view preferences are stored locally at `~/.paseo/plugin-data/matter-board/state.json` (respecting `PASEO_HOME`).
+- Workspace board state, matter metadata, sort order, and view preferences are stored locally at `~/.paseo/plugin-data/paseo-prism/matter-board-state.json` (respecting `PASEO_HOME`).
 - Orchestration settings (`matter-orchestration`) are stored in Paseo's host-scoped plugin settings store.
 - No telemetry or matter data is transmitted to any external service.

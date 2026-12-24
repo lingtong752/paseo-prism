@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   useAgent,
   useAgents,
@@ -25,22 +25,23 @@ import { statusMessages } from "../status/messages";
 import { classifyAgentLiveStatus, formatSideChatPillPresentation } from "../status/model";
 import { StatusComposerPill } from "../status/status-pill";
 import {
+  explorerAgentId,
   isSideChatUnread,
   markSideChatViewed,
-  observeSideChatStatus,
+  useSideChatObservations,
   useSideChatUnreadVersion,
 } from "../status/unread-tracker";
 import { type Theme } from "../ui-kit";
 import { companionMessages, formatRelativeTime } from "./messages";
 import {
+  archiveEmptySideChats,
+  canLaunchSideChat,
   asideDisplayTitle,
   asideHasMessagesKey,
   asideTitleKey,
   deriveAdaptiveAsideTitle,
   extractAssistantReplies,
   isGenericAsideTitle,
-  isNativeSubagent,
-  isReviewAgent,
   normalizeProviderModel,
   planSideChatCloseAndReturn,
   relatedGroup,
@@ -50,7 +51,22 @@ import {
   truncateCodePoints,
   workerState,
 } from "./model";
+import { quoteAttachmentParams, quoteTargetKey } from "./pending-quotes";
 import { stageQuoteToComposer } from "./quote-attachment";
+
+export { canLaunchSideChat } from "./model";
+
+const REPLY_WINDOW = 20;
+
+// Paseo focus() opens the tab if necessary and resolves once the input is ready.
+// No timer should outlive a closed popover or steal focus from a later tab.
+export async function focusComposer(client: PluginClientContext, agentId: string) {
+  try {
+    await client.composers({ agentId })[0]?.focus();
+  } catch {
+    // A missing/locked composer must not turn a successful navigation into an error.
+  }
+}
 
 export function useRelatedAgents(hostId: string, parentId: string) {
   return useAgents({
@@ -64,8 +80,8 @@ export function useRelatedAgents(hostId: string, parentId: string) {
  * Open a side chat directly as Paseo's native `paseo/agent` tab inside the right Explorer.
  * No list page, no empty card, no custom wrapper header.
  */
-export function openSideChatInExplorer(layout: PluginWorkspaceLayout, asideId: string) {
-  markSideChatViewed(asideId);
+export function openSideChatInExplorer(layout: PluginWorkspaceLayout, asideId: string, hostId: string) {
+  markSideChatViewed(hostId, asideId);
   layout.open(
     { panelId: "paseo/agent", params: { agentId: asideId } },
     { placement: { type: "explorer" }, intent: "reveal" },
@@ -85,7 +101,7 @@ export async function createForkedSideChat(input: {
   const { paseo, workspaceId, parentAgentId, quote, forkSeq, titleHint, i18n } = input;
   const parentRef = await paseo.agents.ref(parentAgentId).refresh();
   const parentAgent = parentRef?.agent;
-  if (!parentAgent || parentAgent.archivedAt || parentAgent.status === "closed") {
+  if (!canLaunchSideChat(parentAgent)) {
     throw new Error(i18n?.t(companionMessages, "parentUnavailable") ?? companionMessages.resources.en.parentUnavailable);
   }
 
@@ -110,8 +126,8 @@ export async function createForkedSideChat(input: {
       [sourceKey]: parentAgentId,
       ...(i18n ? { [sideChatLocaleKey]: /^zh(?:-|$)/i.test(i18n.locale) ? "zh-CN" : "en" } : {}),
       ...(semanticTitle ? { [asideTitleKey]: semanticTitle } : {}),
-      ...(trimmedQuote ? { [forkQuoteKey]: trimmedQuote.slice(0, 1200) } : {}),
-      ...(typeof forkSeq === "number" && Number.isFinite(forkSeq) ? { [forkSeqKey]: forkSeq } : {}),
+      ...(trimmedQuote ? { [forkQuoteKey]: Array.from(trimmedQuote).slice(0, 1200).join("") } : {}),
+      ...(typeof forkSeq === "number" && Number.isSafeInteger(forkSeq) && forkSeq >= 0 ? { [forkSeqKey]: forkSeq } : {}),
     },
   });
 }
@@ -172,7 +188,7 @@ function SideChatPopoverRow({
 
   const row = useAgent(reference, (agent) => {
     const state = workerState(agent);
-    const liveStatus = classifyAgentLiveStatus(agent, isSideChatUnread(agent.id));
+    const liveStatus = classifyAgentLiveStatus(agent, isSideChatUnread(reference.hostId, agent.id));
     const quoteRaw = agent.metadata[forkQuoteKey];
     const hasMessagesFlag = agent.metadata[asideHasMessagesKey] === true;
     const customTitleRaw = agent.metadata[asideTitleKey];
@@ -205,11 +221,15 @@ function SideChatPopoverRow({
       .ref(reference.id)
       .timeline.refetch({ direction: "tail", projection: "projected", limit: 20 })
       .then((res) => {
-        if (cancelled || res.error) return;
-        const isEmpty = res.entries.length === 0;
+        if (cancelled) return;
+        if (res.error) {
+          onReportEmpty(reference.id, false);
+          return;
+        }
+        const isEmpty = !row.hasMessagesFlag && !res.hasOlder && res.entries.length === 0;
         setDetectedEmpty(isEmpty);
         onReportEmpty(reference.id, isEmpty);
-        if (isEmpty) return;
+        if (res.entries.length === 0) return;
 
         const patch: Record<string, string | boolean> = {};
         if (!row.hasMessagesFlag) {
@@ -233,7 +253,9 @@ function SideChatPopoverRow({
           void paseo.agents.ref(reference.id).setMetadata(patch).catch(() => {});
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) onReportEmpty(reference.id, false);
+      });
 
     return () => {
       cancelled = true;
@@ -423,16 +445,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
     const online = useHosts().some((entry) => entry.serverId === host.id && entry.status === "online");
 
     // Identify strictly the ONE side chat currently active & visible in the right Explorer.
-    const activeExplorerAgentId = useWorkspaceLayout(workspaceId, (state) => {
-      if (!state.explorer.visible) return null;
-      const explorerPane = state.panes.find((p) => p.kind === "explorer");
-      if (!explorerPane?.activeTabId) return null;
-      const activeTab = state.tabs.find((t) => t.id === explorerPane.activeTabId);
-      if (activeTab?.panelId === "paseo/agent" && typeof activeTab.params.agentId === "string") {
-        return activeTab.params.agentId;
-      }
-      return null;
-    });
+    const activeExplorerAgentId = useWorkspaceLayout(workspaceId, explorerAgentId);
 
     const [busy, setBusy] = useState(false);
     const [emptyMap, setEmptyMap] = useState<Record<string, boolean>>({});
@@ -457,11 +470,8 @@ export function createSideChatComposerPill(client: PluginClientContext) {
           parentAgentId: agentId,
         });
         close();
-        openSideChatInExplorer(client.workspaceLayout(workspaceId), aside.id);
-        setTimeout(() => {
-          const [composer] = client.composers({ agentId: aside.id });
-          if (composer) void composer.focus().catch(() => {});
-        }, 120);
+        openSideChatInExplorer(client.workspaceLayout(workspaceId), aside.id, host.id);
+        void focusComposer(client, aside.id);
       } catch (error) {
         toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "createFailed"));
       } finally {
@@ -474,8 +484,8 @@ export function createSideChatComposerPill(client: PluginClientContext) {
       setBusy(true);
       try {
         const wsLayout = client.workspaceLayout(workspaceId);
-        closeOpenSideChatTabs(wsLayout, asideId);
         await paseo.agents.ref(asideId).archive();
+        closeOpenSideChatTabs(wsLayout, asideId);
         if (asideItems.length <= 1) close();
         toast.show(i18n.t(companionMessages, "archived", { title: title || i18n.t(companionMessages, "newSideChat") }), {
           variant: "info",
@@ -492,16 +502,15 @@ export function createSideChatComposerPill(client: PluginClientContext) {
       setBusy(true);
       try {
         const wsLayout = client.workspaceLayout(workspaceId);
-        let removed = 0;
-        for (const id of emptyIds) {
-          closeOpenSideChatTabs(wsLayout, id);
-          await paseo.agents.ref(id).archive().catch(() => {});
-          removed += 1;
+        const { archived, skipped, failed } = await archiveEmptySideChats(paseo, agentId, emptyIds);
+        for (const id of skipped) handleReportEmpty(id, false);
+        if (archived.length) {
+          toast.show(t("archivedEmpty", { count: archived.length }), { variant: "info" });
         }
-        if (removed > 0) {
-          toast.show(i18n.t(companionMessages, "archivedEmpty", { count: removed }), { variant: "info" });
-          if (removed >= asideItems.length) close();
-        }
+        if (failed.length) toast.error(t("archiveEmptyFailed", { count: failed.length }));
+        if (skipped.length) toast.show(t("archiveEmptySkipped", { count: skipped.length }), { variant: "info" });
+        for (const id of archived) closeOpenSideChatTabs(wsLayout, id);
+        if (archived.length === asideItems.length) close();
       } finally {
         setBusy(false);
       }
@@ -596,7 +605,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
               onReportEmpty={handleReportEmpty}
               onSelect={() => {
                 close();
-                openSideChatInExplorer(client.workspaceLayout(workspaceId), reference.id);
+                openSideChatInExplorer(client.workspaceLayout(workspaceId), reference.id, reference.hostId);
               }}
               onArchive={(title) => void handleArchive(reference.id, title)}
             />
@@ -634,23 +643,10 @@ export function createSideChatComposerPill(client: PluginClientContext) {
     const paseo = usePaseo();
     const toast = useToast();
     const online = useHosts().some((entry) => entry.serverId === host.id && entry.status === "online");
-    const role = useAgent(agentId, (agent) => ({
-      isSideChat: Boolean(sideChatSource(agent)),
-      isReviewer: isReviewAgent(agent),
-      isSubagent: isNativeSubagent(agent),
-    }));
+    const canLaunch = useAgent(agentId, canLaunchSideChat);
     const groups = useRelatedAgents(host.id, agentId);
-    const unreadVersion = useSideChatUnreadVersion();
-    const activeExplorerAgentId = useWorkspaceLayout(workspaceId, (state) => {
-      if (!state.explorer.visible) return null;
-      const explorerPane = state.panes.find((p) => p.kind === "explorer");
-      if (!explorerPane?.activeTabId) return null;
-      const activeTab = state.tabs.find((t) => t.id === explorerPane.activeTabId);
-      if (activeTab?.panelId === "paseo/agent" && typeof activeTab.params.agentId === "string") {
-        return activeTab.params.agentId;
-      }
-      return null;
-    });
+    useSideChatUnreadVersion();
+    const activeExplorerAgentId = useWorkspaceLayout(workspaceId, explorerAgentId);
     const statusGroups = useAgents({
       hosts: [host.id],
       where: (candidate) =>
@@ -658,25 +654,16 @@ export function createSideChatComposerPill(client: PluginClientContext) {
         candidate.parentAgent?.hostId === host.id &&
         candidate.parentAgent.id === agentId &&
         sideChatSource(candidate) === agentId,
-      groupBy: (candidate) => classifyAgentLiveStatus(candidate, isSideChatUnread(candidate.id)),
+      groupBy: (candidate) => classifyAgentLiveStatus(candidate, isSideChatUnread(candidate.hostId, candidate.id)),
     });
-    const runningRefs = statusGroups.find((g) => g.key === "running")?.items ?? [];
-    const idleRefs = statusGroups.find((g) => g.key === "idle")?.items ?? [];
-    const unreadRefs = statusGroups.find((g) => g.key === "unread")?.items ?? [];
+    const observations = useMemo(() => statusGroups.map(({ key, items }) => ({
+      status: key,
+      items,
+    })), [statusGroups]);
+    useSideChatObservations(
+      observations, host.id, activeExplorerAgentId, true, JSON.stringify([host.id, workspaceId, agentId]),
+    );
 
-    useEffect(() => {
-      for (const ref of runningRefs) {
-        observeSideChatStatus(ref.id, "running", ref.id === activeExplorerAgentId);
-      }
-      for (const ref of idleRefs) {
-        observeSideChatStatus(ref.id, "idle", ref.id === activeExplorerAgentId);
-      }
-      for (const ref of unreadRefs) {
-        observeSideChatStatus(ref.id, "idle", ref.id === activeExplorerAgentId);
-      }
-    }, [runningRefs, idleRefs, unreadRefs, activeExplorerAgentId]);
-
-    void unreadVersion;
     const [creating, setCreating] = useState(false);
 
     const asideItems = groups.find((group) => group.key === "aside")?.items ?? [];
@@ -692,7 +679,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
     const pillLabel = creating ? t("creatingSideChat") : presentation.label;
     const pillStatus = creating ? "running" : presentation.tone;
 
-    if (!preferences.enableCompanion || !role || role.isSideChat || role.isReviewer || role.isSubagent) {
+    if (!preferences.enableCompanion || !canLaunch) {
       return null;
     }
 
@@ -714,11 +701,8 @@ export function createSideChatComposerPill(client: PluginClientContext) {
           workspaceId,
           parentAgentId: agentId,
         });
-        openSideChatInExplorer(client.workspaceLayout(workspaceId), aside.id);
-        setTimeout(() => {
-          const [composer] = client.composers({ agentId: aside.id });
-          if (composer) void composer.focus().catch(() => {});
-        }, 120);
+        openSideChatInExplorer(client.workspaceLayout(workspaceId), aside.id, host.id);
+        void focusComposer(client, aside.id);
       } catch (error) {
         toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "createFailed"));
       } finally {
@@ -735,7 +719,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
         platform={layout.platform}
         theme={theme}
         lenPct={52}
-        durSec={2.5}
+        durSec={2.8}
         effectMode={displayPrefs.runningEffect}
         testID="plugin-composer-pill-paseo-companion-open-companion"
         onPress={() => void handlePress()}
@@ -805,38 +789,39 @@ export function closeSideChatAndReturnToMain(input: {
     );
   }
 
-  setTimeout(() => {
-    const [mainComposer] = client.composers({ agentId: parentAgentId });
-    if (mainComposer) {
-      void mainComposer.focus().catch(() => {});
-    }
-  }, 60);
+  void focusComposer(client, parentAgentId);
 }
 
 export function createSideChatBringBackPill(client: PluginClientContext) {
-  return function SideChatBringBackPill({ agentId, workspaceId, theme, layout }: PluginComposerPillItemProps) {
+  return function SideChatBringBackPill({ agentId, workspaceId, host, theme, layout }: PluginComposerPillItemProps) {
     const { t } = useTranslation(companionMessages);
     const { i18n } = client;
     const preferences = useCompanionPreferences();
     const paseo = usePaseo();
     const toast = useToast();
-    const info = useAgent(agentId, (agent) => ({
-      originId: sideChatSource(agent),
-      title: asideDisplayTitle(agent, ""),
-      updatedAt: agent.updatedAt,
-      status: agent.status,
-    }));
+    const info = useAgent(agentId, (agent) => {
+      if (agent.hostId !== host.id || agent.workspaceId !== workspaceId ||
+          agent.ref.hostId !== host.id || agent.ref.id !== agentId) return null;
+      return {
+        ref: agent.ref,
+        originId: sideChatSource(agent),
+        title: asideDisplayTitle(agent, ""),
+        updatedAt: agent.updatedAt,
+        status: agent.status,
+      };
+    });
     const [hasReply, setHasReply] = useState(false);
     const busyRef = useRef(false);
     const latestOriginRef = useRef<string | null>(info?.originId ?? null);
     latestOriginRef.current = info?.originId ?? null;
 
     useEffect(() => {
-      if (!workspaceId) return;
+      if (!workspaceId || !preferences.enableCompanion || !info?.originId) return;
       return attachExplorerLinkRedirector(client.workspaceLayout(workspaceId));
-    }, [workspaceId]);
+    }, [workspaceId, preferences.enableCompanion, info?.originId]);
 
-    const parentPillAnchorId = `paseo-companion-parent-pill-anchor-${agentId}`;
+    const sessionKey = quoteTargetKey({ hostId: host.id, workspaceId, agentId });
+    const parentPillAnchorId = `paseo-companion-parent-pill-anchor-${encodeURIComponent(sessionKey)}-${useId()}`;
 
     // Upgrade Paseo's native "back to parent" composer pill inside side chats:
     // clicking it closes the current side-chat tab, collapses the Explorer sidebar,
@@ -918,14 +903,14 @@ export function createSideChatBringBackPill(client: PluginClientContext) {
     }, [agentId, info?.originId, layout.platform, parentPillAnchorId, preferences.enableCompanion, i18n, t, toast, workspaceId]);
 
     useEffect(() => {
-      if (!info?.originId) {
+      if (!preferences.enableCompanion || !info?.originId) {
         setHasReply(false);
         return;
       }
       let cancelled = false;
       void paseo.agents
-        .ref(agentId)
-        .timeline.refetch({ direction: "tail", projection: "projected", limit: 12 })
+        .ref(info.ref)
+        .timeline.refetch({ direction: "tail", projection: "projected", limit: REPLY_WINDOW })
         .then((res) => {
           if (cancelled || res.error) return;
           setHasReply(extractAssistantReplies(res.entries).length > 0);
@@ -934,7 +919,7 @@ export function createSideChatBringBackPill(client: PluginClientContext) {
       return () => {
         cancelled = true;
       };
-    }, [agentId, info?.originId, info?.updatedAt, info?.status, paseo]);
+    }, [info?.ref, preferences.enableCompanion, info?.originId, info?.updatedAt, info?.status, paseo]);
 
     if (!preferences.enableCompanion || !info?.originId) {
       return null;
@@ -945,23 +930,21 @@ export function createSideChatBringBackPill(client: PluginClientContext) {
       busyRef.current = true;
       try {
         const timeline = await paseo.agents
-          .ref(agentId)
-          .timeline.refetch({ direction: "tail", projection: "projected", limit: 20 });
+          .ref(info.ref)
+          .timeline.refetch({ direction: "tail", projection: "projected", limit: REPLY_WINDOW });
         if (timeline.error) throw new Error(i18n.t(companionMessages, "readFailed"));
         const [latest] = extractAssistantReplies(timeline.entries);
         if (!latest) throw new Error(i18n.t(companionMessages, "noReply"));
         const staged = stageQuoteToComposer({
-          composers: client.composers,
           i18n,
-          targetAgentId: info.originId,
-          input: {
+          ...quoteAttachmentParams(client.composers, { hostId: host.id, workspaceId, agentId: info.originId }, {
             quote: latest.text,
             sourceLabel: info.title || undefined,
             sourceKind: "side-chat",
-          },
+          }),
         });
         if (staged === "empty") throw new Error(i18n.t(companionMessages, "noContent"));
-        toast.show(i18n.t(companionMessages, "broughtBack"), { variant: "success" });
+        toast.show(i18n.t(companionMessages, staged === "attached" ? "broughtBack" : "broughtBackPending"), { variant: "success" });
       } catch (error) {
         toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "bringBackFailed"));
       } finally {

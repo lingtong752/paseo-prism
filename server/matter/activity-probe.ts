@@ -1,3 +1,5 @@
+import { completionDigest } from "../../shared/matter-summary.ts";
+import { isAgentRunning } from "./board-engine.ts";
 import type { PaseoAgent, PaseoApi } from "../paseo-types.ts";
 import type { MatterGeneratedMessage } from "../../shared/matter-contracts";
 
@@ -7,6 +9,7 @@ export interface LiveActivity {
 }
 
 export interface ProbedActivity {
+  readonly turnId: string | null;
   readonly activity: LiveActivity | null;
   readonly fetchedAt: number;
 }
@@ -68,10 +71,14 @@ function summarizeToolCall(item: Record<string, unknown>): LiveActivity {
  * into a concise T3-style 1-line live activity string (tool command or latest reply line).
  */
 export function extractLiveActivityFromEntries(
-  entries: readonly { item?: Record<string, unknown> }[],
+  entries: readonly { turnId?: string | null; item?: object }[],
+  turnId?: string | null,
 ): LiveActivity | null {
+  if (turnId === null) return null;
+  const expected = turnId ?? entries.at(-1)?.turnId;
   for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const item = entries[i]?.item;
+    const item = entries[i]?.item as Record<string, unknown> | undefined;
+    if (item?.type === "user_message" || entries[i]?.turnId !== expected) break;
     if (!item || typeof item !== "object") continue;
     const type = item.type;
     if (type === "tool_call") {
@@ -85,45 +92,21 @@ export function extractLiveActivityFromEntries(
   return null;
 }
 
-function cleanMarkdownInline(raw: string): string {
-  return raw
-    .replace(/^#+\s*/, "")
-    .replace(/^>\s*/, "")
-    .replace(/^(?:[-*+]|\d+\.)\s+/, "")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/(\*\*|__)(.*?)\1/g, "$2")
-    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,，。；;!?！？]|$)/g, "$1$2")
-    .replace(/[:：]\s*$/, "")
-    .trim();
-}
-
-/**
- * Pure extractor: pulls a concise conclusion summary & expandable excerpt from a subagent's
- * final assistant message for the parent chat's inline completion card.
- */
+// Read only the final reply in this turn. The legacy excerpt field carries
+// the same concise text so older clients also avoid rendering raw Markdown.
 export function extractCompletionConclusion(
-  entries: readonly { item?: Record<string, unknown> }[],
+  entries: readonly { turnId?: string | null; item?: object }[],
+  turnId?: string | null,
 ): { headline: string; excerpt: string } | null {
+  if (turnId === null) return null;
+  const expected = turnId ?? entries.at(-1)?.turnId;
   for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const item = entries[i]?.item;
+    const item = entries[i]?.item as Record<string, unknown> | undefined;
+    if (item?.type === "user_message" || entries[i]?.turnId !== expected) break;
     if (!item || typeof item !== "object") continue;
     if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
-      const raw = item.text.trim();
-      const meaningfulLines = raw
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0 && !l.startsWith("```"))
-        .map(cleanMarkdownInline)
-        .filter((l) => l.length > 0);
-      const joinedHeadline =
-        meaningfulLines.length >= 2 && meaningfulLines[0].length <= 12
-          ? `${meaningfulLines[0]}: ${meaningfulLines[1]}`
-          : meaningfulLines[0] ?? cleanMarkdownInline(raw);
-      const headline = collapseLine(joinedHeadline, 120).replace(/[:：]\s*$/, "").trim();
-      const chars = Array.from(raw);
-      const excerpt = chars.length <= 520 ? raw : `${chars.slice(0, 519).join("")}…`;
-      if (headline) return { headline, excerpt };
+      const headline = completionDigest(item.text);
+      return headline ? { headline, excerpt: headline } : null;
     }
   }
   return null;
@@ -135,6 +118,7 @@ export function extractCompletionConclusion(
  */
 export class RunningActivityProbe {
   private readonly cacheByWorkspace = new Map<string, Map<string, ProbedActivity>>();
+  private readonly inFlight = new Map<string, Promise<ProbedActivity>>();
 
   dropWorkspace(workspaceId: string): void {
     this.cacheByWorkspace.delete(workspaceId);
@@ -144,58 +128,52 @@ export class RunningActivityProbe {
     paseo: PaseoApi,
     workspaceId: string,
     agents: readonly PaseoAgent[],
-    nowMs = Date.now(),
+    nowMs?: number,
   ): Promise<ReadonlyMap<string, LiveActivity>> {
-    const running = agents.filter((a) => a.status === "running" || a.status === "initializing");
-    const activeIds = new Set(running.map((a) => a.id));
-
-    let cache = this.cacheByWorkspace.get(workspaceId);
-    if (!cache) {
-      if (running.length === 0) {
-        return new Map();
-      }
-      cache = new Map<string, ProbedActivity>();
-      this.cacheByWorkspace.set(workspaceId, cache);
-    }
-
-    // Prune cache entries for agents no longer running in this workspace only.
-    for (const key of cache.keys()) {
-      if (!activeIds.has(key)) cache.delete(key);
-    }
-    if (running.length === 0) {
-      this.cacheByWorkspace.delete(workspaceId);
+    const running = agents.filter(isAgentRunning);
+    const keyOf = (a: PaseoAgent) => JSON.stringify([workspaceId, a.id, a.activeTurn?.turnId ?? null]);
+    const active = new Set(running.map(keyOf));
+    const cache = this.cacheByWorkspace.get(workspaceId) ?? new Map<string, ProbedActivity>();
+    for (const key of cache.keys()) if (!active.has(key)) cache.delete(key);
+    if (!running.length) {
+      this.dropWorkspace(workspaceId);
       return new Map();
     }
-
-    const toFetch = running.filter((a) => {
-      const cached = cache.get(a.id);
-      return !cached || nowMs - cached.fetchedAt >= PROBE_TTL_MS;
-    });
-
-    // Bounded concurrency so large workspaces never flood the daemon.
-    for (let i = 0; i < toFetch.length; i += MAX_CONCURRENT_PROBES) {
-      const batch = toFetch.slice(i, i + MAX_CONCURRENT_PROBES);
-      await Promise.all(
-        batch.map(async (agent) => {
-          try {
-            const res = await paseo.agents.ref(agent.id).timeline.refetch({
-              direction: "tail",
-              projection: "projected",
-              limit: 4,
-            });
-            const activity = res.error ? null : extractLiveActivityFromEntries(res.entries as any);
-            cache.set(agent.id, { activity, fetchedAt: nowMs });
-          } catch {
-            cache.set(agent.id, { activity: null, fetchedAt: nowMs });
-          }
-        }),
-      );
-    }
+    this.cacheByWorkspace.set(workspaceId, cache);
 
     const out = new Map<string, LiveActivity>();
-    for (const agent of running) {
-      const activity = cache.get(agent.id)?.activity;
-      if (activity) out.set(agent.id, activity);
+    const probe = async (agent: PaseoAgent) => {
+      const turnId = agent.activeTurn?.turnId ?? null;
+      const key = keyOf(agent);
+      const prior = cache.get(key);
+      if (prior && (nowMs ?? Date.now()) - prior.fetchedAt < PROBE_TTL_MS) {
+        if (prior.activity) out.set(agent.id, prior.activity);
+        return;
+      }
+      // An older turn may still be settling while callers switch between snapshots.
+      let pending = this.inFlight.get(key);
+      if (!pending) {
+        pending = Promise.resolve().then(async () => {
+          let activity: LiveActivity | null = null;
+          try {
+            const res = await paseo.agents.ref(agent.id).timeline.refetch({
+              direction: "tail", projection: "projected", limit: 4,
+            });
+            if (!res.error) activity = extractLiveActivityFromEntries(res.entries, turnId);
+          } catch {
+            // Cache a short negative result on failure too.
+          }
+          const result = { turnId, activity, fetchedAt: nowMs ?? Date.now() };
+          cache.set(key, result);
+          return result;
+        }).finally(() => this.inFlight.delete(key));
+        this.inFlight.set(key, pending);
+      }
+      const result = await pending;
+      if (result.activity) out.set(agent.id, result.activity);
+    };
+    for (let i = 0; i < running.length; i += MAX_CONCURRENT_PROBES) {
+      await Promise.all(running.slice(i, i + MAX_CONCURRENT_PROBES).map(probe));
     }
     return out;
   }

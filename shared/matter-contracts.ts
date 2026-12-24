@@ -52,6 +52,7 @@ export type MatterGeneratedMessage = z.infer<typeof matterGeneratedMessageSchema
 const generatedMessage = matterGeneratedMessageSchema.optional();
 
 export const matterAttentionItemSchema = z.object({
+  workspaceId: z.string().optional(),
   source: attentionSourceSchema,
   agentId: z.string(),
   agentTitle: z.string(),
@@ -68,7 +69,17 @@ export const matterAttentionItemSchema = z.object({
 });
 export type MatterAttentionItem = z.infer<typeof matterAttentionItemSchema>;
 
+// Optional for snapshots from hosts running an earlier Prism version.
+const turnFields = {
+  turnId: z.string().nullable().optional(),
+  turnStartedAt: z.string().nullable().optional(),
+  turnEndedAt: z.string().nullable().optional(),
+  turnOutcome: z.enum(["completed", "failed", "canceled"]).nullable().optional(),
+  turnBatchId: z.string().nullable().optional(),
+};
+
 export const matterSubagentItemSchema = z.object({
+  workspaceId: z.string().optional(),
   agentId: z.string(),
   parentAgentId: z.string().nullable(),
   depth: z.number().int().min(1),
@@ -81,6 +92,8 @@ export const matterSubagentItemSchema = z.object({
   archived: z.boolean(),
   provider: z.string(),
   model: z.string().nullable(),
+  modeId: z.string().nullable().optional(),
+  ...turnFields,
 });
 export type MatterSubagentItem = z.infer<typeof matterSubagentItemSchema>;
 
@@ -94,6 +107,8 @@ export const matterCardSchema = z.object({
   titleMessage: generatedMessage,
   status: matterCardStatusSchema,
   reportedStatus: matterReportStatusSchema.nullable(),
+  // Opaque version of the turn, report and visible alerts, independent of board ordering.
+  resolutionToken: z.string().optional(),
   stage: z.string().nullable(),
   summary: z.string().nullable(),
   summaryMessage: generatedMessage,
@@ -114,8 +129,11 @@ export const matterCardSchema = z.object({
   archived: z.boolean(),
   paseoArchived: z.boolean().default(false),
   hidden: z.boolean(),
+  hasLiveError: z.boolean().optional(),
   hasRunningDescendant: z.boolean(),
   subagents: z.array(matterSubagentItemSchema),
+  batchMembers: z.array(matterSubagentItemSchema).optional(),
+  ...turnFields,
 });
 export type MatterCard = z.infer<typeof matterCardSchema>;
 
@@ -248,13 +266,21 @@ export const boardSendMessageRpc = defineRpc({
   }),
 });
 
+const boardResolutionInputSchema = z.object({
+  workspaceId: z.string().min(1),
+  agentId: z.string().min(1),
+  expectedResolutionToken: z.string().min(1).optional(),
+});
+export type BoardResolutionInput = z.infer<typeof boardResolutionInputSchema>;
+const boardResolutionResultSchema = z.union([
+  workspaceBoardSnapshotSchema,
+  z.object({ issue: z.literal("stale") }),
+]);
+
 export const boardClearAttentionRpc = defineRpc({
   name: "matter.board.clear-attention",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    agentId: z.string().min(1),
-  }),
-  output: workspaceBoardSnapshotSchema,
+  input: boardResolutionInputSchema,
+  output: boardResolutionResultSchema,
 });
 
 export const boardToggleMatterHiddenRpc = defineRpc({
@@ -277,11 +303,8 @@ export const boardRestoreAllHiddenRpc = defineRpc({
 
 export const boardCompleteMatterRpc = defineRpc({
   name: "matter.board.complete-matter",
-  input: z.object({
-    workspaceId: z.string().min(1),
-    agentId: z.string().min(1),
-  }),
-  output: workspaceBoardSnapshotSchema,
+  input: boardResolutionInputSchema,
+  output: boardResolutionResultSchema,
 });
 
 const matterActionFailureSchema = z.object({

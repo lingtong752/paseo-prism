@@ -1,6 +1,8 @@
 import type { PluginAgentCommandContext, PluginClientContext } from "@getpaseo/plugin/client";
+import { z } from "zod";
 import { citeAttachmentSource } from "./client/companion/messages";
 import {
+  canLaunchSideChat,
   createForkedSideChat,
   createSideChatBringBackPill,
   createSideChatComposerPill,
@@ -17,12 +19,10 @@ import { createMatterBoardComposerPill } from "./client/matter/pill";
 import { createMatterSubagentTreeFooter } from "./client/matter/subagent-tree";
 import { prismMessages } from "./client/messages";
 import { installComposerPillHarmony } from "./client/pill-harmony";
-import { createInlineReviewCard } from "./client/review/card";
-import { AiReviewComposerPill } from "./client/review/pill";
-import { runInlineReview } from "./client/review/store";
 import {
   CompanionSettingsScreen,
   getLatestCompanionPreferences,
+  preferenceMessageKey,
   useCompanionPreferences,
 } from "./client/settings";
 import { cleanupCometStylesOnWeb } from "./client/status/comet-border";
@@ -31,18 +31,15 @@ import { cleanupStatusPillStylesOnWeb } from "./client/status/status-pill";
 import { CompanionWorkspaceStatusBadge } from "./client/status/workspace-badge";
 import { createVisualDemo, VisualReplyCard } from "./client/visual/card";
 import {
-  publishReviewCardRpc,
+  legacyReviewResultKind,
+  legacyReviewResultVersion,
   publishVisualRpc,
   quotedUserMessageKind,
   quotedUserMessageSchema,
   quotedUserMessageVersion,
-  reviewResultKind,
-  reviewResultSchema,
-  reviewResultVersion,
   visualReplyKind,
   visualReplySchema,
   visualReplyVersion,
-  workspaceDiffRpc,
 } from "./shared/contracts";
 import {
   MATTER_PANEL_ID,
@@ -70,7 +67,7 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
-  // Attachment source for searching historical replies from `+`
+  // The source is also required for native attachments staged by text selection.
   cleanups.push(client.addAttachmentSource(citeAttachmentSource));
 
   // Composer Pill 1: Unified 5-State Task Board Pill (opens Right Explorer High-Density Matter Board)
@@ -91,16 +88,7 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
-  // Composer Pill 3: Independent AI Code Review (Popover / Bottom Sheet -> Inline Timeline Card)
-  cleanups.push(
-    client.addComposerPillItem({
-      id: "ai-review",
-      title: prismMessages.message("aiReview"),
-      Component: (props) => <AiReviewComposerPill {...props} i18n={i18n} />,
-    }),
-  );
-
-  // Conditional Pill 4: Bring Side Chat conclusion back to Main Chat (only inside side chats with reply)
+  // Conditional Pill 3: Bring Side Chat conclusion back to Main Chat (only inside side chats with reply)
   cleanups.push(
     client.addComposerPillItem({
       id: "side-chat-bring-back",
@@ -109,7 +97,7 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
-  // Conditional Pill 5: Pending Quotes Pill (only when quotes/annotations are staged)
+  // Conditional Pill 4: Pending Quotes Pill (only when quotes/annotations are staged)
   cleanups.push(
     client.addComposerPillItem({
       id: "pending-quotes",
@@ -118,7 +106,8 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
-  // Right Explorer Panel: High-Density Task Board (fused paseo-matter-board engine + T3 visual grammar)
+  // Restoring an Explorer tab bypasses the command's preference check.
+  const MatterBoardPanel = createMatterBoardPanel(client);
   cleanups.push(
     client.addWorkspacePanel({
       id: MATTER_PANEL_ID,
@@ -126,7 +115,11 @@ export default function contribute(client: PluginClientContext) {
       icon: companionIcons.kanban,
       locations: ["explorer"],
       minWidth: 320,
-      Component: createMatterBoardPanel(client),
+      Component: (props) => {
+        const preferences = useCompanionPreferences();
+        if (!preferences.enableMatterBoard) return null;
+        return <MatterBoardPanel {...props} />;
+      },
     }),
   );
 
@@ -138,6 +131,9 @@ export default function contribute(client: PluginClientContext) {
       keywords: ["matter", "board", "kanban", "subagent", "任务", "看板", "事项", "子智能体"],
       context: "workspace",
       onSelect({ workspaceLayout }) {
+        if (!getLatestCompanionPreferences().enableMatterBoard) {
+          throw new Error(i18n.t(prismMessages, preferenceMessageKey("boardDisabled")));
+        }
         workspaceLayout.open({ panelId: MATTER_PANEL_ID }, { placement: { type: "explorer" } });
         workspaceLayout.explorer.show();
       },
@@ -153,7 +149,7 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
-  // Native Left Sidebar Workspace Row Live Status Badge (shows ONLY when a side chat or reviewer is running/attention/error)
+  // Native Left Sidebar Workspace Row Live Status Badge (shows ONLY when a side chat is running/attention/error)
   cleanups.push(
     client.addWorkspaceRowBadgeItem({
       id: "companion-live-status",
@@ -171,7 +167,7 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
-  // T3-style inline active subagent tree right above the composer (0px when idle)
+  // Keep this turn's plan and subagent results above the composer.
   cleanups.push(
     client.addChatFooterItem({
       id: "matter-subagent-tree",
@@ -195,7 +191,7 @@ export default function contribute(client: PluginClientContext) {
       id: "quoted-user-message",
       query: { itemType: "user_message" },
       transform({ item }) {
-        const parsed = parseQuotedUserMessage(item.text);
+        const parsed = parseQuotedUserMessage(item.text, item.images);
         if (!parsed) return undefined;
         return {
           items: [
@@ -227,18 +223,13 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
-  // Inline Timeline Renderer: AI Code Review Interactive Card
-  const InlineReviewCard = createInlineReviewCard(client.composers, i18n);
+  // Silently hide legacy `review-result` items in older conversations instead of showing Paseo's unavailable placeholder.
   cleanups.push(
     client.addTimelineRenderer({
-      kind: reviewResultKind,
-      version: reviewResultVersion,
-      schema: reviewResultSchema,
-      Component: (props) => {
-        const preferences = useCompanionPreferences();
-        if (!preferences.enableAiReview) return null;
-        return <InlineReviewCard {...props} />;
-      },
+      kind: legacyReviewResultKind,
+      version: legacyReviewResultVersion,
+      schema: z.unknown(),
+      Component: () => null,
     }),
   );
 
@@ -259,7 +250,10 @@ export default function contribute(client: PluginClientContext) {
   // Slash commands: /side & /btw (instant forked side chat in native Explorer tab)
   async function launchSideChat({ agent, workspaceLayout, paseo }: PluginAgentCommandContext, question = "") {
     if (!getLatestCompanionPreferences().enableCompanion) {
-      throw new Error(i18n.t(prismMessages, "sideDisabled"));
+      throw new Error(i18n.t(prismMessages, preferenceMessageKey("sideDisabled")));
+    }
+    if (!canLaunchSideChat(agent)) {
+      throw new Error(i18n.t(prismMessages, "sideUnsupported"));
     }
     const aside = await createForkedSideChat({
       paseo,
@@ -267,30 +261,10 @@ export default function contribute(client: PluginClientContext) {
       workspaceId: agent.workspaceId,
       i18n,
     });
-    openSideChatInExplorer(workspaceLayout, aside.id);
+    openSideChatInExplorer(workspaceLayout, aside.id, agent.hostId);
     if (question) {
       await aside.send(question);
     }
-  }
-
-  async function launchReview(
-    { agent, workspace, paseo, rpc }: PluginAgentCommandContext,
-    scope: "uncommitted" | "branch" = "uncommitted",
-  ) {
-    if (!getLatestCompanionPreferences().enableAiReview) {
-      throw new Error(i18n.t(prismMessages, "reviewDisabled"));
-    }
-    await runInlineReview({
-      agentId: agent.id,
-      workspaceId: workspace.id,
-      scope,
-      providerModel: null,
-      modelLabel: i18n.t(prismMessages, "mainModel", { provider: agent.provider }),
-      paseo,
-      i18n,
-      fetchDiff: (input) => rpc(workspaceDiffRpc, input),
-      publishCard: (input) => rpc(publishReviewCardRpc, input),
-    });
   }
 
   cleanups.push(
@@ -313,20 +287,6 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
-  // Slash command: /review [branch]
-  cleanups.push(
-    client.addSlashCommand({
-      name: "review",
-      description: prismMessages.message("reviewDescription"),
-      argumentHint: prismMessages.message("reviewHint"),
-      context: "agent",
-      onSubmit: (context) => {
-        const arg = context.args.trim().toLowerCase();
-        return launchReview(context, arg === "branch" || arg === "all" ? "branch" : "uncommitted");
-      },
-    }),
-  );
-
   cleanups.push(
     client.addSlashCommand({
       name: "visual",
@@ -335,7 +295,7 @@ export default function contribute(client: PluginClientContext) {
       context: "agent",
       onSubmit: async ({ agent, args, paseo }) => {
         if (!getLatestCompanionPreferences().enableVisualReplies) {
-          throw new Error(i18n.t(prismMessages, "visualDisabled"));
+          throw new Error(i18n.t(prismMessages, preferenceMessageKey("visualDisabled")));
         }
         const topic = args.trim() || i18n.t(prismMessages, "visualTopic");
         await paseo.agents.ref(agent.id).send(
@@ -353,13 +313,15 @@ export default function contribute(client: PluginClientContext) {
       context: "agent",
       onSubmit: async ({ agent, rpc, args }) => {
         if (!getLatestCompanionPreferences().enableVisualReplies) {
-          throw new Error(i18n.t(prismMessages, "visualDisabled"));
+          throw new Error(i18n.t(prismMessages, preferenceMessageKey("visualDisabled")));
         }
+        const title = args.trim();
+        if (title.length > 160) throw new Error(i18n.t(prismMessages, "demoTitleTooLong"));
         const demo = createVisualDemo(i18n);
         await rpc(publishVisualRpc, {
           ...demo,
           agentId: agent.id,
-          title: args.trim() || demo.title,
+          title: title || demo.title,
           height: 230,
         });
       },
@@ -387,15 +349,6 @@ export default function contribute(client: PluginClientContext) {
       },
     }),
   );
-  cleanups.push(
-    client.addCommandCenterItem({
-      id: "cmd-run-review",
-      title: prismMessages.message("reviewChanges"),
-      icon: companionIcons.aiReview,
-      context: "agent",
-      onSelect: (context) => launchReview(context),
-    }),
-  );
 
   cleanups.push(
     client.addSlashCommand({
@@ -405,7 +358,7 @@ export default function contribute(client: PluginClientContext) {
       context: "agent",
       onSubmit: async ({ agent, args, paseo }) => {
         if (!getLatestCompanionPreferences().enableMatterBoard) {
-          throw new Error(i18n.t(prismMessages, "boardDisabled"));
+          throw new Error(i18n.t(prismMessages, preferenceMessageKey("boardDisabled")));
         }
         const task = args.trim() || i18n.t(prismMessages, "dispatchDefaultTask");
         await paseo.agents.ref(agent.id).send(
@@ -434,22 +387,6 @@ export default function contribute(client: PluginClientContext) {
     client.addKeybinding({
       action: "companion.open-aside",
       combo: "Mod+Alt+A",
-    }),
-  );
-
-  cleanups.push(
-    client.addAction({
-      id: "companion.run-review",
-      title: prismMessages.message("reviewChanges"),
-      icon: companionIcons.aiReview,
-      context: "agent",
-      run: (context) => launchReview(context),
-    }),
-  );
-  cleanups.push(
-    client.addKeybinding({
-      action: "companion.run-review",
-      combo: "Mod+Alt+R",
     }),
   );
 

@@ -2,7 +2,6 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const MATTER_SETTINGS_ID = "matter-orchestration";
-export const MATTER_SETTINGS_SCREEN_ID = "settings";
 
 export const roleConfigStrategySchema = z.enum(["inherit", "custom"]);
 export type RoleConfigStrategy = z.infer<typeof roleConfigStrategySchema>;
@@ -52,7 +51,7 @@ export const DEFAULT_MATTER_ORCHESTRATION_SETTINGS: MatterOrchestrationSettings 
 export const matterOrchestrationSettings = defineSettings({
   id: MATTER_SETTINGS_ID,
   scope: "host",
-  version: 2,
+  version: 3,
   schema: matterOrchestrationSettingsSchema,
   migrate(raw) {
     const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
@@ -76,36 +75,29 @@ export function formatRoleProviderSpec(config: RoleAgentConfig): string | null {
 export function normalizeRoleAgentConfig(
   input: Partial<RoleAgentConfig> | null | undefined,
 ): RoleAgentConfig {
-  const parsed = roleAgentConfigSchema.safeParse(input ?? {});
-  if (!parsed.success) {
-    return { ...DEFAULT_ROLE_AGENT_CONFIG, features: {} };
-  }
+  const fields = roleAgentConfigSchema.shape;
+  const features = input?.features;
   return {
-    ...parsed.data,
-    provider: parsed.data.provider?.trim() || null,
-    model: parsed.data.model?.trim() || null,
-    modeId: parsed.data.modeId?.trim() || null,
-    thinkingOptionId: parsed.data.thinkingOptionId?.trim() || null,
-    features: { ...parsed.data.features },
+    strategy: fields.strategy.safeParse(input?.strategy).data ?? "inherit",
+    provider: fields.provider.safeParse(input?.provider).data?.trim() || null,
+    model: fields.model.safeParse(input?.model).data?.trim() || null,
+    modeId: fields.modeId.safeParse(input?.modeId).data?.trim() || null,
+    thinkingOptionId: fields.thinkingOptionId.safeParse(input?.thinkingOptionId).data?.trim() || null,
+    features: Object.fromEntries(
+      Object.entries(features && typeof features === "object" && !Array.isArray(features) ? features : {})
+        .filter(([, value]) => providerFeatureValueSchema.safeParse(value).success),
+    ),
   };
 }
 
 export function normalizeOrchestrationSettings(
   input: Partial<MatterOrchestrationSettings> | null | undefined,
 ): MatterOrchestrationSettings {
-  const parsed = matterOrchestrationSettingsSchema.safeParse(input ?? {});
-  if (!parsed.success) {
-    return {
-      enableOrchestration: true,
-      l1: { ...DEFAULT_ROLE_AGENT_CONFIG, features: {} },
-      l2: { ...DEFAULT_ROLE_AGENT_CONFIG, features: {} },
-      maxL2Concurrency: 0,
-    };
-  }
+  const fields = matterOrchestrationSettingsSchema.shape;
   return {
-    enableOrchestration: parsed.data.enableOrchestration,
-    l1: normalizeRoleAgentConfig(parsed.data.l1),
-    l2: normalizeRoleAgentConfig(parsed.data.l2),
-    maxL2Concurrency: parsed.data.maxL2Concurrency,
+    enableOrchestration: fields.enableOrchestration.safeParse(input?.enableOrchestration).data ?? true,
+    l1: normalizeRoleAgentConfig(input?.l1),
+    l2: normalizeRoleAgentConfig(input?.l2),
+    maxL2Concurrency: fields.maxL2Concurrency.safeParse(input?.maxL2Concurrency).data ?? 0,
   };
 }

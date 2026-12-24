@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRpc, useSettings, useTranslation } from "@getpaseo/plugin/client";
-import { Loading, SettingsCard, SettingsSection, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { SettingsCard, SettingsSection, SettingsSwitch, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   boardListProviderOptionsRpc,
   boardSkillInstallRpc,
@@ -26,6 +26,7 @@ const CONCURRENCY_OPTIONS = [0, 2, 4, 6, 8] as const;
 const INITIAL_VISIBLE_MODELS = 8;
 
 interface ProviderDetailsResult {
+  readonly error: string | null;
   readonly models: readonly ProviderModelOption[];
   readonly modes: readonly ProviderModeOption[];
 }
@@ -55,11 +56,11 @@ function RoleConfigRow({
   disabled: boolean;
   compact: boolean;
   theme: Theme;
-  onChange(next: RoleAgentConfig): void;
+  onChange(next: Partial<RoleAgentConfig>): void;
 }) {
   const { t } = useTranslation(matterMessages);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [selectedProv, setSelectedProv] = useState<string | null>(config.provider);
+  const [selectedProv, setSelectedProv] = useState<string | null>(null);
   const [models, setModels] = useState<readonly ProviderModelOption[]>([]);
   const [modes, setModes] = useState<readonly ProviderModeOption[]>([]);
   const [detailsLoading, setDetailsLoading] = useState(false);
@@ -67,16 +68,15 @@ function RoleConfigRow({
   const [detailsRetrySeq, setDetailsRetrySeq] = useState(0);
   const [showAllModels, setShowAllModels] = useState(false);
 
-  const effectiveTargetProv =
-    selectedProv || config.provider || providers.find((p) => p.available)?.provider || providers[0]?.provider || null;
-
+  const available = providers.filter(p => p.available);
+  const effectiveTargetProv = available.find(p => p.provider === selectedProv)?.provider ??
+    available.find(p => p.provider === config.provider)?.provider ?? available[0]?.provider ?? null;
+  const [loadedProvider, setLoadedProvider] = useState<string | null>(null);
+  const ready = loadedProvider === effectiveTargetProv && !!effectiveTargetProv;
   useEffect(() => {
-    if (!pickerOpen && config.strategy !== "custom") return;
-    if (!effectiveTargetProv) return;
-    if (selectedProv !== effectiveTargetProv) {
-      setSelectedProv(effectiveTargetProv);
-    }
+    if (!pickerOpen || !effectiveTargetProv) return;
     let cancelled = false;
+    setLoadedProvider(null);
     setModels([]);
     setModes([]);
     setDetailsLoading(true);
@@ -84,6 +84,8 @@ function RoleConfigRow({
     void fetchProviderDetails(effectiveTargetProv)
       .then((res) => {
         if (!cancelled) {
+          setLoadedProvider(effectiveTargetProv);
+          setDetailsError(res.error);
           setModels(res.models);
           setModes(res.modes);
           setDetailsLoading(false);
@@ -98,11 +100,11 @@ function RoleConfigRow({
     return () => {
       cancelled = true;
     };
-  }, [config.strategy, detailsRetrySeq, effectiveTargetProv, fetchProviderDetails, pickerOpen, selectedProv]);
+  }, [detailsRetrySeq, effectiveTargetProv, fetchProviderDetails, pickerOpen]);
 
-  const hasValidModel =
-    config.strategy === "custom" && Boolean(config.provider && config.model);
-  const activeModelObj = models.find((m) => m.id === config.model) ?? null;
+  const activeModelObj = ready && config.strategy === "custom" && config.provider === effectiveTargetProv
+    ? models.find(m => m.id === config.model) : undefined;
+  const hasValidModel = !!activeModelObj;
   const thinkingOptions = activeModelObj?.thinkingOptions ?? [];
   const visibleModels = showAllModels ? models : models.slice(0, INITIAL_VISIBLE_MODELS);
 
@@ -117,7 +119,8 @@ function RoleConfigRow({
   const selectedLabel = summaryParts.join(" · ");
 
   function handleSelectProvider(provider: string) {
-    if (provider === selectedProv) return;
+    if (provider === effectiveTargetProv) return;
+    setLoadedProvider(null);
     setSelectedProv(provider);
     setModels([]);
     setModes([]);
@@ -141,8 +144,9 @@ function RoleConfigRow({
             compact={compact}
             onPress={() => {
               setPickerOpen(false);
+              setSelectedProv(null);
               onChange({
-                ...config,
+                features: {},
                 strategy: "inherit",
                 provider: null,
                 model: null,
@@ -164,9 +168,13 @@ function RoleConfigRow({
 
       {pickerOpen && !disabled ? (
         <View style={{ gap: 6, paddingTop: 4 }}>
+          {providersError !== null && providers.length > 0 && <View style={styles.inlineStateRow}>
+            <Text style={[captionStyle(theme), { color: theme.colors.statusDanger, flex: 1 }]}>{providersError || t("providerError")}</Text>
+            <CompactButton label={t("retry")} theme={theme} compact={compact} onPress={onRetryProviders} />
+          </View>}
           {providersLoading && providers.length === 0 ? (
             <View style={styles.inlineStateRow}>
-              <Loading />
+              <ActivityIndicator size="small" color={theme.colors.accent} />
               <Text style={captionStyle(theme)}>{t("loadingProviders")}</Text>
             </View>
           ) : providersError !== null && providers.length === 0 ? (
@@ -200,7 +208,8 @@ function RoleConfigRow({
                   <CompactButton
                     key={prov.provider}
                     label={prov.label || prov.provider}
-                    active={selectedProv === prov.provider}
+                    active={effectiveTargetProv === prov.provider}
+                    disabled={!prov.available}
                     theme={theme}
                     compact={compact}
                     onPress={() => handleSelectProvider(prov.provider)}
@@ -208,9 +217,14 @@ function RoleConfigRow({
                 ))}
               </View>
 
-              {detailsLoading ? (
+              {!effectiveTargetProv ? (
                 <View style={styles.inlineStateRow}>
-                  <Loading />
+                  <Text style={captionStyle(theme)}>{t("noProviders")}</Text>
+                  <CompactButton label={t("retry")} theme={theme} compact={compact} onPress={onRetryProviders} />
+                </View>
+              ) : detailsLoading ? (
+                <View style={styles.inlineStateRow}>
+                  <ActivityIndicator size="small" color={theme.colors.accent} />
                   <Text style={captionStyle(theme)}>{t("loadingModels", { provider: effectiveTargetProv ?? "" })}</Text>
                 </View>
               ) : detailsError !== null ? (
@@ -225,25 +239,36 @@ function RoleConfigRow({
                     onPress={() => setDetailsRetrySeq((v) => v + 1)}
                   />
                 </View>
-              ) : selectedProv && models.length > 0 ? (
+              ) : null}
+              {ready && !models.length ? (
+                <View style={styles.inlineStateRow}>
+                  <Text style={captionStyle(theme)}>{effectiveTargetProv} · {t("selectModel")} (0)</Text>
+                  <CompactButton label={t("retry")} theme={theme} compact={compact}
+                    onPress={() => setDetailsRetrySeq(v => v + 1)} />
+                </View>
+              ) : null}
+              {ready && models.length > 0 ? (
                 <View style={{ gap: 6 }}>
                   <View style={styles.modelGrid}>
                     {visibleModels.map((m) => {
                       const active =
                         config.strategy === "custom" &&
-                        config.provider === selectedProv &&
+                        config.provider === effectiveTargetProv &&
                         config.model === m.id;
                       return (
                         <Pressable
-                          key={`${selectedProv}/${m.id}`}
+                          key={`${effectiveTargetProv}/${m.id}`}
                           accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
                           onPress={() => {
+                            if (active) return;
                             onChange({
-                              ...config,
                               strategy: "custom",
-                              provider: selectedProv,
+                              provider: effectiveTargetProv,
                               model: m.id,
+                              modeId: null,
                               thinkingOptionId: null,
+                              features: {},
                             });
                           }}
                           style={[
@@ -285,7 +310,7 @@ function RoleConfigRow({
                 </View>
               ) : null}
 
-              {modes.length > 0 ? (
+              {ready && modes.length > 0 ? (
                 <View style={{ gap: 4 }}>
                   <Text style={captionStyle(theme)}>
                     {hasValidModel ? t("executionMode") : t("selectModelFirst", { label: t("executionMode") })}
@@ -293,23 +318,23 @@ function RoleConfigRow({
                   <View style={styles.modelGrid}>
                     <CompactButton
                       label={t("defaultOption")}
-                      active={!config.modeId}
+                      active={hasValidModel && !config.modeId}
                       disabled={!hasValidModel}
                       theme={theme}
                       compact={compact}
-                      onPress={() => onChange({ ...config, modeId: null })}
+                      onPress={() => hasValidModel && onChange({ modeId: null })}
                     />
                     {modes.map((mode) => (
                       <CompactButton
                         key={mode.id}
                         label={mode.label || mode.id}
-                        active={config.modeId === mode.id}
+                        active={hasValidModel && config.modeId === mode.id}
                         disabled={!hasValidModel}
                         theme={theme}
                         compact={compact}
                         onPress={() => {
                           if (!hasValidModel) return;
-                          onChange({ ...config, modeId: mode.id });
+                          onChange({ modeId: mode.id });
                         }}
                       />
                     ))}
@@ -329,7 +354,7 @@ function RoleConfigRow({
                       disabled={!hasValidModel}
                       theme={theme}
                       compact={compact}
-                      onPress={() => onChange({ ...config, thinkingOptionId: null })}
+                      onPress={() => hasValidModel && onChange({ thinkingOptionId: null })}
                     />
                     {thinkingOptions.map((opt) => (
                       <CompactButton
@@ -341,7 +366,7 @@ function RoleConfigRow({
                         compact={compact}
                         onPress={() => {
                           if (!hasValidModel) return;
-                          onChange({ ...config, thinkingOptionId: opt.id });
+                          onChange({ thinkingOptionId: opt.id });
                         }}
                       />
                     ))}
@@ -356,11 +381,20 @@ function RoleConfigRow({
   );
 }
 
-/**
- * Host-level L1/L2 model & concurrency orchestration section embedded cleanly
- * inside CompanionSettingsScreen (no manual skill-install card needed since
- * bundled skills/matter-board auto-syncs on daemon load).
- */
+type SettingsPatch = Partial<Omit<MatterOrchestrationSettings, "l1" | "l2">> & {
+  l1?: Partial<RoleAgentConfig>;
+  l2?: Partial<RoleAgentConfig>;
+};
+
+function mergePatch(base: MatterOrchestrationSettings, patch: SettingsPatch) {
+  return normalizeOrchestrationSettings({
+    ...base, ...patch,
+    l1: { ...base.l1, ...patch.l1 },
+    l2: { ...base.l2, ...patch.l2 },
+  });
+}
+
+/** Host orchestration and explicit installation or update of the bundled Skill. */
 export function MatterOrchestrationSettingsSection({
   theme,
   compact,
@@ -378,28 +412,33 @@ export function MatterOrchestrationSettingsSection({
   const [providersLoading, setProvidersLoading] = useState(false);
   const [providersError, setProvidersError] = useState<string | null>(null);
   const [providersRetrySeq, setProvidersRetrySeq] = useState(0);
-  const [skillTargets, setSkillTargets] = useState<readonly SkillTargetStatus[]>([]);
+  const [skillTargets, setSkillTargets] = useState<readonly SkillTargetStatus[] | null>();
+  const [skillRetry, setSkillRetry] = useState(0);
+  const skillLock = useRef(false);
+  const installed = skillTargets?.some(target => target.state === "current" || target.state === "outdated");
+  const installable = skillTargets?.some(target => target.state === "missing");
+  const skillMode = installed ? "update" : installable ? "install" : null;
   const [skillBusy, setSkillBusy] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
+    setSkillTargets(undefined);
     void fetchSkillStatus({})
       .then((res) => {
-        if (!cancelled && Array.isArray(res?.targets)) {
-          setSkillTargets(res.targets);
-        }
+        if (!cancelled) setSkillTargets(res.targets.length ? res.targets : null);
       })
-      .catch(() => {});
+      .catch(() => { if (!cancelled) setSkillTargets(null); });
     return () => {
       cancelled = true;
     };
-  }, [fetchSkillStatus]);
+  }, [fetchSkillStatus, skillRetry]);
 
   async function handleInstallSkill() {
-    if (skillBusy) return;
+    if (skillLock.current || !skillMode) return;
+    skillLock.current = true;
     setSkillBusy(true);
     try {
-      const res = await installSkill({ mode: "install" });
+      const res = await installSkill({ mode: skillMode });
       if ("issue" in res) {
         toast.error(formatMatterActionFailure(res, "skill", t));
         return;
@@ -415,6 +454,7 @@ export function MatterOrchestrationSettingsSection({
     } catch (err) {
       toast.error((err instanceof Error && err.message) || t("skillSyncError"));
     } finally {
+      skillLock.current = false;
       setSkillBusy(false);
     }
   }
@@ -423,7 +463,11 @@ export function MatterOrchestrationSettingsSection({
     settings.status === "ready"
       ? normalizeOrchestrationSettings(settings.values)
       : DEFAULT_MATTER_ORCHESTRATION_SETTINGS;
-  const disabled = settings.status !== "ready" || settings.saving;
+  const [custom, setCustom] = useState<string | null>(null);
+  const [queue, setQueue] = useState<SettingsPatch[]>([]);
+  const inFlight = useRef(false);
+  const savedRevision = useRef<string | null>(null);
+  const disabled = settings.status !== "ready" || settings.saving || queue.length > 0;
   const orchestrationOff = !values.enableOrchestration;
 
   useEffect(() => {
@@ -433,6 +477,7 @@ export function MatterOrchestrationSettingsSection({
     void fetchProviderOptions({})
       .then((res) => {
         if (!cancelled) {
+          setProvidersError(res.error);
           setProviders(Array.isArray(res?.providers) ? res.providers : []);
           setProvidersLoading(false);
         }
@@ -451,7 +496,7 @@ export function MatterOrchestrationSettingsSection({
   const fetchProviderDetails = useCallback(
     async (provider: string): Promise<ProviderDetailsResult> => {
       const res = await fetchProviderOptions({ provider });
-      return { models: res?.models ?? [], modes: res?.modes ?? [] };
+      return { models: res.models, modes: res.modes, error: res.error };
     },
     [fetchProviderOptions],
   );
@@ -460,15 +505,47 @@ export function MatterOrchestrationSettingsSection({
     setProvidersRetrySeq((v) => v + 1);
   }, []);
 
-  async function patch(next: Partial<MatterOrchestrationSettings>) {
-    if (settings.status !== "ready") return;
-    const merged = normalizeOrchestrationSettings({ ...values, ...next });
-    const ok = await settings.save(merged, settings.revision);
-    if (!ok) {
-      toast.error(settings.saveError || t("saveError"));
-    }
+  function patch(next: SettingsPatch) {
+    if (settings.status === "ready") setQueue(items => [...items, next]);
   }
 
+  // Drain one render's edits together. A successful save may resolve before
+  // useSettings publishes the new revision; leave later edits queued until then.
+  useEffect(() => {
+    if (settings.status !== "ready" || settings.saving || !queue.length || inFlight.current ||
+        savedRevision.current === settings.revision) return;
+    const merged = queue.reduce<MatterOrchestrationSettings>(mergePatch, values);
+    const drain = () => setQueue(items => items.slice(queue.length));
+    if (JSON.stringify(merged) === JSON.stringify(values)) { drain(); return; }
+    inFlight.current = true;
+    const revision = settings.revision;
+    void settings.save(merged, revision).then(ok => {
+      if (ok) savedRevision.current = revision;
+      else toast.error(settings.saveError || t("saveError"));
+    }, () => toast.error(t("saveError"))).finally(() => {
+      inFlight.current = false;
+      drain();
+    });
+  }, [queue, settings, values, toast, t]);
+
+  if (settings.status !== "ready") {
+    return <SettingsSection title={t("orchestrationSettings")}>
+      <SettingsCard>
+        <View style={[styles.inlineStateRow, { paddingHorizontal: 12 }]}>
+          {settings.status === "loading" ? <ActivityIndicator color={theme.colors.accent} /> : <>
+            <Text style={[captionStyle(theme), { color: theme.colors.statusDanger, flex: 1 }]}>
+              {settings.error || t("error")}
+            </Text>
+            <CompactButton label={t("retry")} theme={theme} compact={compact}
+              onPress={() => void settings.reload()} />
+          </>}
+        </View>
+      </SettingsCard>
+    </SettingsSection>;
+  }
+
+  const value = values.maxL2Concurrency;
+  const presets = CONCURRENCY_OPTIONS.some(n => n === value) ? CONCURRENCY_OPTIONS : [...CONCURRENCY_OPTIONS, value];
   return (
     <SettingsSection
       title={t("orchestrationSettings")}
@@ -524,7 +601,7 @@ export function MatterOrchestrationSettingsSection({
               <Text style={captionStyle(theme)}>{t("concurrencyHint")}</Text>
             </View>
             <View style={styles.roleBtns}>
-              {CONCURRENCY_OPTIONS.map((num) => (
+              {presets.map((num) => (
                 <CompactButton
                   key={num}
                   label={num === 0 ? t("unlimited") : new Intl.NumberFormat(locale).format(num)}
@@ -532,36 +609,45 @@ export function MatterOrchestrationSettingsSection({
                   disabled={disabled || orchestrationOff}
                   theme={theme}
                   compact={compact}
-                  onPress={() => void patch({ maxL2Concurrency: num })}
+                  onPress={() => { setCustom(null); patch({ maxL2Concurrency: num }); }}
                 />
               ))}
-            </View>
-          </View>
-
-          <View style={styles.concurrencyRow}>
-            <View style={styles.roleText}>
-              <Text style={headingStyle(theme)}>{t("skillTitle")}</Text>
-              <Text style={captionStyle(theme)}>
-                {skillTargets.some((t) => t.state === "current")
-                  ? t("skillInstalled")
-                  : t("skillNotInstalled")}
-              </Text>
-            </View>
-            <View style={styles.roleBtns}>
-              <CompactButton
-                label={
-                  skillBusy
-                    ? t("skillSyncing")
-                    : skillTargets.some((t) => t.state === "current" || t.state === "outdated")
-                      ? t("skillUpdate")
-                      : t("skillInstall")
-                }
-                disabled={skillBusy}
-                theme={theme}
-                compact={compact}
-                onPress={() => void handleInstallSkill()}
+              <TextInput
+                accessibilityLabel={t("concurrency") + " (0–50)"}
+                keyboardType="number-pad" returnKeyType="done" placeholder="0–50" selectTextOnFocus
+                editable={!disabled && !orchestrationOff}
+                style={{ width: 72, minHeight: 36, borderRadius: 6, borderWidth: 1, paddingHorizontal: 8,
+                  borderColor: theme.colors.border, color: theme.colors.foreground }}
+                value={custom ?? String(value)}
+                onChangeText={text => {
+                  if (/^\d{0,2}$/.test(text) && Number(text) <= 50) setCustom(text);
+                }}
+                onEndEditing={() => {
+                  if (custom && Number(custom) !== value) patch({ maxL2Concurrency: Number(custom) });
+                  setCustom(null);
+                }}
               />
             </View>
+          </View>
+        </View>
+
+        <View style={styles.concurrencyRow}>
+          <View style={styles.roleText}>
+            <Text style={headingStyle(theme)}>{t("skillTitle")}</Text>
+            <Text style={captionStyle(theme)}>
+              {installed ? t("skillInstalled") : installable ? t("skillNotInstalled") :
+                skillTargets === undefined ? "…" : "？ · " + t("skillSyncError")}
+            </Text>
+          </View>
+          <View style={styles.roleBtns}>
+            <CompactButton
+              label={skillBusy ? t("skillSyncing") : !skillMode ? t("retry") :
+                skillMode === "update" ? t("skillUpdate") : t("skillInstall")}
+              disabled={skillBusy || skillTargets === undefined}
+              theme={theme}
+              compact={compact}
+              onPress={() => skillMode ? void handleInstallSkill() : setSkillRetry(n => n + 1)}
+            />
           </View>
         </View>
       </SettingsCard>

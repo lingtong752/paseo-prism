@@ -12,7 +12,7 @@ export function buildQuoteAttachmentItem(
   input: PendingQuoteInput,
   translate: CompanionTranslate,
 ): PluginAttachmentItem | null {
-  const cleanQuote = input.quote.trim();
+  const cleanQuote = input.quote.trimEnd();
   if (!cleanQuote) return null;
 
   const cleanNote = input.note?.trim() || undefined;
@@ -64,21 +64,20 @@ export function stageQuoteToComposer(params: {
   const item = buildQuoteAttachmentItem(targetAgentId, input, translate);
   if (!item) return "empty";
 
-  const [composer] = composers({ agentId: targetAgentId });
-  if (composer) {
-    try {
-      composer.addAttachment({ sourceId: citeSourceId, item });
-      void composer.focus().catch(() => {});
-      return "attached";
-    } catch {
-      // Composer may be momentarily locked; fall back to pending-quotes pill so the quote is never lost.
+  let result: StageQuoteResult = "fallback";
+  try {
+    const [composer] = composers({ agentId: targetAgentId });
+    if (composer) {
+      try {
+        composer.addAttachment({ sourceId: citeSourceId, item });
+        result = "attached";
+      } finally {
+        void composer.focus().catch(() => {});
+      }
     }
+  } catch {
+    // A focus error after successful attachment must not stage a duplicate.
   }
-
-  const added = addPendingQuote(targetAgentId, input);
-  if (!added) return "empty";
-  if (composer) {
-    void composer.focus().catch(() => {});
-  }
-  return "fallback";
+  if (result === "fallback" && !addPendingQuote(targetAgentId, input)) return "empty";
+  return result;
 }

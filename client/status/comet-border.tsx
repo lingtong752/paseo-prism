@@ -1,5 +1,6 @@
-import { memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
+  AccessibilityInfo,
   Animated,
   AppState,
   Easing,
@@ -12,16 +13,21 @@ import {
 import type { Theme } from "../ui-kit";
 import {
   blendOverSurface,
+  buildNativeTrailTracks,
   buildShiftedTrack,
+  computeNativeCometSegmentLengths,
+  nativeCometSteps,
   parseColorRgb,
   sampleRoundedRectPerimeter,
 } from "./comet-math";
 import type { RunningEffectMode } from "./display-prefs";
 import type { LiveStatusKey } from "./model";
+import { acquireWebCometVisibilityPause, attachWebOverlay, COMET_PAUSED_ATTR } from "./web-motion";
+import { createWebStyleOwner } from "./web-style-owner";
 
 const COMET_STYLE_ID = "paseo-companion-comet-keyframes";
 const COMET_SVG_ATTR = "data-paseo-comet-overlay";
-const COMET_PAUSED_ATTR = "data-paseo-comet-paused";
+
 
 interface CometLayerSpec {
   readonly ratio: number;
@@ -56,30 +62,31 @@ function sampleStops(stops: readonly string[], t: number): string {
 }
 
 /**
- * Mathematically exact inverse alpha-compositing silk generator:
- * solves layer alpha `a_i` so cumulative opacity along the arc follows a rich, luminous
- * `u^1.55` curve (crisp & visible across the full tail on both light and dark themes)
- * with zero multiplicative front-saturation hump and zero step banding.
+ * Mathematically exact inverse alpha-compositing silk generator (1B Aurora Hairline):
+ * solves layer alpha `a_i` so cumulative opacity along the arc follows a smooth `u^1.98`
+ * taper from a luminous hairline tip to a gossamer tail without banding.
  */
 function buildInverseAlphaSilkLayers(
   lightStops: readonly string[],
   darkStops: readonly string[],
   steps = 12,
+  headWidth = 0.95,
+  tailScale = 0.45,
 ): readonly CometLayerSpec[] {
   const out: CometLayerSpec[] = [];
   let prevTarget = 0;
   for (let i = 0; i < steps; i += 1) {
     const u = (i + 1) / steps;
-    const target = 0.08 + Math.pow(u, 1.55) * 0.90;
+    const target = 0.03 + Math.pow(u, 1.98) * 0.93;
     const layerAlpha = Math.max(
-      0.03,
-      Math.min(0.95, (target - prevTarget) / Math.max(0.03, 1 - prevTarget)),
+      0.025,
+      Math.min(0.95, (target - prevTarget) / Math.max(0.035, 1 - prevTarget)),
     );
     prevTarget = target;
 
     const tailFrac = i / (steps - 1);
-    const ratio = +Math.pow(1 - tailFrac * 0.90, 1.18).toFixed(4);
-    const width = +(1.15 + tailFrac * 1.0).toFixed(2);
+    const ratio = +Math.pow(1 - tailFrac * 0.90, 1.16).toFixed(4);
+    const width = +(headWidth * (tailScale + (1 - tailScale) * tailFrac)).toFixed(2);
     out.push({
       ratio: Math.max(0.05, ratio),
       opacity: +layerAlpha.toFixed(3),
@@ -93,21 +100,24 @@ function buildInverseAlphaSilkLayers(
 }
 
 /**
- * Primary 0° Ice-Cyan Silk Arc:
- * - Light mode uses saturated jewel stops (no washed-out near-white tip on white cards!)
- * - Dark mode rises into luminous neon-ice white tip
+ * Primary 0° Aurora Hairline Silk Arc (Scheme 1B · 0.95px head -> 0.43px tail):
+ * calm cyan-cobalt-indigo gradient on light mode, luminous sky-ice on dark mode.
  */
 export const COMET_LAYERS: readonly CometLayerSpec[] = buildInverseAlphaSilkLayers(
-  ["#6366f1", "#3b82f6", "#2563eb", "#0284c7", "#06b6d4"],
-  ["#818cf8", "#3b82f6", "#38bdf8", "#67e8f9", "#ffffff"],
+  ["#818cf8", "#3b82f6", "#2563eb", "#0ea5e9", "#06b6d4"],
+  ["#818cf8", "#60a5fa", "#38bdf8", "#67e8f9", "#f0f9ff"],
   12,
+  0.95,
+  0.45,
 );
 
-/** Counter-orbiting 180° Aurora-Violet Echo Arc. */
+/** Counter-orbiting 180° Aurora-Indigo Echo Arc (0.75px head -> 0.34px tail). */
 const DUAL_ECHO_LAYERS: readonly CometLayerSpec[] = buildInverseAlphaSilkLayers(
-  ["#9333ea", "#7c3aed", "#6366f1", "#2563eb", "#0ea5e9"],
-  ["#c084fc", "#a78bfa", "#818cf8", "#7dd3fc", "#f5f3ff"],
+  ["#c4b5fd", "#a5b4fc", "#818cf8", "#60a5fa", "#38bdf8"],
+  ["#a78bfa", "#818cf8", "#93c5fd", "#bae6fd", "#eef2ff"],
   12,
+  0.75,
+  0.45,
 );
 
 export function isDarkTheme(theme: Theme): boolean {
@@ -318,80 +328,39 @@ const COMET_KEYFRAMES_CSS = [
   "@keyframes paseoCompanionComet { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }",
   "@keyframes paseoCompanionBreathe { 0%, 100% { border-color: rgba(37, 99, 235, 0.18); } 50% { border-color: rgba(14, 165, 233, 0.65); } }",
   "@keyframes paseoCompanionBreatheDark { 0%, 100% { border-color: rgba(96, 165, 250, 0.22); } 50% { border-color: rgba(125, 211, 252, 0.78); } }",
-  `[${COMET_SVG_ATTR}] .pc-comet-seg { fill: none; stroke-linecap: round; animation: paseoCompanionComet var(--pc-dur, 3.2s) linear infinite; }`,
-  `[${COMET_SVG_ATTR}] .pc-comet-bloom { fill: none; stroke-linecap: round; animation: paseoCompanionComet var(--pc-dur, 3.2s) linear infinite; }`,
-  `html[${COMET_PAUSED_ATTR}="true"] [${COMET_SVG_ATTR}] .pc-comet-seg, html[${COMET_PAUSED_ATTR}="true"] [${COMET_SVG_ATTR}] .pc-comet-bloom { animation-play-state: paused !important; }`,
+  `[${COMET_SVG_ATTR}] .pc-comet-seg { fill: none; stroke-linecap: round; animation: paseoCompanionComet var(--pc-dur, 2.8s) linear infinite; }`,
+  `html[${COMET_PAUSED_ATTR}="true"] [${COMET_SVG_ATTR}] .pc-comet-seg { animation-play-state: paused !important; }`,
+  // Older hosts in the same window still render bloom rectangles.
+  `[${COMET_SVG_ATTR}] .pc-comet-bloom { fill: none; stroke-linecap: round; animation: paseoCompanionComet var(--pc-dur, 2.8s) linear infinite; }`,
+  `html[${COMET_PAUSED_ATTR}="true"] [${COMET_SVG_ATTR}] .pc-comet-bloom { animation-play-state: paused !important; }`,
+  `[data-pc-breathe] { animation: paseoCompanionBreathe 2.1s ease-in-out infinite; }`,
+  `[data-pc-breathe="dark"] { animation-name: paseoCompanionBreatheDark; }`,
+  `html[${COMET_PAUSED_ATTR}="true"] [data-pc-breathe] { animation-play-state: paused !important; }`,
+  `@media (prefers-reduced-motion: reduce) {
+    [${COMET_SVG_ATTR}] .pc-comet-seg, [${COMET_SVG_ATTR}] .pc-comet-bloom { animation: none !important; display: none; }
+    [${COMET_SVG_ATTR}] > rect:first-child { stroke: #3b82f6; stroke-opacity: 0.65; }
+    [data-pc-breathe] { animation: none !important; }
+  }`,
 ].join("\n");
 
-let webVisibilityOwners = 0;
-let webVisibilityCleanup: (() => void) | null = null;
+const cometStyles = createWebStyleOwner(COMET_STYLE_ID, COMET_KEYFRAMES_CSS);
 
-function acquireWebCometVisibilityPause(doc: any): () => void {
-  const root = doc?.documentElement;
-  if (!root || typeof doc.addEventListener !== "function") return () => {};
-
-  webVisibilityOwners += 1;
-  if (!webVisibilityCleanup) {
-    const syncPaused = () => {
-      const hidden = Boolean(doc.hidden || doc.visibilityState === "hidden");
-      if (hidden) {
-        root.setAttribute?.(COMET_PAUSED_ATTR, "true");
-      } else {
-        root.removeAttribute?.(COMET_PAUSED_ATTR);
-      }
-    };
-    syncPaused();
-    doc.addEventListener("visibilitychange", syncPaused);
-    webVisibilityCleanup = () => {
-      doc.removeEventListener?.("visibilitychange", syncPaused);
-      root.removeAttribute?.(COMET_PAUSED_ATTR);
-    };
-  }
-
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    webVisibilityOwners = Math.max(0, webVisibilityOwners - 1);
-    if (webVisibilityOwners === 0 && webVisibilityCleanup) {
-      webVisibilityCleanup();
-      webVisibilityCleanup = null;
-    }
-  };
+export function ensureCometKeyframesOnWeb(doc: Document = globalThis.document): boolean {
+  return cometStyles.ensure(doc);
 }
 
-let ownedCometStyleEl: any = null;
+export const cleanupCometStylesOnWeb = cometStyles.cleanup;
 
-export function ensureCometKeyframesOnWeb(): boolean {
-  const doc = (globalThis as unknown as { document?: any }).document;
-  if (!doc?.head) return false;
-  let style = doc.getElementById(COMET_STYLE_ID);
-  if (!style) {
-    style = doc.createElement("style");
-    style.id = COMET_STYLE_ID;
-    doc.head.appendChild(style);
-  }
-  ownedCometStyleEl = style;
-  if (style.textContent !== COMET_KEYFRAMES_CSS) {
-    style.textContent = COMET_KEYFRAMES_CSS;
-  }
-  return true;
-}
-
-/** Removes the global comet keyframes `<style>` on plugin unload if still owned by this bundle instance. */
-export function cleanupCometStylesOnWeb(): void {
-  const doc = (globalThis as unknown as { document?: any }).document;
-  if (!doc || !ownedCometStyleEl) return;
-  if (doc.getElementById(COMET_STYLE_ID) === ownedCometStyleEl) {
-    ownedCometStyleEl.remove?.();
-  }
-  ownedCometStyleEl = null;
+// The host is measured on the stroke centerline. Its size and the radius
+// are both relative to that line, including on the 1px composer pill.
+function centerlineRadius(rx: number, insetPx: number) {
+  return Math.max(0, rx - Math.abs(insetPx));
 }
 
 /**
- * Builds the Dual-Star Inverse-Alpha Silk v2 SVG perimeter overlay:
- * - Primary 0° Ice-Cyan arc (12 inverse-composited layers + dual-pass soft bloom)
- * - Counter-orbiting 180° Aurora-Violet echo arc (12 inverse-composited layers + soft violet bloom)
+ * Builds the Dual-Star Aurora Hairline (1B) SVG perimeter overlay:
+ * - Primary 0° Aurora-Indigo arc (12 inverse-composited hairline layers, 0.95px -> 0.43px)
+ * - Counter-orbiting 180° Violet-Blue echo arc (12 inverse-composited hairline layers, 0.75px -> 0.34px)
  */
 export function buildCometSvgElement(
   doc: any,
@@ -400,18 +369,19 @@ export function buildCometSvgElement(
   const NS = "http://www.w3.org/2000/svg";
   const effectiveDur = options.subtle ? +(options.durSec * 1.45).toFixed(2) : options.durSec;
   const opacityScale = options.subtle ? 0.62 : 1;
-  const inset = options.insetPx ?? -1.5;
-  const spanOffset = -inset * 2;
-  const primaryLen = Math.max(28, Math.min(42, Math.round(options.lenPct * 0.86)));
-  const echoLen = Math.max(22, Math.round(primaryLen * 0.76));
+  const inset = options.insetPx ?? -0.75;
+  const radius = String(centerlineRadius(options.rx, inset));
+  const span = inset === 0 ? "100%" : `calc(100% ${inset < 0 ? "+" : "-"} ${2 * Math.abs(inset)}px)`;
+  const primaryLen = Math.max(30, Math.min(40, Math.round(options.lenPct * 0.70)));
+  const echoLen = Math.max(22, Math.round(primaryLen * 0.72));
 
   const svg = doc.createElementNS(NS, "svg");
   svg.setAttribute(COMET_SVG_ATTR, options.subtle ? "subtle" : "1");
   svg.setAttribute("aria-hidden", "true");
   svg.style.position = "absolute";
   svg.style.inset = `${inset}px`;
-  svg.style.width = spanOffset === 0 ? "100%" : `calc(100% + ${spanOffset}px)`;
-  svg.style.height = spanOffset === 0 ? "100%" : `calc(100% + ${spanOffset}px)`;
+  svg.style.width = span;
+  svg.style.height = span;
   svg.style.pointerEvents = "none";
   svg.style.overflow = "visible";
   svg.style.setProperty("--pc-dur", `${effectiveDur}s`);
@@ -421,11 +391,11 @@ export function buildCometSvgElement(
   track.setAttribute("y", "0");
   track.setAttribute("width", "100%");
   track.setAttribute("height", "100%");
-  track.setAttribute("rx", String(options.rx));
-  track.setAttribute("ry", String(options.rx));
+  track.setAttribute("rx", radius);
+  track.setAttribute("ry", radius);
   track.setAttribute("fill", "none");
-  track.setAttribute("stroke", options.dark ? "rgba(125, 211, 252, 0.11)" : "rgba(99, 102, 241, 0.09)");
-  track.setAttribute("stroke-width", "1.2");
+  track.setAttribute("stroke", options.dark ? "rgba(125, 211, 252, 0.11)" : "rgba(99, 102, 241, 0.10)");
+  track.setAttribute("stroke-width", "0.85");
   svg.appendChild(track);
 
   const appendSilkArc = (
@@ -433,39 +403,7 @@ export function buildCometSvgElement(
     arcLen: number,
     phaseOffsetPct: number,
     arcOpacityMul: number,
-    bloomColor: string,
   ) => {
-    // Wide ambient bloom + tight inner glow underneath the crisp silk core
-    if (!options.subtle) {
-      for (const pass of [
-        { scale: 0.66, width: 5.0, op: 0.30, blur: 3.8 },
-        { scale: 0.36, width: 2.8, op: 0.44, blur: 1.5 },
-      ]) {
-        const bLen = +(arcLen * pass.scale).toFixed(2);
-        const bGap = +(100 - bLen).toFixed(2);
-        const bDelay = -(((arcLen - bLen + phaseOffsetPct) / 100) * effectiveDur);
-        const bloom = doc.createElementNS(NS, "rect");
-        bloom.setAttribute("class", "pc-comet-bloom");
-        bloom.setAttribute("x", "0");
-        bloom.setAttribute("y", "0");
-        bloom.setAttribute("width", "100%");
-        bloom.setAttribute("height", "100%");
-        bloom.setAttribute("rx", String(options.rx));
-        bloom.setAttribute("ry", String(options.rx));
-        bloom.setAttribute("pathLength", "100");
-        bloom.setAttribute("stroke", bloomColor);
-        bloom.setAttribute(
-          "stroke-opacity",
-          String(+(pass.op * (options.dark ? 1.1 : 0.95) * arcOpacityMul * opacityScale).toFixed(3)),
-        );
-        bloom.setAttribute("stroke-width", String(pass.width));
-        bloom.setAttribute("stroke-dasharray", `${bLen} ${bGap}`);
-        bloom.style.animationDelay = `${bDelay.toFixed(3)}s`;
-        bloom.style.filter = `blur(${pass.blur}px)`;
-        svg.appendChild(bloom);
-      }
-    }
-
     for (const layer of layers) {
       const segLen = +(arcLen * layer.ratio).toFixed(2);
       const gap = +(100 - segLen).toFixed(2);
@@ -474,12 +412,14 @@ export function buildCometSvgElement(
 
       const rect = doc.createElementNS(NS, "rect");
       rect.setAttribute("class", "pc-comet-seg");
+      rect.setAttribute("fill", "none");
+      rect.setAttribute("stroke-linecap", "round");
       rect.setAttribute("x", "0");
       rect.setAttribute("y", "0");
       rect.setAttribute("width", "100%");
       rect.setAttribute("height", "100%");
-      rect.setAttribute("rx", String(options.rx));
-      rect.setAttribute("ry", String(options.rx));
+      rect.setAttribute("rx", radius);
+      rect.setAttribute("ry", radius);
       rect.setAttribute("pathLength", "100");
       rect.setAttribute("stroke", options.dark ? layer.darkColor : layer.lightColor);
       rect.setAttribute(
@@ -488,95 +428,115 @@ export function buildCometSvgElement(
       );
       rect.setAttribute("stroke-width", String(layer.width));
       rect.setAttribute("stroke-dasharray", `${segLen} ${gap}`);
-      rect.style.animationDelay = `${delaySec.toFixed(3)}s`;
+      rect.style.animationDelay = `${delaySec.toFixed(5)}s`;
       svg.appendChild(rect);
     }
   };
 
-  // Primary 0° Ice-Cyan arc
-  appendSilkArc(COMET_LAYERS, primaryLen, 0, 1, options.dark ? "#67e8f9" : "#0ea5e9");
-  // Counter-orbiting 180° Aurora-Violet echo arc
-  appendSilkArc(DUAL_ECHO_LAYERS, echoLen, 50, 0.72, options.dark ? "#c084fc" : "#8b5cf6");
+  // Primary 0° Aurora Hairline arc (36%)
+  appendSilkArc(COMET_LAYERS, primaryLen, 0, 1);
+  // Counter-orbiting 180° Aurora-Indigo echo arc (26%)
+  appendSilkArc(DUAL_ECHO_LAYERS, echoLen, 50 + primaryLen - echoLen, 0.72);
 
   return svg;
 }
 
-const PERIMETER_STEPS = 64;
-
-interface NativeRibbonSeg {
-  readonly lag: number;
-  readonly len: number;
-  readonly thick: number;
-  readonly opacity: number;
-  readonly lightColor: string;
-  readonly darkColor: string;
+// Share a single native preference subscription. Stay still until the first read.
+const motionListeners = new Set<() => void>();
+let reduceMotion = true;
+let stopMotion: (() => void) | undefined;
+function subscribeMotion(listener: () => void) {
+  motionListeners.add(listener);
+  if (!stopMotion) {
+    let stale = false;
+    const update = (value: boolean) => {
+      reduceMotion = value;
+      for (const notify of motionListeners) notify();
+    };
+    const subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", (value) => {
+      stale = true;
+      update(value);
+    });
+    void AccessibilityInfo.isReduceMotionEnabled().then((value) => {
+      if (!stale) update(value);
+    }).catch(() => {});
+    stopMotion = () => {
+      stale = true;
+      subscription.remove();
+      reduceMotion = true;
+      stopMotion = undefined;
+    };
+  }
+  return () => {
+    motionListeners.delete(listener);
+    if (!motionListeners.size) stopMotion?.();
+  };
 }
 
-function buildNativeDualSilkSegments(): readonly NativeRibbonSeg[] {
-  const segs: NativeRibbonSeg[] = [];
-  const primaryLight = ["#06b6d4", "#0284c7", "#2563eb", "#3b82f6", "#6366f1"];
-  const primaryDark = ["#ffffff", "#67e8f9", "#38bdf8", "#3b82f6", "#818cf8"];
-  const echoLight = ["#0ea5e9", "#2563eb", "#6366f1", "#7c3aed", "#9333ea"];
-  const echoDark = ["#f5f3ff", "#7dd3fc", "#818cf8", "#a78bfa", "#c084fc"];
-
-  // Primary 0° arc (10 smooth tapered micro-capsules)
-  for (let i = 0; i < 10; i += 1) {
-    const t = i / 9; // 0 = head, 1 = tail
-    const op = +(Math.pow(1 - t, 1.6) * 0.94 + 0.06).toFixed(3);
-    const thick = +(2.1 - t * 1.05).toFixed(2);
-    segs.push({
-      lag: i,
-      len: i === 0 ? 10 : 13,
-      thick,
-      opacity: op,
-      lightColor: sampleStops(primaryLight, t),
-      darkColor: sampleStops(primaryDark, t),
-    });
-  }
-
-  // Opposite 180° Aurora-Violet echo arc (6 tapered micro-capsules starting at half perimeter)
-  const oppositeOffset = PERIMETER_STEPS / 2;
-  for (let i = 0; i < 6; i += 1) {
-    const t = i / 5;
-    const op = +((Math.pow(1 - t, 1.6) * 0.9 + 0.06) * 0.72).toFixed(3);
-    const thick = +(1.85 - t * 0.9).toFixed(2);
-    segs.push({
-      lag: oppositeOffset + i,
-      len: i === 0 ? 10 : 13,
-      thick,
-      opacity: op,
-      lightColor: sampleStops(echoLight, t),
-      darkColor: sampleStops(echoDark, t),
-    });
-  }
-
-  return segs;
+function NativeMotionOverlay(props: Parameters<typeof NativeTruePerimeterComet>[0]) {
+  const reduced = useSyncExternalStore(subscribeMotion, () => reduceMotion, () => true);
+  return reduced ? null : <NativeTruePerimeterComet {...props} />;
 }
 
-const NATIVE_RIBBON_SEGMENTS: readonly NativeRibbonSeg[] = buildNativeDualSilkSegments();
+function buildNativeDualSilkTracks(w: number, h: number, radius: number) {
+  const steps = nativeCometSteps(w, h, radius);
+  const samples = sampleRoundedRectPerimeter(w, h, radius, steps);
+  const { headLen } = computeNativeCometSegmentLengths(w, h, radius, steps);
+  // Scheme 1B Aurora Hairline stops (head -> tail)
+  const primaryLight = ["#06b6d4", "#0ea5e9", "#2563eb", "#3b82f6", "#818cf8"];
+  const primaryDark = ["#f0f9ff", "#67e8f9", "#38bdf8", "#60a5fa", "#818cf8"];
+  const echoLight = ["#38bdf8", "#60a5fa", "#818cf8", "#a5b4fc", "#c4b5fd"];
+  const echoDark = ["#eef2ff", "#bae6fd", "#93c5fd", "#818cf8", "#a78bfa"];
 
-/**
- * True 60-120fps GPU-driven Dual-Star 180° rounded-rectangle perimeter silk ribbon for Android & iOS:
- * - Zero center fill (physically cannot cover card text)
- * - Exact trigonometric quarter-circle arcs & tangent angles at all 4 rounded corners
- * - Primary Ice-Cyan + opposite 180° Aurora-Violet echo glide smoothly at constant pixel speed
- */
+  return [false, true].flatMap((echo) => {
+    const head = buildShiftedTrack(samples, echo ? steps / 2 : 0, 0, 0, true);
+    const trail = buildNativeTrailTracks(w, h, radius, echo);
+    const fade = (lag: number) =>
+      (Math.pow(1 - lag, 1.98) * (echo ? 0.9 : 0.94) + 0.025) * (echo ? 0.72 : 1);
+    return [{ ...head, lengths: null, lags: null }, ...trail].map((track, i) => {
+      const t = i / trail.length;
+      // Uniformly spaced pill segments have constant opacity. Avoid a
+      // native interpolation node for each of those segments.
+      const { lags } = track;
+      const opacity = lags && lags.some((lag) => Math.abs(lag - lags[0]) > 1e-6)
+        ? lags.map(fade)
+        : fade(lags?.[0] ?? 0);
+      return {
+        ...track,
+        headLen,
+        thick: echo ? 0.85 - t * 0.42 : 1.05 - t * 0.55,
+        opacity,
+        lightColor: sampleStops(echo ? echoLight : primaryLight, t),
+        darkColor: sampleStops(echo ? echoDark : primaryDark, t),
+      };
+    });
+  });
+}
+
+// Preserve fractional layout dimensions for the measured pivot. Scale in local
+// axes, then rotate around the center and translate.
+const SEGMENT_WIDTH = 4;
+const SEGMENT_HEIGHT = 1;
+
+// Hollow dual-star ribbon. Only the native driver advances the tracks.
 const NativeTruePerimeterComet = memo(function NativeTruePerimeterComet({
   rx,
   durSec,
   effectMode,
   dark,
+  insetPx = -0.75,
 }: {
   rx: number;
   durSec: number;
   effectMode: RunningEffectMode;
   dark: boolean;
+  insetPx?: number;
 }) {
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const progress = useRef(new Animated.Value(0)).current;
   const subtle = effectMode === "subtle";
   const breathe = effectMode === "breathe";
-  const cycleMs = Math.round((subtle ? durSec * 1.45 : breathe ? 2100 : durSec) * 1000);
+  const cycleMs = breathe ? 2100 : Math.round((subtle ? durSec * 1.45 : durSec) * 1000);
   const opacityScale = subtle ? 0.62 : 1;
 
   useEffect(() => {
@@ -591,6 +551,7 @@ const NativeTruePerimeterComet = memo(function NativeTruePerimeterComet({
           toValue: 1,
           duration: cycleMs,
           easing: Easing.linear,
+          isInteraction: false,
           useNativeDriver,
         }),
       );
@@ -621,40 +582,32 @@ const NativeTruePerimeterComet = memo(function NativeTruePerimeterComet({
     };
   }, [cycleMs, progress]);
 
-  const samples = useMemo(
-    () => (size.w > 0 && size.h > 0 ? sampleRoundedRectPerimeter(size.w, size.h, rx, PERIMETER_STEPS) : []),
-    [rx, size.h, size.w],
-  );
-
+  const radius = centerlineRadius(rx, insetPx);
   const ribbonTracks = useMemo(() => {
-    if (samples.length === 0 || breathe) return [];
-    return NATIVE_RIBBON_SEGMENTS.map((seg) => {
-      const track = buildShiftedTrack(samples, seg.lag, seg.len / 2, seg.thick / 2);
+    if (breathe || size.w <= 0 || size.h <= 0) return [];
+    return buildNativeDualSilkTracks(size.w, size.h, radius).map((seg) => {
+      const interpolate = (outputRange: number[]) =>
+        progress.interpolate({ inputRange: seg.inputRange, outputRange });
+      const scaleX = seg.lengths
+        ? interpolate(seg.lengths.map((len) => len / SEGMENT_WIDTH))
+        : seg.headLen / SEGMENT_WIDTH;
       return {
-        seg,
+        head: !seg.lengths,
+        lightColor: seg.lightColor,
+        darkColor: seg.darkColor,
+        opacity: typeof seg.opacity === "number"
+          ? seg.opacity * opacityScale
+          : interpolate(seg.opacity.map((alpha) => alpha * opacityScale)),
         transform: [
-          {
-            translateX: progress.interpolate({
-              inputRange: track.inputRange,
-              outputRange: track.xs,
-            }),
-          },
-          {
-            translateY: progress.interpolate({
-              inputRange: track.inputRange,
-              outputRange: track.ys,
-            }),
-          },
-          {
-            rotate: progress.interpolate({
-              inputRange: track.inputRange,
-              outputRange: track.angles,
-            }),
-          },
+          { translateX: interpolate(seg.xs.map((x) => x - SEGMENT_WIDTH / 2)) },
+          { translateY: interpolate(seg.ys.map((y) => y - SEGMENT_HEIGHT / 2)) },
+          { rotate: progress.interpolate({ inputRange: seg.inputRange, outputRange: seg.angles }) },
+          { scaleX },
+          { scaleY: seg.thick / SEGMENT_HEIGHT },
         ],
       };
     });
-  }, [breathe, progress, samples]);
+  }, [breathe, opacityScale, progress, radius, size.h, size.w]);
 
   const breathOpacity = useMemo(
     () =>
@@ -672,6 +625,11 @@ const NativeTruePerimeterComet = memo(function NativeTruePerimeterComet({
         style={[
           styles.hollowRing,
           {
+            top: insetPx,
+            right: insetPx,
+            bottom: insetPx,
+            left: insetPx,
+            borderWidth: Math.abs(insetPx) <= 0.6 ? 1 : 1.5,
             borderRadius: rx,
             borderColor: dark ? "#60a5fa" : "#2563eb",
             opacity: breathOpacity,
@@ -685,13 +643,15 @@ const NativeTruePerimeterComet = memo(function NativeTruePerimeterComet({
     <View
       pointerEvents="none"
       onLayout={(e) => {
-        const nw = Math.round(e.nativeEvent.layout.width);
-        const nh = Math.round(e.nativeEvent.layout.height);
+        const { width: nw, height: nh } = e.nativeEvent.layout;
         if (nw !== size.w || nh !== size.h) setSize({ w: nw, h: nh });
       }}
-      style={styles.perimeterHost}
+      style={[
+        styles.perimeterHost,
+        { top: insetPx, right: insetPx, bottom: insetPx, left: insetPx },
+      ]}
     >
-      {ribbonTracks.map(({ seg, transform }, idx) => (
+      {ribbonTracks.map(({ head, darkColor, lightColor, opacity, transform }, idx) => (
         <Animated.View
           key={idx}
           pointerEvents="none"
@@ -699,11 +659,11 @@ const NativeTruePerimeterComet = memo(function NativeTruePerimeterComet({
             position: "absolute",
             top: 0,
             left: 0,
-            width: seg.len,
-            height: seg.thick,
-            borderRadius: seg.thick / 2,
-            backgroundColor: dark ? seg.darkColor : seg.lightColor,
-            opacity: +(seg.opacity * opacityScale).toFixed(3),
+            width: SEGMENT_WIDTH,
+            height: SEGMENT_HEIGHT,
+            borderRadius: head ? SEGMENT_HEIGHT / 2 : 0,
+            backgroundColor: dark ? darkColor : lightColor,
+            opacity,
             transform,
           }}
         />
@@ -714,7 +674,7 @@ const NativeTruePerimeterComet = memo(function NativeTruePerimeterComet({
 
 /**
  * Unified card frame (Plan A Orthogonal Selection + Dual-Star Inverse-Alpha Silk v2):
- * - Running state renders Dual-Star Silk perimeter comet (SVG on Web, 64-step hollow ribbon on RN)
+ * - Running state renders Dual-Star Silk perimeter comet (SVG on Web, adaptive hollow ribbon on RN)
  * - Selected state renders a crisp 3px left accent bar + subtle elevation shadow without fighting status tints
  */
 export const CometCardFrame = memo(function CometCardFrame({
@@ -807,11 +767,12 @@ export const CometCardFrame = memo(function CometCardFrame({
 export function RunningCometOverlay({
   active,
   rx = 10,
-  lenPct = 42,
-  durSec = 3.2,
+  lenPct = 52,
+  durSec = 2.8,
   effectMode = "comet",
   platform,
   theme,
+  insetPx = -0.75,
 }: {
   active: boolean;
   rx?: number;
@@ -820,40 +781,38 @@ export function RunningCometOverlay({
   effectMode?: RunningEffectMode;
   platform: "ios" | "android" | "web";
   theme: Theme;
+  insetPx?: number;
 }) {
   const reactId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const anchorId = `pc-comet-${reactId}`;
   const dark = isDarkTheme(theme);
-  const useWebComet = platform === "web" && effectMode !== "breathe";
+  const useWebComet = platform === "web";
 
   useEffect(() => {
     if (!active || !useWebComet) return;
-    const doc = (globalThis as unknown as { document?: any }).document;
-    if (!doc || !ensureCometKeyframesOnWeb()) return;
-
-    const host = doc.getElementById(anchorId)?.parentElement;
-    if (!host) return;
-    const prevPos = host.style.position;
-    if (!prevPos || prevPos === "static") host.style.position = "relative";
-
-    const existing = host.querySelector(`[${COMET_SVG_ATTR}]`);
-    if (existing) existing.remove();
-
-    const releaseVisibility = acquireWebCometVisibilityPause(doc);
-    const svgEl = buildCometSvgElement(doc, {
-      rx,
-      lenPct,
-      durSec,
-      dark,
-      subtle: effectMode === "subtle",
-    });
-    host.appendChild(svgEl);
-
+    const doc = globalThis.document;
+    const host = doc?.getElementById(anchorId)?.parentElement;
+    if (!host || !ensureCometKeyframesOnWeb(doc)) return;
+    let overlay: Element;
+    if (effectMode === "breathe") {
+      const ring = doc.createElement("div");
+      ring.setAttribute("aria-hidden", "true");
+      ring.setAttribute("data-pc-breathe", dark ? "dark" : "light");
+      Object.assign(ring.style, {
+        position: "absolute", inset: `${insetPx}px`, pointerEvents: "none",
+        borderRadius: `${rx}px`, border: `1.5px solid ${dark ? "#60a5fa" : "#2563eb"}`,
+      });
+      overlay = ring;
+    } else {
+      overlay = buildCometSvgElement(doc, { rx, lenPct, durSec, dark, subtle: effectMode === "subtle", insetPx });
+    }
+    const detach = attachWebOverlay(host, overlay);
+    const release = acquireWebCometVisibilityPause(doc);
     return () => {
-      svgEl.remove();
-      releaseVisibility();
+      detach();
+      release();
     };
-  }, [active, anchorId, dark, durSec, effectMode, lenPct, rx, useWebComet]);
+  }, [active, anchorId, dark, durSec, effectMode, insetPx, lenPct, rx, useWebComet]);
 
   if (!active) return null;
 
@@ -862,11 +821,12 @@ export function RunningCometOverlay({
   }
 
   return (
-    <NativeTruePerimeterComet
+    <NativeMotionOverlay
       rx={rx}
       durSec={durSec}
       effectMode={effectMode}
       dark={dark}
+      insetPx={insetPx}
     />
   );
 }
@@ -884,10 +844,6 @@ const styles = StyleSheet.create({
   },
   perimeterHost: {
     position: "absolute",
-    top: -0.75,
-    right: -0.75,
-    bottom: -0.75,
-    left: -0.75,
     overflow: "visible",
   },
   hollowRing: {

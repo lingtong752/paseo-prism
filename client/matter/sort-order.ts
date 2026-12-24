@@ -171,84 +171,87 @@ function statusSortRank(status: MatterCard["status"]): number {
   }
 }
 
-/**
- * Deterministic client-side sort helper used for instant optimistic UI feedback when switching
- * sort mode (`default` | `created` | `manual`) or dragging cards before the RPC response returns.
- * Mirrors the server sort semantics cleanly.
- */
-export function sortMatterCards(
-  cards: readonly MatterCard[],
-  sortMode: MatterSortMode,
-  manualOrder: readonly string[],
-): MatterCard[] {
-  const copy = [...cards];
+function compareDefaultMatterCards(a: MatterCard, b: MatterCard): number {
+  if (a.archived !== b.archived) return a.archived ? 1 : -1;
 
-  if (sortMode === "created") {
-    return copy.sort((a, b) => {
-      if (a.archived !== b.archived) return a.archived ? 1 : -1;
-      const createdDiff = parseIsoMs(b.createdAt) - parseIsoMs(a.createdAt);
-      if (createdDiff !== 0) return createdDiff;
-      return a.agentId.localeCompare(b.agentId);
-    });
-  }
-
-  if (sortMode === "manual") {
-    const rankMap = new Map<string, number>();
-    manualOrder.forEach((id, index) => {
-      if (!rankMap.has(id)) rankMap.set(id, index);
-    });
-
-    return copy.sort((a, b) => {
-      const rankA = rankMap.get(a.agentId);
-      const rankB = rankMap.get(b.agentId);
-      if (rankA !== undefined && rankB !== undefined) {
-        if (rankA !== rankB) return rankA - rankB;
-      } else if (rankA !== undefined) {
-        return -1;
-      } else if (rankB !== undefined) {
-        return 1;
-      }
-
-      if (a.archived !== b.archived) return a.archived ? 1 : -1;
-      const ra = statusSortRank(a.status);
-      const rb = statusSortRank(b.status);
-      if (ra !== rb) return ra - rb;
-      const createdDiff = parseIsoMs(b.createdAt) - parseIsoMs(a.createdAt);
-      if (createdDiff !== 0) return createdDiff;
-      return a.agentId.localeCompare(b.agentId);
-    });
-  }
-
-  // Default mode: unarchived first, archived sorted by archivedAt desc;
-  // unarchived grouped by status rank -> statusChangedAt/completedAt desc -> createdAt desc -> agentId asc.
-  return copy.sort((a, b) => {
-    if (a.archived !== b.archived) return a.archived ? 1 : -1;
-
-    if (a.archived && b.archived) {
-      const archivedTimeA = parseIsoMs(a.archivedAt ?? a.completedAt ?? a.createdAt);
-      const archivedTimeB = parseIsoMs(b.archivedAt ?? b.completedAt ?? b.createdAt);
-      if (archivedTimeB !== archivedTimeA) return archivedTimeB - archivedTimeA;
-      const createdDiff = parseIsoMs(b.createdAt) - parseIsoMs(a.createdAt);
-      if (createdDiff !== 0) return createdDiff;
-      return a.agentId.localeCompare(b.agentId);
-    }
-
-    const ra = statusSortRank(a.status);
-    const rb = statusSortRank(b.status);
-    if (ra !== rb) return ra - rb;
-
-    const primaryTimeA =
-      a.status === "done"
-        ? parseIsoMs(a.completedAt ?? a.statusChangedAt ?? a.createdAt)
-        : parseIsoMs(a.statusChangedAt ?? a.createdAt);
-    const primaryTimeB =
-      b.status === "done"
-        ? parseIsoMs(b.completedAt ?? b.statusChangedAt ?? b.createdAt)
-        : parseIsoMs(b.statusChangedAt ?? b.createdAt);
-    if (primaryTimeB !== primaryTimeA) return primaryTimeB - primaryTimeA;
+  if (a.archived && b.archived) {
+    const archivedTimeA = parseIsoMs(a.archivedAt ?? a.completedAt ?? a.createdAt);
+    const archivedTimeB = parseIsoMs(b.archivedAt ?? b.completedAt ?? b.createdAt);
+    if (archivedTimeB !== archivedTimeA) return archivedTimeB - archivedTimeA;
 
     const createdDiff = parseIsoMs(b.createdAt) - parseIsoMs(a.createdAt);
     if (createdDiff !== 0) return createdDiff;
+
     return a.agentId.localeCompare(b.agentId);
-  });
+  }
+
+  const ra = statusSortRank(a.status);
+  const rb = statusSortRank(b.status);
+  if (ra !== rb) return ra - rb;
+
+  const primaryTimeA =
+    a.status === "done"
+      ? parseIsoMs(a.completedAt ?? a.statusChangedAt ?? a.createdAt)
+      : parseIsoMs(a.statusChangedAt ?? a.createdAt);
+  const primaryTimeB =
+    b.status === "done"
+      ? parseIsoMs(b.completedAt ?? b.statusChangedAt ?? b.createdAt)
+      : parseIsoMs(b.statusChangedAt ?? b.createdAt);
+  if (primaryTimeB !== primaryTimeA) return primaryTimeB - primaryTimeA;
+
+  const createdDiff = parseIsoMs(b.createdAt) - parseIsoMs(a.createdAt);
+  if (createdDiff !== 0) return createdDiff;
+
+  return a.agentId.localeCompare(b.agentId);
+}
+
+/**
+ * Sorts matter cards according to the selected workspace sort mode:
+ * - `"default"`: Unarchived first, grouped by status priority (`waiting_user` > `error` > `review` > `working` > `done`),
+ *   ordered by `completedAt` (done) / `statusChangedAt` (active) desc, then `createdAt` desc, `agentId` asc;
+ *   archived cards at the end by `archivedAt` desc.
+ * - `"created"`: Strictly ordered by `createdAt` desc (newest first), with `agentId` asc as stable tie-breaker.
+ * - `"manual"`: Ordered by `manualOrder` index asc; cards not present in `manualOrder` are placed after
+ *   manually ordered cards and sorted among themselves using the `"default"` comparator.
+ */
+export function sortMatterCards(
+  matters: readonly MatterCard[],
+  sortMode: MatterSortMode = "default",
+  manualOrder: readonly string[] = [],
+): MatterCard[] {
+  const sorted = [...matters];
+
+  if (sortMode === "created") {
+    sorted.sort((a, b) => {
+      const createdDiff = parseIsoMs(b.createdAt) - parseIsoMs(a.createdAt);
+      if (createdDiff !== 0) return createdDiff;
+      return a.agentId.localeCompare(b.agentId);
+    });
+    return sorted;
+  }
+
+  if (sortMode === "manual") {
+    const orderIndex = new Map<string, number>();
+    for (let i = 0; i < manualOrder.length; i += 1) {
+      const id = manualOrder[i]?.trim();
+      if (id && !orderIndex.has(id)) {
+        orderIndex.set(id, i);
+      }
+    }
+
+    sorted.sort((a, b) => {
+      const ia = orderIndex.get(a.agentId);
+      const ib = orderIndex.get(b.agentId);
+      if (ia !== undefined && ib !== undefined) {
+        return ia - ib;
+      }
+      if (ia !== undefined) return -1;
+      if (ib !== undefined) return 1;
+      return compareDefaultMatterCards(a, b);
+    });
+    return sorted;
+  }
+
+  sorted.sort(compareDefaultMatterCards);
+  return sorted;
 }

@@ -1,3 +1,4 @@
+import type { PluginClientContext } from "@getpaseo/plugin/client";
 import {
   asideHasMessagesKey,
   asideTitleKey,
@@ -20,12 +21,6 @@ export {
   reviewSourceKey,
   sourceKey,
 };
-
-export type CompanionView = "aside" | "review";
-
-export function normalizeCompanionView(view?: string | null): CompanionView {
-  return view === "review" ? "review" : "aside";
-}
 
 export type WorkerLike = {
   status: "initializing" | "running" | "idle" | "error" | "closed";
@@ -73,6 +68,7 @@ export function sideChatSource(agent: { metadata: Readonly<Record<string, unknow
   return null;
 }
 
+/** Legacy filter kept solely to keep historical background reviewer sessions excluded from subagent/board lists. */
 export function isReviewAgent(agent: { metadata: Readonly<Record<string, unknown>> }): boolean {
   const marker = agent.metadata[reviewSourceKey];
   return typeof marker === "string" && marker.trim().length > 0;
@@ -86,6 +82,63 @@ export function isNativeSubagent(agent: {
   if (sideChatSource(agent)) return false;
   if (isReviewAgent(agent)) return false;
   return true;
+}
+
+export function canLaunchSideChat(agent: {
+  metadata?: Readonly<Record<string, unknown>>;
+  parentAgent?: unknown;
+  parentAgentId?: string | null;
+  status?: string;
+  archivedAt?: string | null;
+} | null | undefined): boolean {
+  if (!agent || agent.archivedAt || agent.status === "closed" || agent.parentAgent || agent.parentAgentId) {
+    return false;
+  }
+  const snapshot = { metadata: agent.metadata ?? {} };
+  return !sideChatSource(snapshot) && !isReviewAgent(snapshot);
+}
+
+/** The list's cached empty state is only a hint. Check each target just before archiving. */
+export async function archiveEmptySideChats(
+  paseo: PluginClientContext["paseo"],
+  parentId: string,
+  ids: readonly string[],
+) {
+  const archived: string[] = [];
+  const skipped: string[] = [];
+  const failed: string[] = [];
+  for (const id of ids) {
+    try {
+      const ref = paseo.agents.ref(id);
+      const snapshot = await ref.refresh();
+      if (!snapshot) {
+        failed.push(id);
+        continue;
+      }
+      const { agent } = snapshot;
+      const metadata = agent.metadata ?? {};
+      if (
+        sideChatSource({ metadata }) !== parentId ||
+        agent.archivedAt || agent.status !== "idle" || agent.backgroundWork?.count ||
+        agent.lastUserMessageAt || agent.activeTurn || agent.nextTurnPending || metadata[asideHasMessagesKey]
+      ) {
+        skipped.push(id);
+        continue;
+      }
+      const page = await ref.timeline.refetch({ direction: "tail", projection: "projected", limit: 1 });
+      if (page.error) {
+        failed.push(id);
+      } else if (page.entries.length || page.hasOlder) {
+        skipped.push(id);
+      } else {
+        await ref.archive();
+        archived.push(id);
+      }
+    } catch {
+      failed.push(id);
+    }
+  }
+  return { archived, skipped, failed };
 }
 
 export function formatRelativeTimeZh(input: string | number | Date | null | undefined, nowMs = Date.now()): string {
@@ -119,7 +172,7 @@ export function relatedGroup(agent: RelatedAgentLike, hostId: string, parentId: 
   if (agent.status === "closed") return null;
   if (agent.parentAgent?.hostId !== hostId || agent.parentAgent.id !== parentId) return null;
   if (typeof agent.metadata[reviewSourceKey] === "string" && agent.metadata[reviewSourceKey]) {
-    // Background AI reviewers belong to the AI Review tab, not side chats or subagent progress.
+    // Keep legacy background reviewer sessions excluded from side chats and subagent progress.
     return null;
   }
   if (sideChatSource(agent) === parentId) {
@@ -295,7 +348,7 @@ export function extractAssistantReplies(
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
     if (entry.item.type !== "assistant_message") continue;
-    const text = entry.item.text?.trim();
+    const text = entry.item.text?.trimEnd();
     if (!text) continue;
     const seq = typeof entry.seq === "number" ? entry.seq : index;
     const key = `${seq}:${text.length}:${text.slice(0, 32)}`;
@@ -325,7 +378,7 @@ export function formatAnnotatedCitations(
   maxCharsPerBlock = 1200,
 ): string | null {
   const valid = items
-    .map((item) => ({ text: item.text.trim(), note: item.note?.trim() ?? "" }))
+    .map((item) => ({ text: item.text.trimEnd(), note: item.note?.trim() ?? "" }))
     .filter((item) => item.text.length > 0);
   if (valid.length === 0) return null;
 

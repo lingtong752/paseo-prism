@@ -75,30 +75,11 @@ export function formatSideChatPillPresentation(counts: AgentStatusCounts, t: Sta
   };
 }
 
-export function formatReviewPillPresentation(input: {
-  running: number;
-  error: number;
-}, t: StatusTranslate): {
-  label: string;
-  dotColor: "accent" | "statusDanger" | null;
-  tone: "running" | "error" | "idle";
-} {
-  if (input.running > 0) {
-    return { label: t("pill.reviewRunning"), dotColor: "accent", tone: "running" };
-  }
-  if (input.error > 0) {
-    return { label: t("pill.reviewError"), dotColor: "statusDanger", tone: "error" };
-  }
-  return { label: t("pill.review"), dotColor: null, tone: "idle" };
-}
-
 export function formatWorkspaceStatusBadge(input: {
   asidePermission: number;
   asideError: number;
   asideRunning: number;
   asideUnread: number;
-  reviewRunning: number;
-  reviewError: number;
 }, t: StatusTranslate): {
   icon: string;
   label: string;
@@ -118,31 +99,10 @@ export function formatWorkspaceStatusBadge(input: {
       tone: "danger",
     };
   }
-  if (input.reviewError > 0) {
-    return {
-      icon: "AlertCircle",
-      label: t("badge.reviewError"),
-      tone: "danger",
-    };
-  }
-  if (input.asideRunning > 0 && input.reviewRunning > 0) {
-    return {
-      icon: "MessagesSquare",
-      label: t("badge.bothRunning"),
-      tone: "info",
-    };
-  }
   if (input.asideRunning > 0) {
     return {
       icon: "MessagesSquare",
       label: input.asideRunning > 1 ? t("badge.runningCount", { count: input.asideRunning }) : t("badge.running"),
-      tone: "info",
-    };
-  }
-  if (input.reviewRunning > 0) {
-    return {
-      icon: "ShieldCheck",
-      label: t("badge.reviewRunning"),
       tone: "info",
     };
   }
@@ -166,4 +126,88 @@ export function formatCompactAge(iso: string | null, t: StatusTranslate, now: nu
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return t("age.hours", { count: hours });
   return t("age.days", { count: Math.floor(hours / 24) });
+}
+
+function mapIndicatorToLiveStatus(indicator: string): LiveStatusKey {
+  switch (indicator) {
+    case "needs_input":
+      return "permission";
+    case "failed":
+      return "error";
+    case "running":
+    case "waiting":
+      return "running";
+    case "attention":
+      return "unread";
+    default:
+      return "idle";
+  }
+}
+
+function mergeStatusPriority(a: LiveStatusKey, b: LiveStatusKey): LiveStatusKey {
+  const rank: Record<LiveStatusKey, number> = {
+    permission: 0,
+    error: 1,
+    running: 2,
+    unread: 3,
+    idle: 4,
+  };
+  return rank[a] <= rank[b] ? a : b;
+}
+
+export interface AsideCounts {
+  permission: number;
+  error: number;
+  running: number;
+  unread: number;
+  hasRunning: boolean;
+}
+
+export function summarizeWorkspaceStatus(
+  workspace: { indicator: string; status: string },
+  counts: AsideCounts | undefined,
+  companionStatus: boolean,
+) {
+  const aside = companionStatus ? counts : undefined;
+  const companion: LiveStatusKey = aside?.permission ? "permission" : aside?.error ? "error"
+    : aside?.running ? "running" : aside?.unread ? "unread" : "idle";
+  const native = mapIndicatorToLiveStatus(workspace.indicator);
+  return {
+    status: mergeStatusPriority(native, companion),
+    companion,
+    hasRunning: native === "running" || mapIndicatorToLiveStatus(workspace.status) === "running"
+      || Boolean(aside?.running || aside?.hasRunning),
+  };
+}
+
+// Synchronous lock also covers two presses before React commits the busy flag.
+export function createArchiveGuard() {
+  let target: string | null = null;
+  let sequence = 0;
+  let pending = false;
+  return {
+    select(key: string | null) {
+      if (pending) return false;
+      target = key;
+      return true;
+    },
+    begin(key: string) {
+      if (pending || key !== target) return null;
+      pending = true;
+      return ++sequence;
+    },
+    current(key: string, id: number) {
+      return pending && target === key && sequence === id;
+    },
+    finish(key: string, id: number) {
+      if (!this.current(key, id)) return false;
+      pending = false;
+      return true;
+    },
+    invalidate() {
+      target = null;
+      pending = false;
+      sequence++;
+    },
+  };
 }

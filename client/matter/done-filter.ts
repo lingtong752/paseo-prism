@@ -4,7 +4,7 @@ import type { MatterTranslate } from "./messages";
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 export type MatterBoardSection = "active" | "done" | "archived";
-export type MatterTimeRangePreset = "1d" | "7d" | "30d" | "custom" | "all";
+export type MatterTimeRangePreset = "today" | "1d" | "7d" | "30d" | "custom" | "all";
 export type MatterCustomRangeMode = "days" | "dates";
 export type MatterTimeRangeError = "invalidDays" | "invalidStart" | "invalidEnd" | "invalidRange";
 
@@ -164,6 +164,8 @@ export function parseMatterTimeRange(state: MatterFilterState, nowMs: number): P
   switch (state.preset) {
     case "all":
       return { startMs: null, endMs: null, error: null };
+    case "today":
+      return { startMs: new Date(nowMs).setHours(0, 0, 0, 0), endMs: nowMs, error: null };
     case "1d":
       return { startMs: nowMs - 1 * MS_PER_DAY, endMs: nowMs, error: null };
     case "7d":
@@ -280,8 +282,10 @@ export function formatTimeFilterButtonLabel(state: MatterFilterState, t: MatterT
   switch (state.preset) {
     case "all":
       return t("all");
+    case "today":
+      return t("today");
     case "1d":
-      return t("lastDays", { count: 1 });
+      return t("last24Hours");
     case "7d":
       return t("lastDays", { count: 7 });
     case "30d":

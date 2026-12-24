@@ -11,6 +11,7 @@ const PARENT_PILL_SELECTOR = '[data-testid="composer-parent-agent-pill"]';
 const PARENT_IDLE_DOT_ATTR = "data-paseo-companion-hide-idle-dot";
 export const PILL_TONE_ATTR = "data-companion-pill-tone";
 export const PILL_ACCENT_VAR = "--pc-pill-accent";
+const PILL_HOVER_ACCENT_VAR = "--pc-pill-hover-accent";
 const PILL_BG_VAR = "--pc-pill-bg";
 const PILL_HOVER_BG_VAR = "--pc-pill-hover-bg";
 const PILL_BORDER_VAR = "--pc-pill-border";
@@ -43,6 +44,8 @@ ${SUBAGENT_SEG_ALL_SELECTOR} {
 }
 
 [${PARENT_IDLE_DOT_ATTR}="true"],
+/* A hot swap can briefly leave two bundles attached to the same pill. */
+${SUBAGENT_HEADER_SELECTOR} > [${SUBAGENT_ICON_ATTR}="true"] ~ [${SUBAGENT_ICON_ATTR}="true"],
 [${SUBAGENT_NATIVE_MARK_ATTR}="true"] {
   display: none !important;
 }
@@ -72,6 +75,13 @@ ${SUBAGENT_HEADER_SELECTOR}[${PILL_TONE_ATTR}="active"]:hover,
 ${PARENT_PILL_SELECTOR}[${PILL_TONE_ATTR}="active"]:hover {
   background-color: var(${PILL_HOVER_BG_VAR}, #e2ecfd) !important;
   border-color: var(${PILL_HOVER_BORDER_VAR}, #a5c3fa) !important;
+}
+
+${SUBAGENT_HEADER_SELECTOR}[${PILL_TONE_ATTR}="active"]:hover,
+${PARENT_PILL_SELECTOR}[${PILL_TONE_ATTR}="active"]:hover,
+${SUBAGENT_HEADER_SELECTOR}[${PILL_TONE_ATTR}="active"]:hover *,
+${PARENT_PILL_SELECTOR}[${PILL_TONE_ATTR}="active"]:hover * {
+  color: var(${PILL_HOVER_ACCENT_VAR}) !important;
 }
 `;
 
@@ -161,7 +171,10 @@ function sampleMarkAccentColor(
   for (const node of candidates) {
     const style = getComputedStyleFn(node);
     if (!style) continue;
-    for (const prop of ["backgroundColor", "stroke", "borderTopColor", "color"]) {
+    // Inherited text and zero-width border colors may be our own previous tone.
+    const props = ["backgroundColor", "stroke", "fill"];
+    if (Number.parseFloat(style.borderTopWidth) > 0) props.push("borderTopColor");
+    for (const prop of props) {
       const value = style[prop];
       if (isUsableColor(value) && !isNeutralGrayColor(value)) {
         return value;
@@ -197,6 +210,25 @@ function mixOpaqueHex(
   return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
 }
 
+function luminance(hex: string) {
+  const [r, g, b] = parseRgbTuple(hex)!.slice(0, 3).map((n) => {
+    const v = n / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function readableAccent(accent: [number, number, number], bg: string) {
+  const base = luminance(bg) + 0.05;
+  const target: [number, number, number] = base >= 0.225 ? [0, 0, 0] : [255, 255, 255];
+  for (let step = 0; step < 20; step++) {
+    const color = mixOpaqueHex(accent, target, step / 20);
+    const ratio = (luminance(color) + 0.05) / base;
+    if (Math.max(ratio, 1 / ratio) >= 4.5) return color;
+  }
+  return mixOpaqueHex(target, target, 0);
+}
+
 export interface OpaqueActivePillTokens {
   readonly bg: string;
   readonly hoverBg: string;
@@ -212,7 +244,7 @@ export interface OpaqueActivePillTokens {
 export function buildOpaqueActivePillTokens(
   accentColor: string,
   surfaceColor?: string | null,
-): OpaqueActivePillTokens {
+): OpaqueActivePillTokens & { readonly fg: string; readonly hoverFg: string } {
   const parsedSurface = parseRgbTuple(surfaceColor);
   const surface: [number, number, number] =
     parsedSurface && parsedSurface[3] >= 0.9
@@ -222,9 +254,12 @@ export function buildOpaqueActivePillTokens(
   const accent: [number, number, number] = [parsedAccent[0], parsedAccent[1], parsedAccent[2]];
   const luma = (0.299 * surface[0] + 0.587 * surface[1] + 0.114 * surface[2]) / 255;
   const dark = luma < 0.45;
+  const bg = mixOpaqueHex(surface, accent, dark ? 0.16 : 0.09);
+  const hoverBg = mixOpaqueHex(surface, accent, dark ? 0.23 : 0.14);
   return {
-    bg: mixOpaqueHex(surface, accent, dark ? 0.16 : 0.09),
-    hoverBg: mixOpaqueHex(surface, accent, dark ? 0.23 : 0.14),
+    bg, hoverBg,
+    fg: readableAccent(accent, bg),
+    hoverFg: readableAccent(accent, hoverBg),
     border: mixOpaqueHex(surface, accent, dark ? 0.34 : 0.28),
     hoverBorder: mixOpaqueHex(surface, accent, dark ? 0.46 : 0.4),
     shadow: dark ? "0 2px 8px rgba(0, 0, 0, 0.36)" : "0 1px 4px rgba(15, 23, 42, 0.08)",
@@ -276,7 +311,8 @@ function applyActivePillTone(
   }
   const surface = resolveOpaqueSurfaceColor(el, doc, getComputedStyleFn);
   const tokens = buildOpaqueActivePillTokens(accent, surface);
-  setStylePropIfChanged(el, PILL_ACCENT_VAR, accent);
+  setStylePropIfChanged(el, PILL_ACCENT_VAR, tokens.fg);
+  setStylePropIfChanged(el, PILL_HOVER_ACCENT_VAR, tokens.hoverFg);
   setStylePropIfChanged(el, PILL_BG_VAR, tokens.bg);
   setStylePropIfChanged(el, PILL_HOVER_BG_VAR, tokens.hoverBg);
   setStylePropIfChanged(el, PILL_BORDER_VAR, tokens.border);
@@ -285,9 +321,9 @@ function applyActivePillTone(
 }
 
 function clearActivePillTone(el: any): void {
-  if (el.hasAttribute?.(PILL_TONE_ATTR)) {
-    el.removeAttribute(PILL_TONE_ATTR);
-  }
+  if (!el.hasAttribute?.(PILL_TONE_ATTR)) return;
+  el.removeAttribute(PILL_TONE_ATTR);
+  el.style?.removeProperty?.(PILL_HOVER_ACCENT_VAR);
   el.style?.removeProperty?.(PILL_ACCENT_VAR);
   el.style?.removeProperty?.(PILL_BG_VAR);
   el.style?.removeProperty?.(PILL_HOVER_BG_VAR);
@@ -296,45 +332,50 @@ function clearActivePillTone(el: any): void {
   el.style?.removeProperty?.(PILL_SHADOW_VAR);
 }
 
-/**
- * Harmonizes composer pill icon-to-label spacing, applies soft tinted status backgrounds,
- * and equips Paseo's native Subagents pill with the same 16x16 / 1.35px line icon when idle
- * (auto-hiding and tinting the pill background whenever a live native status mark appears).
- * Strictly Web / Electron only; safe no-op on iOS / Android / GPUI.
- */
-let hideNativeSubagentOwners = 0;
-const HIDE_INSTANCE_TOKEN = `h_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+const hideKey = Symbol.for("paseo.prism.hideNativeSubagent");
+const harmonyKey = Symbol.for("paseo.prism.pillHarmony");
+interface SharedOwner {
+  count: number;
+  dispose(): void;
+}
 
-/**
- * Ref-counted helper that hides Paseo's redundant native `subagents-track-header` pill on Desktop/Web
- * whenever the fused Task Board (`enableMatterBoard`) is active. Uses a per-instance token so
- * hot-reload teardown of an older plugin bundle can never clear a newly mounted bundle's hide state.
- */
-export function acquireHideNativeSubagentPillOnWeb(): () => void {
-  const doc = (globalThis as unknown as { document?: WebDocLike }).document;
-  const root = doc?.documentElement;
-  if (!root || typeof root.setAttribute !== "function") return () => {};
-
-  hideNativeSubagentOwners += 1;
-  if (root.getAttribute?.(HIDE_NATIVE_SUBAGENT_ROOT_ATTR) !== HIDE_INSTANCE_TOKEN) {
-    root.setAttribute(HIDE_NATIVE_SUBAGENT_ROOT_ATTR, HIDE_INSTANCE_TOKEN);
-  }
-
+// Keep leases on the document itself so either bundle can be released first.
+function acquire(doc: WebDocLike, key: typeof hideKey | typeof harmonyKey, install: () => () => void) {
+  const shared = doc as WebDocLike & Partial<Record<typeof key, SharedOwner>>;
+  const owner = shared[key] ??= { count: 0, dispose: install() };
+  owner.count++;
   let released = false;
   return () => {
     if (released) return;
     released = true;
-    hideNativeSubagentOwners = Math.max(0, hideNativeSubagentOwners - 1);
-    if (
-      hideNativeSubagentOwners === 0 &&
-      root.getAttribute?.(HIDE_NATIVE_SUBAGENT_ROOT_ATTR) === HIDE_INSTANCE_TOKEN
-    ) {
-      root.removeAttribute?.(HIDE_NATIVE_SUBAGENT_ROOT_ATTR);
+    if (--owner.count === 0 && shared[key] === owner) {
+      delete shared[key];
+      owner.dispose();
     }
   };
 }
 
+export function acquireHideNativeSubagentPillOnWeb(doc: WebDocLike = globalThis.document): () => void {
+  const root = doc?.documentElement;
+  if (!root?.setAttribute) return () => {};
+  return acquire(doc, hideKey, () => {
+    const token = `h_${Date.now()}_${Math.random()}`;
+    root.setAttribute(HIDE_NATIVE_SUBAGENT_ROOT_ATTR, token);
+    return () => {
+      if (root.getAttribute?.(HIDE_NATIVE_SUBAGENT_ROOT_ATTR) === token) {
+        root.removeAttribute?.(HIDE_NATIVE_SUBAGENT_ROOT_ATTR);
+      }
+    };
+  });
+}
+
 export function installComposerPillHarmony(): () => void {
+  const doc = globalThis.document;
+  if (!doc?.body || !doc.querySelectorAll) return () => {};
+  return acquire(doc, harmonyKey, () => installHarmonyObserver(doc));
+}
+
+function installHarmonyObserver(doc: WebDocLike) {
   const g = globalThis as unknown as {
     document?: WebDocLike;
     window?: {
@@ -342,16 +383,27 @@ export function installComposerPillHarmony(): () => void {
       requestAnimationFrame?: (cb: () => void) => number;
       cancelAnimationFrame?: (id: number) => void;
     };
-    MutationObserver?: new (cb: () => void) => {
+    MutationObserver?: new (cb: (records: MutationRecord[]) => void) => {
       observe(target: any, opts: Record<string, boolean | string[]>): void;
       disconnect(): void;
     };
   };
 
-  const doc = g.document;
-  if (!doc || !doc.body || typeof doc.querySelectorAll !== "function") {
-    return () => {};
+  const computed = g.window?.getComputedStyle?.bind(g.window);
+  const icons = new WeakSet<object>();
+  const marks = new WeakSet<object>();
+  const toned = new WeakSet<object>();
+
+  function setTone(el: any, accent: string | null) {
+    if (accent) {
+      if (!toned.has(el) && el.hasAttribute?.(PILL_TONE_ATTR)) return;
+      toned.add(el);
+      applyActivePillTone(el, accent, doc, computed);
+    } else if (toned.delete(el)) {
+      clearActivePillTone(el);
+    }
   }
+  let disposed = false;
 
   const prevStyle = doc.getElementById(STYLE_ID);
   prevStyle?.remove?.();
@@ -365,63 +417,59 @@ export function installComposerPillHarmony(): () => void {
   let syncing = false;
 
   function syncSubagentHeaders() {
-    if (syncing || !doc) return;
+    if (disposed || syncing || doc.getElementById(STYLE_ID) !== styleEl) return;
     syncing = true;
+    observer?.disconnect();
     try {
       const nativeSubagentHidden = Boolean(
         doc.documentElement?.hasAttribute?.(HIDE_NATIVE_SUBAGENT_ROOT_ATTR),
       );
-      if (!nativeSubagentHidden) {
-        const headers = doc.querySelectorAll(SUBAGENT_HEADER_SELECTOR);
-        for (const header of headers) {
-          if (!header || typeof header.querySelector !== "function") continue;
-          const seg0 = header.querySelector(SUBAGENT_SEG0_SELECTOR);
-          const hasNativeMark = Boolean(seg0 && seg0.children && seg0.children.length > 1);
-          const nativeDot = hasNativeMark && seg0 ? seg0.firstElementChild : null;
+      for (const header of doc.querySelectorAll(SUBAGENT_HEADER_SELECTOR)) {
+        if (!header || typeof header.querySelector !== "function") continue;
+        // A remounted bundle has a fresh WeakSet. Adopt only our direct child
+        // marker, never the host's segments, nested rings or another pill.
+        const existing = Array.from(header.children as Iterable<any>).filter(node =>
+          node.getAttribute?.(SUBAGENT_ICON_ATTR) === "true");
+        let iconEl = existing.find(node => icons.has(node)) ?? existing[0];
+        for (const node of existing) if (node !== iconEl) node.remove();
+        if (iconEl) icons.add(iconEl);
+        if (nativeSubagentHidden) continue;
+        const seg0 = header.querySelector(SUBAGENT_SEG0_SELECTOR);
+        const hasNativeMark = Boolean(seg0 && seg0.children && seg0.children.length > 1);
+        const nativeDot = hasNativeMark && seg0 ? seg0.firstElementChild : null;
 
-          let iconEl = header.querySelector(`[${SUBAGENT_ICON_ATTR}="true"]`);
-          if (!iconEl) {
-            iconEl = doc.createElement("span");
-            iconEl.setAttribute(SUBAGENT_ICON_ATTR, "true");
-            iconEl.setAttribute("aria-hidden", "true");
-            iconEl.innerHTML = subagentSvgHtml;
-            if (header.firstChild) {
-              header.insertBefore(iconEl, header.firstChild);
-            } else {
-              header.appendChild(iconEl);
-            }
-          }
-
-          // Always show our unified 1.35px linear subagent icon & hide the chunky native dot ring.
-          if (iconEl.style.display !== "inline-flex") {
-            iconEl.style.display = "inline-flex";
-          }
-          if (nativeDot && nativeDot.getAttribute?.(SUBAGENT_NATIVE_MARK_ATTR) !== "true") {
-            nativeDot.setAttribute?.(SUBAGENT_NATIVE_MARK_ATTR, "true");
-          }
-
-          const headerText = typeof header.textContent === "string" ? header.textContent : "";
-          const markAccent =
-            (hasNativeMark && nativeDot
-              ? sampleMarkAccentColor(nativeDot, g.window?.getComputedStyle)
-              : null) ?? inferStatusAccentFromText(headerText);
-
-          if (markAccent) {
-            applyActivePillTone(header, markAccent, doc, g.window?.getComputedStyle);
-            if (iconEl.style.color !== markAccent) {
-              iconEl.style.color = markAccent;
-            }
+        if (!iconEl) {
+          iconEl = doc.createElement("span");
+          icons.add(iconEl);
+          iconEl.setAttribute(SUBAGENT_ICON_ATTR, "true");
+          iconEl.setAttribute("aria-hidden", "true");
+          iconEl.innerHTML = subagentSvgHtml;
+          if (header.firstChild) {
+            header.insertBefore(iconEl, header.firstChild);
           } else {
-            clearActivePillTone(header);
-
-            if (seg0) {
-              const textNode = seg0.lastElementChild ?? seg0;
-              const computedColor = g.window?.getComputedStyle?.(textNode)?.color;
-              if (computedColor && iconEl.style.color !== computedColor) {
-                iconEl.style.color = computedColor;
-              }
-            }
+            header.appendChild(iconEl);
           }
+        }
+
+        // Always show our unified 1.35px linear subagent icon & hide the chunky native dot ring.
+        if (iconEl.style.display !== "inline-flex") {
+          iconEl.style.display = "inline-flex";
+        }
+        if (nativeDot && nativeDot.getAttribute?.(SUBAGENT_NATIVE_MARK_ATTR) !== "true") {
+          marks.add(nativeDot);
+          nativeDot.setAttribute?.(SUBAGENT_NATIVE_MARK_ATTR, "true");
+        }
+
+        const headerText = typeof header.textContent === "string" ? header.textContent : "";
+        const markAccent =
+          (hasNativeMark && nativeDot
+            ? sampleMarkAccentColor(nativeDot, computed)
+            : null) ?? inferStatusAccentFromText(headerText);
+
+        setTone(header, markAccent);
+        if (!markAccent && seg0) {
+          const computedColor = computed?.(seg0.lastElementChild ?? seg0)?.color;
+          if (computedColor && iconEl.style.color !== computedColor) iconEl.style.color = computedColor;
         }
       }
       const parentPills = doc.querySelectorAll(PARENT_PILL_SELECTOR);
@@ -438,47 +486,73 @@ export function installComposerPillHarmony(): () => void {
             : null;
 
         if (!markNode) {
-          clearActivePillTone(pill);
+          setTone(pill, null);
           continue;
         }
 
         const hasNestedRing = Boolean(markNode.children && markNode.children.length > 0);
         if (hasNestedRing) {
-          if (markNode.hasAttribute?.(PARENT_IDLE_DOT_ATTR)) {
+          if (marks.delete(markNode) && markNode.hasAttribute?.(PARENT_IDLE_DOT_ATTR)) {
             markNode.removeAttribute(PARENT_IDLE_DOT_ATTR);
           }
-          const ringAccent = sampleMarkAccentColor(markNode, g.window?.getComputedStyle);
+          const ringAccent = sampleMarkAccentColor(markNode, computed);
           if (ringAccent && !isNeutralGrayColor(ringAccent)) {
-            applyActivePillTone(pill, ringAccent, doc, g.window?.getComputedStyle);
+            setTone(pill, ringAccent);
           } else {
-            clearActivePillTone(pill);
+            setTone(pill, null);
           }
           continue;
         }
 
-        const computedBg = g.window?.getComputedStyle?.(markNode)?.backgroundColor;
+        const computedBg = computed?.(markNode)?.backgroundColor;
         if (isNeutralGrayColor(computedBg)) {
           if (markNode.getAttribute?.(PARENT_IDLE_DOT_ATTR) !== "true") {
+            marks.add(markNode);
             markNode.setAttribute?.(PARENT_IDLE_DOT_ATTR, "true");
           }
-          clearActivePillTone(pill);
+          setTone(pill, null);
         } else if (computedBg) {
-          if (markNode.hasAttribute?.(PARENT_IDLE_DOT_ATTR)) {
+          if (marks.delete(markNode) && markNode.hasAttribute?.(PARENT_IDLE_DOT_ATTR)) {
             markNode.removeAttribute(PARENT_IDLE_DOT_ATTR);
           }
-          applyActivePillTone(pill, computedBg, doc, g.window?.getComputedStyle);
+          setTone(pill, computedBg);
         }
       }
     } finally {
       syncing = false;
+      if (!disposed && observer) {
+        // Reconnect after our own style writes so they cannot trigger another frame.
+        observer.observe(doc.body, {
+          childList: true, subtree: true, characterData: true, attributes: true,
+          attributeFilter: ["class", "style", "data-theme", "data-testid", "stroke", "fill", "dir"],
+        });
+        if (doc.documentElement) {
+          observer.observe(doc.documentElement, {
+            attributes: true,
+            attributeFilter: ["class", "style", "data-theme", HIDE_NATIVE_SUBAGENT_ROOT_ATTR],
+          });
+        }
+      }
     }
   }
 
-  function scheduleSync() {
-    if (syncing || rafId !== null) return;
-    const raf = g.window?.requestAnimationFrame;
-    if (typeof raf === "function") {
-      rafId = raf(() => {
+  const selector = `${SUBAGENT_HEADER_SELECTOR}, ${PARENT_PILL_SELECTOR}`;
+  function affectsPills(record: MutationRecord) {
+    const target = record.target.nodeType === 1 ? record.target as Element : record.target.parentElement;
+    if (!target) return false;
+    if (target.closest?.(selector)) return true;
+    if (record.type === "attributes") {
+      return target === doc.documentElement || target === doc.body || Boolean(target.querySelector?.(selector));
+    }
+    return record.type === "childList" && Array.from(record.addedNodes).some((node) =>
+      node.nodeType === 1 && ((node as Element).matches(selector) || (node as Element).querySelector(selector)),
+    );
+  }
+
+  function scheduleSync(records: MutationRecord[]) {
+    if (disposed || syncing || rafId !== null || !records.some(affectsPills)) return;
+    if (g.window?.requestAnimationFrame) {
+      rafId = g.window.requestAnimationFrame(() => {
         rafId = null;
         syncSubagentHeaders();
       });
@@ -487,20 +561,10 @@ export function installComposerPillHarmony(): () => void {
     }
   }
 
-  syncSubagentHeaders();
-
   const observer = g.MutationObserver ? new g.MutationObserver(scheduleSync) : null;
-  if (observer) {
-    observer.observe(doc.body, { childList: true, subtree: true });
-    if (doc.documentElement) {
-      observer.observe(doc.documentElement, {
-        attributes: true,
-        attributeFilter: ["class", "style", "data-theme", HIDE_NATIVE_SUBAGENT_ROOT_ATTR],
-      });
-    }
-  }
-
+  syncSubagentHeaders();
   return () => {
+    disposed = true;
     if (rafId !== null && g.window?.cancelAnimationFrame) {
       g.window.cancelAnimationFrame(rafId);
       rafId = null;
@@ -512,16 +576,16 @@ export function installComposerPillHarmony(): () => void {
     if (isCurrentOwner) {
       styleEl.remove?.();
       for (const node of doc.querySelectorAll(`[${SUBAGENT_ICON_ATTR}="true"]`)) {
-        node?.remove?.();
+        if (icons.has(node) && node.parentElement?.matches?.(SUBAGENT_HEADER_SELECTOR)) node.remove();
       }
       for (const node of doc.querySelectorAll(`[${SUBAGENT_NATIVE_MARK_ATTR}="true"]`)) {
-        node?.removeAttribute?.(SUBAGENT_NATIVE_MARK_ATTR);
+        if (marks.has(node)) node.removeAttribute(SUBAGENT_NATIVE_MARK_ATTR);
       }
       for (const node of doc.querySelectorAll(`[${PARENT_IDLE_DOT_ATTR}="true"]`)) {
-        node?.removeAttribute?.(PARENT_IDLE_DOT_ATTR);
+        if (marks.has(node)) node.removeAttribute(PARENT_IDLE_DOT_ATTR);
       }
       for (const header of doc.querySelectorAll(`[${PILL_TONE_ATTR}]`)) {
-        clearActivePillTone(header);
+        setTone(header, null);
       }
     }
   };
