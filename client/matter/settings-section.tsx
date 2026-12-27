@@ -4,12 +4,9 @@ import { SettingsCard, SettingsSection, SettingsSwitch, TextInput, useToast } fr
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   boardListProviderOptionsRpc,
-  boardSkillInstallRpc,
-  boardSkillStatusRpc,
   type ProviderEntryOption,
   type ProviderModeOption,
   type ProviderModelOption,
-  type SkillTargetStatus,
 } from "../../shared/matter-contracts";
 import {
   DEFAULT_MATTER_ORCHESTRATION_SETTINGS,
@@ -18,12 +15,42 @@ import {
   type MatterOrchestrationSettings,
   type RoleAgentConfig,
 } from "../../shared/matter-settings";
+import { prismMessages } from "../messages";
 import { CompactButton, captionStyle, headingStyle, type Theme } from "../ui-kit";
-import { formatMatterActionFailure } from "./generated-message";
 import { matterMessages } from "./messages";
 
 const CONCURRENCY_OPTIONS = [0, 2, 4, 6, 8] as const;
 const INITIAL_VISIBLE_MODELS = 8;
+
+export function summarizeConcurrencyLimits(
+  values: Pick<MatterOrchestrationSettings, "maxL1Concurrency" | "maxL2Concurrency">,
+  unlimitedLabel: string,
+  locale = "en",
+): { l1: string; l2: string } {
+  const format = (num: number) =>
+    num === 0 ? unlimitedLabel : new Intl.NumberFormat(locale).format(num);
+  return {
+    l1: format(values.maxL1Concurrency),
+    l2: format(values.maxL2Concurrency),
+  };
+}
+
+export function summarizeOrchestrationModels(
+  values: Pick<MatterOrchestrationSettings, "l1" | "l2">,
+  inheritLabel: string,
+): { l1: string; l2: string; customizedCount: number } {
+  const formatRole = (cfg: RoleAgentConfig) => {
+    if (cfg.strategy !== "custom") return inheritLabel;
+    return cfg.provider && cfg.model ? `${cfg.provider}/${cfg.model}` : cfg.provider || inheritLabel;
+  };
+  const customizedCount =
+    (values.l1.strategy === "custom" ? 1 : 0) + (values.l2.strategy === "custom" ? 1 : 0);
+  return {
+    l1: formatRole(values.l1),
+    l2: formatRole(values.l2),
+    customizedCount,
+  };
+}
 
 interface ProviderDetailsResult {
   readonly error: string | null;
@@ -129,7 +156,7 @@ function RoleConfigRow({
   }
 
   return (
-    <View style={[styles.roleRow, { borderBottomColor: theme.colors.border }]}>
+    <View style={[styles.roleRow, compact && styles.compactRow, { borderBottomColor: theme.colors.border }]}>
       <View style={styles.roleHead}>
         <View style={styles.roleText}>
           <Text style={headingStyle(theme)}>{title}</Text>
@@ -273,6 +300,7 @@ function RoleConfigRow({
                           }}
                           style={[
                             styles.modelChip,
+                            compact && styles.modelChipCompact,
                             {
                               borderColor: active ? theme.colors.accent : theme.colors.border,
                               backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
@@ -394,81 +422,41 @@ function mergePatch(base: MatterOrchestrationSettings, patch: SettingsPatch) {
   });
 }
 
-/** Host orchestration and explicit installation or update of the bundled Skill. */
+/** Host orchestration settings for L1 / L2 delegation and concurrency. */
 export function MatterOrchestrationSettingsSection({
   theme,
   compact,
+  defaultConcurrencyExpanded = true,
+  defaultModelsExpanded = true,
 }: {
   theme: Theme;
   compact: boolean;
+  defaultConcurrencyExpanded?: boolean;
+  defaultModelsExpanded?: boolean;
 }) {
   const { locale, t } = useTranslation(matterMessages);
+  const { t: tPrism } = useTranslation(prismMessages);
   const settings = useSettings(matterOrchestrationSettings);
   const fetchProviderOptions = useRpc(boardListProviderOptionsRpc);
-  const fetchSkillStatus = useRpc(boardSkillStatusRpc);
-  const installSkill = useRpc(boardSkillInstallRpc);
   const toast = useToast();
   const [providers, setProviders] = useState<readonly ProviderEntryOption[]>([]);
   const [providersLoading, setProvidersLoading] = useState(false);
   const [providersError, setProvidersError] = useState<string | null>(null);
   const [providersRetrySeq, setProvidersRetrySeq] = useState(0);
-  const [skillTargets, setSkillTargets] = useState<readonly SkillTargetStatus[] | null>();
-  const [skillRetry, setSkillRetry] = useState(0);
-  const skillLock = useRef(false);
-  const installed = skillTargets?.some(target => target.state === "current" || target.state === "outdated");
-  const installable = skillTargets?.some(target => target.state === "missing");
-  const skillMode = installed ? "update" : installable ? "install" : null;
-  const [skillBusy, setSkillBusy] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    setSkillTargets(undefined);
-    void fetchSkillStatus({})
-      .then((res) => {
-        if (!cancelled) setSkillTargets(res.targets.length ? res.targets : null);
-      })
-      .catch(() => { if (!cancelled) setSkillTargets(null); });
-    return () => {
-      cancelled = true;
-    };
-  }, [fetchSkillStatus, skillRetry]);
-
-  async function handleInstallSkill() {
-    if (skillLock.current || !skillMode) return;
-    skillLock.current = true;
-    setSkillBusy(true);
-    try {
-      const res = await installSkill({ mode: skillMode });
-      if ("issue" in res) {
-        toast.error(formatMatterActionFailure(res, "skill", t));
-        return;
-      }
-      if (Array.isArray(res?.targets)) setSkillTargets(res.targets);
-      const changed = (res?.installedCount ?? 0) + (res?.updatedCount ?? 0);
-      toast.show(
-        changed > 0
-          ? t("skillChanged", { count: changed })
-          : t("skillCurrent"),
-        { variant: "success" },
-      );
-    } catch (err) {
-      toast.error((err instanceof Error && err.message) || t("skillSyncError"));
-    } finally {
-      skillLock.current = false;
-      setSkillBusy(false);
-    }
-  }
+  const [concurrencyExpanded, setConcurrencyExpanded] = useState(defaultConcurrencyExpanded);
+  const [modelsExpanded, setModelsExpanded] = useState(defaultModelsExpanded);
 
   const values: MatterOrchestrationSettings =
     settings.status === "ready"
       ? normalizeOrchestrationSettings(settings.values)
       : DEFAULT_MATTER_ORCHESTRATION_SETTINGS;
-  const [custom, setCustom] = useState<string | null>(null);
   const [queue, setQueue] = useState<SettingsPatch[]>([]);
   const inFlight = useRef(false);
   const savedRevision = useRef<string | null>(null);
   const disabled = settings.status !== "ready" || settings.saving || queue.length > 0;
   const orchestrationOff = !values.enableOrchestration;
+  const concurrencySummary = summarizeConcurrencyLimits(values, t("unlimited"), locale);
+  const modelsSummary = summarizeOrchestrationModels(values, t("inherit"));
 
   useEffect(() => {
     let cancelled = false;
@@ -544,8 +532,6 @@ export function MatterOrchestrationSettingsSection({
     </SettingsSection>;
   }
 
-  const value = values.maxL2Concurrency;
-  const presets = CONCURRENCY_OPTIONS.some(n => n === value) ? CONCURRENCY_OPTIONS : [...CONCURRENCY_OPTIONS, value];
   return (
     <SettingsSection
       title={t("orchestrationSettings")}
@@ -565,89 +551,181 @@ export function MatterOrchestrationSettingsSection({
         />
 
         <View style={orchestrationOff ? styles.dimmedSection : undefined}>
-          <RoleConfigRow
-            title={t("leadModel")}
-            hint={t("leadModelHint")}
-            config={values.l1}
-            providers={providers}
-            providersLoading={providersLoading}
-            providersError={providersError}
-            onRetryProviders={retryProviders}
-            fetchProviderDetails={fetchProviderDetails}
-            disabled={disabled || orchestrationOff}
-            compact={compact}
-            theme={theme}
-            onChange={(l1) => void patch({ l1 })}
-          />
+          <View
+            style={[styles.groupSection, { borderTopColor: theme.colors.border }]}
+            testID="matter-concurrency-group"
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: concurrencyExpanded }}
+              onPress={() => setConcurrencyExpanded((open) => !open)}
+              testID="matter-concurrency-toggle"
+              style={[
+                styles.groupHeader,
+                compact && styles.groupHeaderCompact,
+                {
+                  backgroundColor: theme.colors.surface2,
+                  borderBottomColor: concurrencyExpanded ? theme.colors.border : "transparent",
+                },
+              ]}
+            >
+              <View style={styles.groupHeaderText}>
+                <Text style={headingStyle(theme)}>{tPrism("orchestrationConcurrencyGroup")}</Text>
+                <Text style={captionStyle(theme)}>
+                  {tPrism("orchestrationConcurrencyGroupHint")}
+                </Text>
+              </View>
+              <View style={styles.groupHeaderMeta}>
+                <View
+                  style={[
+                    styles.groupSummaryPill,
+                    {
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                    },
+                  ]}
+                >
+                  <Text
+                    testID="matter-concurrency-summary"
+                    style={[styles.groupSummaryText, { color: theme.colors.foregroundMuted }]}
+                  >
+                    {tPrism("orchestrationSummaryConcurrency", concurrencySummary)}
+                  </Text>
+                </View>
+                <Text style={[styles.groupToggleText, { color: theme.colors.accent }]}>
+                  {tPrism(concurrencyExpanded ? "collapseSection" : "expandSection")}
+                </Text>
+              </View>
+            </Pressable>
 
-          <RoleConfigRow
-            title={t("workerModel")}
-            hint={t("workerModelHint")}
-            config={values.l2}
-            providers={providers}
-            providersLoading={providersLoading}
-            providersError={providersError}
-            onRetryProviders={retryProviders}
-            fetchProviderDetails={fetchProviderDetails}
-            disabled={disabled || orchestrationOff}
-            compact={compact}
-            theme={theme}
-            onChange={(l2) => void patch({ l2 })}
-          />
-
-          <View style={[styles.concurrencyRow, { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.border }]}>
-            <View style={styles.roleText}>
-              <Text style={headingStyle(theme)}>{t("concurrency")}</Text>
-              <Text style={captionStyle(theme)}>{t("concurrencyHint")}</Text>
-            </View>
-            <View style={styles.roleBtns}>
-              {presets.map((num) => (
-                <CompactButton
-                  key={num}
-                  label={num === 0 ? t("unlimited") : new Intl.NumberFormat(locale).format(num)}
-                  active={values.maxL2Concurrency === num}
+            {concurrencyExpanded ? (
+              <View testID="matter-concurrency-body">
+                <ConcurrencyLimitRow
+                  title={t("l1Concurrency")}
+                  hint={t("l1ConcurrencyHint")}
+                  unlimitedLabel={t("unlimited")}
+                  value={values.maxL1Concurrency}
+                  locale={locale}
                   disabled={disabled || orchestrationOff}
-                  theme={theme}
                   compact={compact}
-                  onPress={() => { setCustom(null); patch({ maxL2Concurrency: num }); }}
+                  theme={theme}
+                  withBottomBorder
+                  testIDPrefix="matter-l1-concurrency"
+                  onCommit={(nextValue) => void patch({ maxL1Concurrency: nextValue })}
                 />
-              ))}
-              <TextInput
-                accessibilityLabel={t("concurrency") + " (0–50)"}
-                keyboardType="number-pad" returnKeyType="done" placeholder="0–50" selectTextOnFocus
-                editable={!disabled && !orchestrationOff}
-                style={{ width: 72, minHeight: 36, borderRadius: 6, borderWidth: 1, paddingHorizontal: 8,
-                  borderColor: theme.colors.border, color: theme.colors.foreground }}
-                value={custom ?? String(value)}
-                onChangeText={text => {
-                  if (/^\d{0,2}$/.test(text) && Number(text) <= 50) setCustom(text);
-                }}
-                onEndEditing={() => {
-                  if (custom && Number(custom) !== value) patch({ maxL2Concurrency: Number(custom) });
-                  setCustom(null);
-                }}
-              />
-            </View>
-          </View>
-        </View>
 
-        <View style={styles.concurrencyRow}>
-          <View style={styles.roleText}>
-            <Text style={headingStyle(theme)}>{t("skillTitle")}</Text>
-            <Text style={captionStyle(theme)}>
-              {installed ? t("skillInstalled") : installable ? t("skillNotInstalled") :
-                skillTargets === undefined ? "…" : "？ · " + t("skillSyncError")}
-            </Text>
+                <ConcurrencyLimitRow
+                  title={t("concurrency")}
+                  hint={t("concurrencyHint")}
+                  unlimitedLabel={t("unlimited")}
+                  value={values.maxL2Concurrency}
+                  locale={locale}
+                  disabled={disabled || orchestrationOff}
+                  compact={compact}
+                  theme={theme}
+                  testIDPrefix="matter-l2-concurrency"
+                  onCommit={(nextValue) => void patch({ maxL2Concurrency: nextValue })}
+                />
+              </View>
+            ) : null}
           </View>
-          <View style={styles.roleBtns}>
-            <CompactButton
-              label={skillBusy ? t("skillSyncing") : !skillMode ? t("retry") :
-                skillMode === "update" ? t("skillUpdate") : t("skillInstall")}
-              disabled={skillBusy || skillTargets === undefined}
-              theme={theme}
-              compact={compact}
-              onPress={() => skillMode ? void handleInstallSkill() : setSkillRetry(n => n + 1)}
-            />
+
+          <View
+            style={[styles.groupSection, { borderTopColor: theme.colors.border }]}
+            testID="matter-models-group"
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: modelsExpanded }}
+              onPress={() => setModelsExpanded((open) => !open)}
+              testID="matter-models-toggle"
+              style={[
+                styles.groupHeader,
+                compact && styles.groupHeaderCompact,
+                {
+                  backgroundColor: theme.colors.surface2,
+                  borderBottomColor: modelsExpanded ? theme.colors.border : "transparent",
+                },
+              ]}
+            >
+              <View style={styles.groupHeaderText}>
+                <Text style={headingStyle(theme)}>
+                  {tPrism("orchestrationAdvancedModelsGroup")}
+                </Text>
+                <Text style={captionStyle(theme)}>
+                  {tPrism("orchestrationAdvancedModelsGroupHint")}
+                </Text>
+              </View>
+              <View style={styles.groupHeaderMeta}>
+                <View
+                  style={[
+                    styles.groupSummaryPill,
+                    {
+                      borderColor:
+                        modelsSummary.customizedCount > 0
+                          ? theme.colors.accent
+                          : theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                    },
+                  ]}
+                >
+                  <Text
+                    testID="matter-models-summary"
+                    style={[
+                      styles.groupSummaryText,
+                      {
+                        color:
+                          modelsSummary.customizedCount > 0
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted,
+                      },
+                    ]}
+                  >
+                    {tPrism("orchestrationSummaryModels", {
+                      l1: modelsSummary.l1,
+                      l2: modelsSummary.l2,
+                    })}
+                  </Text>
+                </View>
+                <Text style={[styles.groupToggleText, { color: theme.colors.accent }]}>
+                  {tPrism(modelsExpanded ? "collapseSection" : "expandSection")}
+                </Text>
+              </View>
+            </Pressable>
+
+            {modelsExpanded ? (
+              <View testID="matter-models-body">
+                <RoleConfigRow
+                  title={t("leadModel")}
+                  hint={t("leadModelHint")}
+                  config={values.l1}
+                  providers={providers}
+                  providersLoading={providersLoading}
+                  providersError={providersError}
+                  onRetryProviders={retryProviders}
+                  fetchProviderDetails={fetchProviderDetails}
+                  disabled={disabled || orchestrationOff}
+                  compact={compact}
+                  theme={theme}
+                  onChange={(l1) => void patch({ l1 })}
+                />
+
+                <RoleConfigRow
+                  title={t("workerModel")}
+                  hint={t("workerModelHint")}
+                  config={values.l2}
+                  providers={providers}
+                  providersLoading={providersLoading}
+                  providersError={providersError}
+                  onRetryProviders={retryProviders}
+                  fetchProviderDetails={fetchProviderDetails}
+                  disabled={disabled || orchestrationOff}
+                  compact={compact}
+                  theme={theme}
+                  onChange={(l2) => void patch({ l2 })}
+                />
+              </View>
+            ) : null}
           </View>
         </View>
       </SettingsCard>
@@ -655,17 +733,154 @@ export function MatterOrchestrationSettingsSection({
   );
 }
 
+function ConcurrencyLimitRow({
+  title,
+  hint,
+  unlimitedLabel,
+  value,
+  locale,
+  disabled,
+  compact,
+  theme,
+  withBottomBorder,
+  testIDPrefix,
+  onCommit,
+}: {
+  title: string;
+  hint: string;
+  unlimitedLabel: string;
+  value: number;
+  locale: string;
+  disabled: boolean;
+  compact: boolean;
+  theme: Theme;
+  withBottomBorder?: boolean;
+  testIDPrefix: string;
+  onCommit: (nextValue: number) => void;
+}) {
+  const [custom, setCustom] = useState<string | null>(null);
+  const presets = CONCURRENCY_OPTIONS.some((num) => num === value)
+    ? CONCURRENCY_OPTIONS
+    : [...CONCURRENCY_OPTIONS, value];
+
+  return (
+    <View
+      style={[
+        styles.concurrencyRow,
+        compact && styles.compactRow,
+        withBottomBorder && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.border },
+      ]}
+    >
+      <View style={styles.roleText}>
+        <Text style={headingStyle(theme)}>{title}</Text>
+        <Text style={captionStyle(theme)}>{hint}</Text>
+      </View>
+      <View style={styles.roleBtns}>
+        {presets.map((num) => (
+          <CompactButton
+            key={num}
+            label={num === 0 ? unlimitedLabel : new Intl.NumberFormat(locale).format(num)}
+            active={value === num}
+            disabled={disabled}
+            theme={theme}
+            compact={compact}
+            testID={`${testIDPrefix}-preset-${num}`}
+            onPress={() => {
+              setCustom(null);
+              onCommit(num);
+            }}
+          />
+        ))}
+        <TextInput
+          accessibilityLabel={title + " (0–50)"}
+          keyboardType="number-pad"
+          returnKeyType="done"
+          placeholder="0–50"
+          selectTextOnFocus
+          editable={!disabled}
+          testID={`${testIDPrefix}-input`}
+          style={{
+            width: 64,
+            minHeight: compact ? 32 : 30,
+            borderRadius: 6,
+            borderWidth: 1,
+            paddingHorizontal: 8,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+            color: theme.colors.foreground,
+          }}
+          value={custom ?? String(value)}
+          onChangeText={(text) => {
+            if (/^\d{0,2}$/.test(text) && Number(text) <= 50) setCustom(text);
+          }}
+          onEndEditing={() => {
+            if (custom && Number(custom) !== value) onCommit(Number(custom));
+            setCustom(null);
+          }}
+        />
+      </View>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   dimmedSection: {
     opacity: 0.45,
+  },
+  groupSection: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  groupHeader: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  groupHeaderCompact: {
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+  },
+  groupHeaderText: {
+    flex: 1,
+    minWidth: 180,
+    gap: 2,
+  },
+  groupHeaderMeta: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+    flexShrink: 0,
+  },
+  groupSummaryPill: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  groupSummaryText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  groupToggleText: {
+    fontSize: 12,
+    fontWeight: "500",
   },
   roleRow: {
     padding: 12,
     gap: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
+  compactRow: {
+    padding: 9,
+    gap: 6,
+  },
   roleHead: {
-    gap: 8,
+    gap: 6,
   },
   roleText: {
     gap: 2,
@@ -673,7 +888,7 @@ const styles = StyleSheet.create({
   roleBtns: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 6,
+    gap: 5,
   },
   inlineStateRow: {
     flexDirection: "row",
@@ -697,6 +912,10 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     borderWidth: StyleSheet.hairlineWidth,
     maxWidth: "100%",
+  },
+  modelChipCompact: {
+    paddingHorizontal: 7,
+    paddingVertical: 4,
   },
   concurrencyRow: {
     padding: 12,

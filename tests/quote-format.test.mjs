@@ -218,7 +218,9 @@ test("更新原生草稿期间新增的引用不会被清空", () => {
 test("空旁聊归档前重新复核，跳过已有消息，失败不计入成功且继续处理", async () => {
   const calls = [];
   const paseo = { agents: { ref: (id) => ({
-    refresh: async () => ({ agent: { metadata: { [sourceKey]: "main" }, status: "idle" } }),
+    refresh: async () => ({
+      agent: { metadata: { [sourceKey]: "main" }, status: id === "closedEmpty" ? "closed" : "idle" },
+    }),
     timeline: { refetch: async () => ({
       entries: id === "changed" ? [{}] : [], error: id === "unreadable" ? "offline" : null,
     }) },
@@ -228,9 +230,9 @@ test("空旁聊归档前重新复核，跳过已有消息，失败不计入成�
       return { archivedAt: "now" };
     },
   }) } };
-  const result = await archiveEmptySideChats(paseo, "main", ["changed", "rejected", "unreadable", "ok"]);
-  assert.deepEqual(calls, ["rejected", "ok"]);
-  assert.deepEqual(result, { archived: ["ok"], failed: ["rejected", "unreadable"], skipped: ["changed"] });
+  const result = await archiveEmptySideChats(paseo, "main", ["changed", "rejected", "unreadable", "ok", "closedEmpty"]);
+  assert.deepEqual(calls, ["rejected", "ok", "closedEmpty"]);
+  assert.deepEqual(result, { archived: ["ok", "closedEmpty"], failed: ["rejected", "unreadable"], skipped: ["changed"] });
 });
 
 test("仅允许主会话启动旁聊", () => {

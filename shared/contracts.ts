@@ -25,6 +25,7 @@ export const sideChatLocaleKey = "paseo-companion.side-chat-locale";
 export const reviewSourceKey = "paseo-companion.review-source-agent";
 
 export const visualReplySchema = z.object({
+  id: z.string().trim().min(1).max(80).optional(),
   title: z.string().trim().min(1).max(160),
   subtitle: z.string().max(240).optional(),
   html: z.string().min(1).max(maxVisualHtmlBytes),

@@ -92,9 +92,13 @@ async function verifiedParent(
         !matches(child) || readSideChatSourceId(child.metadata) !== parentId) return null;
 
     const parent = (await withDeadline(() => paseo.agents.ref(parentId).refresh(), 2000))?.agent;
+    const isLeadParent =
+      parent?.labels?.["matter.role"]?.trim().toLowerCase() === "lead" ||
+      (typeof parent?.metadata?.["matter.role"] === "string" &&
+        parent.metadata["matter.role"].trim().toLowerCase() === "lead");
     if (!parent || parent.id !== parentId || parent.workspaceId !== workspaceId ||
         parent.archivedAt || parent.status === "closed" || isCompanionHelperAgent(parent) ||
-        extractParentId(parent)) return null;
+        (extractParentId(parent) && !isLeadParent)) return null;
     return parent;
   } catch {
     return null;
@@ -165,6 +169,53 @@ const VISUAL_DESIGN_PROMPT_HINT = [
 
 // The SDK allows null turn IDs. Never let an absent ID turn a scoped flush into flush-all.
 const anonymousTurn = "";
+const FORK_CURSOR_PERSIST_TIMEOUT_MS = 350;
+
+async function persistForkCursorBounded(
+  paseo: PaseoApi,
+  agentId: string,
+  forkSeq: number,
+  timeoutMs = FORK_CURSOR_PERSIST_TIMEOUT_MS,
+): Promise<"persisted" | "timeout" | "failed"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+  let writePromise: Promise<unknown>;
+  try {
+    writePromise = Promise.resolve(
+      paseo.agents.ref(agentId).setMetadata({ [forkSeqKey]: forkSeq }),
+    );
+  } catch {
+    console.warn("[paseo-prism] Could not persist side chat fork cursor");
+    return "failed";
+  }
+
+  const persistResult = writePromise.then(
+    () => {
+      settled = true;
+      return "persisted" as const;
+    },
+    () => {
+      settled = true;
+      console.warn("[paseo-prism] Could not persist side chat fork cursor");
+      return "failed" as const;
+    },
+  );
+
+  const deadline = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => {
+      if (!settled) {
+        console.warn("[paseo-prism] Timed out waiting to persist side chat fork cursor");
+      }
+      resolve("timeout");
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([persistResult, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function createRenderVisualTool(visualQueue: PendingVisualQueue, activeTurns: ReadonlyMap<string, string>) {
   return defineAgentTool({
@@ -233,6 +284,7 @@ async function appendVisualCard(paseo: PaseoApi, agentId: string, card: PendingV
     kind: visualReplyKind,
     version: visualReplyVersion,
     data: {
+      id: card.id,
       title: card.title,
       ...(card.subtitle ? { subtitle: card.subtitle } : {}),
       html: card.html,
@@ -458,9 +510,13 @@ function createCiteSearch() {
 }
 
 export default function contribute(server: PluginServerContext) {
-  const pendingVisuals = createPendingVisualQueue();
+  const pendingVisuals = createPendingVisualQueue({ persist: true });
   const activeTurns = new Map<string, string>();
   const renderVisualTool = createRenderVisualTool(pendingVisuals, activeTurns);
+  const recoveredVisualAgents = new Set<string>(pendingVisuals.pendingAgentIds());
+  const recoveringVisualAgents = new Set<string>();
+  let visualRepliesEnabled = true;
+  let disposed = false;
 
   const flushAgentVisuals = async (agentId: string, paseo: PaseoApi, turnId?: string) => {
     await pendingVisuals.flush(
@@ -471,9 +527,107 @@ export default function contribute(server: PluginServerContext) {
       },
       { turnId },
     );
+    if (!pendingVisuals.peek(agentId).length) {
+      recoveredVisualAgents.delete(agentId);
+    }
+  };
+
+  const readRecentVisualCards = async (
+    paseo: PaseoApi,
+    agentId: string,
+  ): Promise<Map<string, { title?: string; html?: string }>> => {
+    const existing = new Map<string, { title?: string; html?: string }>();
+    const timeline = paseo.agents.ref(agentId)?.timeline;
+    if (!timeline || typeof timeline.refetch !== "function") return existing;
+    const page = await withDeadline(
+      () => timeline.refetch({ direction: "tail", projection: "projected", limit: 20 }),
+      2000,
+    );
+    if (!page || page.error || !Array.isArray(page.entries)) return existing;
+    for (const entry of page.entries) {
+      const item = entry?.item as {
+        type?: string;
+        kind?: string;
+        id?: string;
+        data?: { title?: string; html?: string };
+      } | undefined;
+      if (item?.type === "plugin" && item.kind === visualReplyKind && typeof item.id === "string") {
+        existing.set(item.id, { title: item.data?.title, html: item.data?.html });
+      }
+    }
+    return existing;
+  };
+
+  const flushRecoveredVisuals = async (agentId: string, paseo: PaseoApi, turnId?: string) => {
+    const existing = await readRecentVisualCards(paseo, agentId);
+    if (disposed) return;
+    await pendingVisuals.flush(
+      agentId,
+      async (card) => {
+        const prev = existing.get(card.id);
+        if (prev && prev.title === card.title && prev.html === card.html) return;
+        await appendVisualCard(paseo, agentId, card);
+      },
+      (card, error, disposition) => {
+        console.error(`[paseo-prism] ${disposition}: Failed to recover visual card ${card.id} for ${agentId}:`, error);
+      },
+      { turnId },
+    );
+    if (!pendingVisuals.peek(agentId).length) {
+      recoveredVisualAgents.delete(agentId);
+    }
+  };
+
+  const recoverVisualsForAgent = async (agentId: string, paseo: PaseoApi) => {
+    if (disposed || !recoveredVisualAgents.has(agentId) || recoveringVisualAgents.has(agentId)) return;
+    if (!pendingVisuals.peek(agentId).length) {
+      recoveredVisualAgents.delete(agentId);
+      return;
+    }
+    recoveringVisualAgents.add(agentId);
+    try {
+      const live = (await withDeadline(() => paseo.agents.ref(agentId).refresh(), 2000))?.agent;
+      if (disposed || !live) return;
+      if (live.archivedAt) {
+        pendingVisuals.clear(agentId);
+        recoveredVisualAgents.delete(agentId);
+        return;
+      }
+      const liveTurnId = live.activeTurn?.turnId ?? activeTurns.get(agentId);
+      const isRunning = live.status === "running" || live.status === "initializing" || Boolean(liveTurnId);
+      if (isRunning) {
+        const staleTurns = new Set<string>();
+        for (const item of pendingVisuals.peekEntries(agentId)) {
+          if (item.turnId !== undefined && item.turnId !== liveTurnId) {
+            staleTurns.add(item.turnId);
+          }
+        }
+        for (const staleTurnId of staleTurns) {
+          if (disposed) return;
+          await flushRecoveredVisuals(agentId, paseo, staleTurnId);
+        }
+        if (!pendingVisuals.peek(agentId).length) {
+          recoveredVisualAgents.delete(agentId);
+        }
+        return;
+      }
+      await flushRecoveredVisuals(agentId, paseo);
+    } finally {
+      recoveringVisualAgents.delete(agentId);
+    }
+  };
+
+  const scheduleVisualRecovery = (paseo: PaseoApi) => {
+    if (disposed || recoveredVisualAgents.size === 0) return;
+    for (const agentId of [...recoveredVisualAgents]) {
+      void recoverVisualsForAgent(agentId, paseo).catch((error) => {
+        console.error(`[paseo-prism] visual recovery failed for ${agentId}:`, error);
+      });
+    }
   };
 
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    scheduleVisualRecovery(paseo);
     if (request.purpose === "history") return;
 
     const tools = [...request.tools];
@@ -484,15 +638,22 @@ export default function contribute(server: PluginServerContext) {
       typeof request.metadata[reviewSourceKey] === "string" &&
       request.metadata[reviewSourceKey].trim().length > 0;
     const isNonInteractiveBackground = Boolean(request.background) && !parentAgentId;
-    const visualAllowed = !isLegacyReviewer && !isNonInteractiveBackground &&
+    const requestLabels = (request as { labels?: Readonly<Record<string, string>> }).labels;
+    const isWorkerSubagent =
+      requestLabels?.["matter.role"]?.trim().toLowerCase() === "worker" ||
+      (typeof request.metadata["matter.role"] === "string" &&
+        request.metadata["matter.role"].trim().toLowerCase() === "worker");
+    const visualAllowed = visualRepliesEnabled && !isLegacyReviewer && !isNonInteractiveBackground &&
       canTools && !disabledTools.has(renderVisualTool.name);
     if (visualAllowed && !tools.some(tool => tool.name === renderVisualTool.name)) {
       tools.push(renderVisualTool);
     }
 
     let appendSystemPrompt = request.appendSystemPrompt ? [...request.appendSystemPrompt] : [];
+    let patchedMetadata: Readonly<Record<string, unknown>> | undefined;
     if (
       visualAllowed &&
+      !isWorkerSubagent &&
       request.capabilities?.appendSystemPrompt &&
       !appendSystemPrompt.some((part) => part.includes("render_visual"))
     ) {
@@ -529,9 +690,10 @@ export default function contribute(server: PluginServerContext) {
         });
 
         if (rawForkSeq == null && forkResult.maxSeq > 0) {
-          // Writes to the opening agent wait for this hook. Patch only the missing key, asynchronously.
-          void paseo.agents.ref(request.agentId).setMetadata({ [forkSeqKey]: forkResult.maxSeq })
-            .catch(() => console.warn("[paseo-prism] Could not persist side chat fork cursor"));
+          // Await fork cursor persistence with a bounded deadline so normal opens commit synchronously
+          // while hosts that serialize writes behind agent.open.before never deadlock.
+          await persistForkCursorBounded(paseo, request.agentId, forkResult.maxSeq);
+          patchedMetadata = { ...request.metadata, [forkSeqKey]: forkResult.maxSeq };
         }
 
         if (request.capabilities.appendSystemPrompt && forkResult.systemPrompt) {
@@ -555,6 +717,7 @@ export default function contribute(server: PluginServerContext) {
 
     return {
       ...request,
+      ...(patchedMetadata ? { metadata: patchedMetadata as typeof request.metadata } : {}),
       tools,
       ...(appendSystemPrompt.length > 0 ? { appendSystemPrompt } : {}),
     };
@@ -563,6 +726,7 @@ export default function contribute(server: PluginServerContext) {
   // Auto-derive a concise semantic title from the user's first side-chat message.
   const removeTurnBeforeHook = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
     activeTurns.set(agent.id, turnId ?? anonymousTurn);
+    scheduleVisualRecovery(paseo);
     if (!readSideChatSourceId(agent.metadata)) return;
     const hasCustomTitle =
       typeof agent.metadata[asideTitleKey] === "string" && agent.metadata[asideTitleKey].trim().length > 0;
@@ -598,6 +762,7 @@ export default function contribute(server: PluginServerContext) {
 
   // RPC: Publish inline visual card into timeline (#5).
   server.handle(publishVisualRpc, async (input, { paseo }) => {
+    scheduleVisualRecovery(paseo);
     const card = visualCard(input);
     const error = visualPayloadError(card);
     if (error) throw new Error(error);
@@ -607,32 +772,45 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const cite = createCiteSearch();
-  server.handle(citeSearchRpc, cite.search);
+  server.handle(citeSearchRpc, async (input, context) => {
+    scheduleVisualRecovery(context.paseo);
+    return cite.search(input, context);
+  });
 
   const removeTurnAfterVisualHook = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
     const id = turnId ?? anonymousTurn;
     if (activeTurns.get(agent.id) === id) activeTurns.delete(agent.id);
     if (outcome?.kind === "canceled" || outcome?.kind === "failed") {
       pendingVisuals.discardTurn(agent.id, id);
+      if (!pendingVisuals.peek(agent.id).length) recoveredVisualAgents.delete(agent.id);
       return;
     }
     await flushAgentVisuals(agent.id, paseo, id);
+    scheduleVisualRecovery(paseo);
   });
 
   // SDK 0.22.1 only exposes agent.archive.after. Close is the last flush opportunity.
   const removeCloseAfterVisualHook = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
     activeTurns.delete(agent.id);
     await flushAgentVisuals(agent.id, paseo);
+    scheduleVisualRecovery(paseo);
   });
 
   const removeArchiveAfterVisualHook = server.addHook("agent.archive.after", async ({ agent }) => {
     activeTurns.delete(agent.id);
     pendingVisuals.clear(agent.id);
+    recoveredVisualAgents.delete(agent.id);
   });
 
-  const cleanupMatterBoard = registerMatterBoardServer(server);
+  const cleanupMatterBoard = registerMatterBoardServer(server, undefined, undefined, {
+    onPaseoAvailable: scheduleVisualRecovery,
+    onOrchestrationSettingsChange: (nextSettings) => {
+      visualRepliesEnabled = nextSettings.enableVisualReplies !== false;
+    },
+  });
 
   return async () => {
+    disposed = true;
     removeOpenHook();
     removeTurnBeforeHook();
     removeTurnAfterVisualHook();
@@ -640,7 +818,8 @@ export default function contribute(server: PluginServerContext) {
     removeArchiveAfterVisualHook();
     cite.clear();
     activeTurns.clear();
-    pendingVisuals.dispose();
+    recoveredVisualAgents.clear();
+    await pendingVisuals.dispose();
     await cleanupMatterBoard();
   };
 }

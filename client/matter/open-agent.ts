@@ -1,4 +1,6 @@
-import type { PluginWorkspaceLayout } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
+
+const DEFAULT_OPEN_AGENT_TIMEOUT_MS = 4000;
 
 const MAIN_PREFERRED_LINK_PANELS = new Set([
   "paseo/file",
@@ -14,6 +16,24 @@ interface RedirectorEntry {
 
 const redirectorRegistry = new Map<string, RedirectorEntry>();
 
+export interface OpenMatterAgentOptions {
+  readonly hideExplorer?: boolean;
+}
+
+export interface OpenMatterAgentFromClientInput {
+  readonly targetAgentId: string;
+  readonly targetWorkspaceId: string;
+  readonly currentWorkspaceId: string;
+  readonly hideExplorer?: boolean;
+  readonly onError?: () => void;
+  readonly timeoutMs?: number;
+}
+
+export interface OpenMatterAgentFromClientResult {
+  readonly ok: boolean;
+  readonly fallbackUsed: boolean;
+}
+
 /**
  * Opens a matter / subagent conversation in the workspace's focused main pane
  * (Plan A: Main Pane Tab) so the right-side Matter Board stays visible.
@@ -25,23 +45,36 @@ const redirectorRegistry = new Map<string, RedirectorEntry>();
 export function openMatterAgentInMainPane(
   layout: PluginWorkspaceLayout,
   agentId: string,
+  options?: OpenMatterAgentOptions,
 ): void {
+  const hideExplorerIfRequested = () => {
+    if (!options?.hideExplorer) return;
+    try {
+      layout.explorer?.hide?.();
+    } catch {
+      // Ignore if Explorer is already closed or unavailable.
+    }
+  };
   const state = layout.get();
   const explorerPaneIds = new Set(
     state.panes.filter((pane) => pane.kind === "explorer").map((pane) => pane.id),
+  );
+  const mainPaneIds = new Set(
+    state.panes.filter((pane) => pane.kind === "main").map((pane) => pane.id),
   );
   const existingInExplorer = state.tabs.find(
     (tab) =>
       tab.panelId === "paseo/agent" &&
       tab.params.agentId === agentId &&
       tab.paneId !== null &&
-      explorerPaneIds.has(tab.paneId),
+      (explorerPaneIds.has(tab.paneId) || (mainPaneIds.size > 0 && !mainPaneIds.has(tab.paneId))),
   );
 
   if (existingInExplorer) {
     try {
       layout.move(existingInExplorer.id, { type: "focused" });
       layout.focus(existingInExplorer.id);
+      hideExplorerIfRequested();
       return;
     } catch {
       // Fall through to standard open if the pane topology changed mid-call.
@@ -52,6 +85,114 @@ export function openMatterAgentInMainPane(
     { panelId: "paseo/agent", params: { agentId } },
     { placement: { type: "focused" }, intent: "reveal" },
   );
+  hideExplorerIfRequested();
+}
+
+/**
+ * Safely opens a matter / subagent conversation via `client`, supporting both same-workspace
+ * and cross-workspace navigation without throwing when the target workspace is unhydrated
+ * or archived.
+ */
+export function openMatterAgentFromClient(
+  client: Pick<PluginClientContext, "workspaceLayout"> & {
+    readonly composers?: PluginClientContext["composers"];
+  },
+  input: OpenMatterAgentFromClientInput,
+): OpenMatterAgentFromClientResult {
+  const { targetAgentId, targetWorkspaceId, currentWorkspaceId, hideExplorer, onError, timeoutMs } = input;
+  const openOptions = hideExplorer === undefined ? undefined : { hideExplorer };
+  const isCrossWorkspace = targetWorkspaceId !== currentWorkspaceId;
+  const effectiveTimeoutMs =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : DEFAULT_OPEN_AGENT_TIMEOUT_MS;
+  let errorNotified = false;
+  const notifyError = () => {
+    if (errorNotified) return;
+    errorNotified = true;
+    try {
+      onError?.();
+    } catch {
+      // Never let error callbacks break navigation callers.
+    }
+  };
+
+  let layoutOpened = false;
+  if (targetWorkspaceId) {
+    try {
+      const targetLayout = client.workspaceLayout(targetWorkspaceId);
+      if (openOptions) {
+        openMatterAgentInMainPane(targetLayout, targetAgentId, openOptions);
+      } else {
+        openMatterAgentInMainPane(targetLayout, targetAgentId);
+      }
+      layoutOpened = true;
+    } catch {
+      // Swallow unhydrated or archived workspace layout errors.
+    }
+  }
+
+  if (!isCrossWorkspace) {
+    if (!layoutOpened) {
+      notifyError();
+    }
+    return { ok: layoutOpened, fallbackUsed: false };
+  }
+
+  if (hideExplorer && currentWorkspaceId) {
+    try {
+      client.workspaceLayout(currentWorkspaceId)?.explorer?.hide?.();
+    } catch {
+      // Ignore if the originating workspace layout is unavailable.
+    }
+  }
+
+  let fallbackUsed = false;
+  try {
+    const composer = client.composers?.({ agentId: targetAgentId })?.[0];
+    if (composer && typeof composer.focus === "function") {
+      const result = composer.focus();
+      if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const clearTimer = () => {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+        };
+        if (onError) {
+          timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            clearTimer();
+            notifyError();
+          }, effectiveTimeoutMs);
+          (timer as { unref?: () => void }).unref?.();
+        }
+        void Promise.resolve(result).then(
+          () => {
+            settled = true;
+            clearTimer();
+          },
+          () => {
+            if (settled) return;
+            settled = true;
+            clearTimer();
+            notifyError();
+          },
+        );
+      }
+      fallbackUsed = true;
+    }
+  } catch {
+    // Swallow missing/archived composer errors so cross-workspace clicks never crash.
+  }
+
+  if (!layoutOpened && !fallbackUsed) {
+    notifyError();
+  }
+  return { ok: layoutOpened || fallbackUsed, fallbackUsed };
 }
 
 /**

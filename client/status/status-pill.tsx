@@ -13,7 +13,11 @@ import {
 } from "./comet-border";
 import type { RunningEffectMode } from "./display-prefs";
 import type { LiveStatusKey } from "./model";
-import { acquireWebCometVisibilityPause, COMET_PAUSED_ATTR } from "./web-motion";
+import {
+  COMET_PAUSED_ATTR,
+  mountStatusComposerPillChrome,
+  resolveWebDocument,
+} from "./web-motion";
 import { createWebStyleOwner } from "./web-style-owner";
 
 const PILL_STYLE_ID = "paseo-companion-status-pill-styles";
@@ -21,7 +25,6 @@ const PILL_STATUS_ATTR = "data-pc-pill-status";
 const PILL_EFFECT_ATTR = "data-pc-pill-effect";
 const PILL_THEME_ATTR = "data-pc-pill-theme";
 const PILL_COMET_ATTR = "data-paseo-comet-overlay";
-const pillOwner = Symbol.for("paseo.prism.statusPill.owner");
 
 export interface StatusPillPalette {
   readonly bg: string;
@@ -242,7 +245,9 @@ html[${COMET_PAUSED_ATTR}="true"] [${PILL_STATUS_ATTR}="running"][${PILL_EFFECT_
 `;
 
 const pillStyles = createWebStyleOwner(PILL_STYLE_ID, STATUS_PILL_WEB_CSS);
-export const ensurePillStylesOnWeb = pillStyles.ensure;
+export function ensurePillStylesOnWeb(doc?: Document): boolean {
+  return pillStyles.ensure(resolveWebDocument(doc, globalThis));
+}
 export const cleanupStatusPillStylesOnWeb = pillStyles.cleanup;
 
 export interface StatusComposerPillProps {
@@ -291,62 +296,19 @@ export function StatusComposerPill({
 
   useEffect(() => {
     if (platform !== "web") return;
-    const doc = globalThis.document;
-    if (!doc) return;
-    ensurePillStylesOnWeb(doc);
-
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    const token = Symbol();
-    let cleanup: (() => void) | undefined;
-
-    function sync() {
-      const wrapper = doc.getElementById(wrapperId);
-      if (!wrapper) return false;
-      const pillEl = wrapper.querySelector<HTMLElement & { [pillOwner]?: symbol }>(
-        '[data-testid^="plugin-composer-pill-"], [role="button"], button',
-      );
-      if (!pillEl) return false;
-
-      pillEl[pillOwner] = token;
-      pillEl.setAttribute(PILL_STATUS_ATTR, status);
-      pillEl.setAttribute(PILL_EFFECT_ATTR, effectMode);
-      pillEl.setAttribute(PILL_THEME_ATTR, dark ? "dark" : "light");
-      pillEl.style.setProperty("--pc-pill-bg", palette.bg);
-      pillEl.style.setProperty("--pc-pill-hover-bg", palette.hoverBg);
-      pillEl.style.setProperty("--pc-pill-border", palette.border);
-      pillEl.style.setProperty("--pc-pill-hover-border", palette.hoverBorder);
-      pillEl.style.setProperty("--pc-pill-fg", palette.fg);
-      pillEl.style.setProperty("--pc-pill-hover-fg", palette.hoverFg);
-
-      const running = status === "running" && ensureCometKeyframesOnWeb(doc);
-      const release = running ? acquireWebCometVisibilityPause(doc) : undefined;
-      const overlay: Element | null = running && effectMode !== "breathe"
-        ? buildCometSvgElement(doc, { rx: 16, lenPct, durSec, dark, subtle: effectMode === "subtle", insetPx: 0 })
-        : null;
-      if (overlay) pillEl.appendChild(overlay);
-      cleanup = () => {
-        release?.();
-        if (overlay?.parentElement === pillEl) overlay.remove();
-        if (pillEl[pillOwner] !== token) return;
-        delete pillEl[pillOwner];
-        for (const attr of [PILL_STATUS_ATTR, PILL_EFFECT_ATTR, PILL_THEME_ATTR]) pillEl.removeAttribute(attr);
-        for (const name of ["bg", "hover-bg", "border", "hover-border", "fg", "hover-fg"]) {
-          pillEl.style.removeProperty(`--pc-pill-${name}`);
-        }
-      };
-      return true;
-    }
-
-    if (!sync()) {
-      retryTimer = setTimeout(() => {
-        sync();
-      }, 16);
-    }
-
-    return () => {
-      if (retryTimer !== null) clearTimeout(retryTimer);
-      cleanup?.();
-    };
+    return mountStatusComposerPillChrome({
+      wrapperId,
+      status,
+      effectMode,
+      dark,
+      palette,
+      lenPct,
+      durSec,
+      ensurePillStyles: ensurePillStylesOnWeb,
+      ensureCometStyles: ensureCometKeyframesOnWeb,
+      buildCometSvg: buildCometSvgElement,
+      scope: globalThis,
+    });
   }, [
     dark,
     durSec,

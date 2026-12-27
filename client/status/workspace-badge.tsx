@@ -8,6 +8,11 @@ import {
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { sideChatSource } from "../companion/model";
 import { companionIcons } from "../icons";
+import {
+  GlobalInboxDriver,
+  summarizeGlobalWorkspaceSignal,
+  useGlobalWorkspaceSignal,
+} from "../matter/global-inbox-store";
 import { useCompanionPreferences } from "../settings";
 import { statusMessages } from "./messages";
 import { classifyAgentLiveStatus, formatWorkspaceStatusBadge } from "./model";
@@ -21,11 +26,14 @@ export function CompanionWorkspaceStatusBadge({
   const { t } = useTranslation(statusMessages);
   useSideChatUnreadVersion();
   const activeExplorerAgentId = useWorkspaceLayout(workspaceId, explorerAgentId);
+  const companionEnabled = Boolean(preferences.enableCompanion);
+  const matterBoardEnabled = Boolean(preferences.enableMatterBoard);
 
   // Group all side chats in this workspace by live status.
   const groups = useAgents({
     hosts: [host.id],
     where: (agent) =>
+      companionEnabled &&
       agent.workspaceId === workspaceId &&
       agent.status !== "closed" &&
       Boolean(sideChatSource(agent)),
@@ -39,25 +47,60 @@ export function CompanionWorkspaceStatusBadge({
     status: group.key.slice("aside_".length),
     items: group.items,
   })), [groups]);
-  useSideChatObservations(observations, host.id, activeExplorerAgentId);
+  useSideChatObservations(observations, host.id, activeExplorerAgentId, companionEnabled);
 
-  if (!preferences.enableCompanion) return null;
+  const rawGlobalSignal =
+    typeof useGlobalWorkspaceSignal === "function"
+      ? useGlobalWorkspaceSignal(host.id, matterBoardEnabled ? workspaceId : null)
+      : null;
+  const matterSignal =
+    matterBoardEnabled && typeof summarizeGlobalWorkspaceSignal === "function"
+      ? summarizeGlobalWorkspaceSignal(rawGlobalSignal)
+      : null;
 
-  const count = (key: string) => groups.find((g) => g.key === key)?.items.length ?? 0;
+  if (!companionEnabled && !matterBoardEnabled) return null;
+
+  const count = (key: string) =>
+    companionEnabled ? (groups.find((g) => g.key === key)?.items.length ?? 0) : 0;
 
   const badge = formatWorkspaceStatusBadge({
     asidePermission: count("aside_permission"),
     asideError: count("aside_error"),
     asideRunning: count("aside_running"),
     asideUnread: count("aside_unread"),
+    matterApproval: matterSignal?.approvalCount ?? 0,
+    matterDecision: matterSignal?.decisionCount ?? 0,
+    matterError: matterSignal?.errorCount ?? 0,
+    matterWorking: matterSignal?.workingCount ?? 0,
+    matterReview: matterSignal?.reviewCount ?? 0,
+    matterUnread: matterSignal?.unreadCount ?? 0,
   }, t);
 
-  if (!badge) return null;
-  const resolvedIcon =
-    badge.icon === "MessagesSquare"
+  const driver =
+    matterBoardEnabled && typeof GlobalInboxDriver === "function" ? (
+      <GlobalInboxDriver hostId={host.id} />
+    ) : null;
+
+  if (!badge && !driver) return null;
+  const resolvedIcon = badge
+    ? badge.icon === "MessagesSquare"
       ? companionIcons.sideChat
-      : badge.icon === "ShieldAlert" || badge.icon === "AlertCircle"
-        ? companionIcons.alert
-        : badge.icon;
-  return <WorkspaceRowBadge icon={resolvedIcon} label={badge.label} tone={badge.tone} />;
+      : badge.icon === "Subagent"
+        ? companionIcons.subagent
+        : badge.icon === "CheckCircle"
+          ? companionIcons.checkCircle
+          : badge.icon === "AlertCircle"
+            ? companionIcons.xCircle
+            : badge.icon === "ShieldAlert"
+              ? companionIcons.alert
+              : badge.icon
+    : null;
+  return (
+    <>
+      {driver}
+      {badge && resolvedIcon ? (
+        <WorkspaceRowBadge icon={resolvedIcon} label={badge.label} tone={badge.tone} />
+      ) : null}
+    </>
+  );
 }

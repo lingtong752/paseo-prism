@@ -1,42 +1,47 @@
 import type { PluginAgentCommandContext, PluginClientContext } from "@getpaseo/plugin/client";
 import { z } from "zod";
-import { citeAttachmentSource } from "./client/companion/messages";
+import { citeAttachmentSource, companionMessages } from "./client/companion/messages";
+import { canDispatchFromAgent } from "./client/companion/model";
 import {
   canLaunchSideChat,
-  createForkedSideChat,
   createSideChatBringBackPill,
   createSideChatComposerPill,
+  focusComposer,
   openSideChatInExplorer,
+  resolveOrCreateSideChat,
+  showCompanionInfoToast,
 } from "./client/companion/pill";
 import { parseQuotedUserMessage } from "./client/companion/quote-format";
 import { createPendingQuotesPill } from "./client/companion/quote-pill";
+import { createQuickQuotePill } from "./client/companion/quick-quote";
 import { QuotedUserMessageCard } from "./client/companion/quoted-user-message";
 import { createSelectionCiteFooter } from "./client/companion/selection-bar";
 import { companionIcons } from "./client/icons";
+import { installHostCompat } from "./client/host-compat";
 import { createMatterBoardPanel } from "./client/matter/board-panel";
 import { createSubagentResultCard } from "./client/matter/completion-card";
 import { createMatterBoardComposerPill } from "./client/matter/pill";
 import { createMatterSubagentTreeFooter } from "./client/matter/subagent-tree";
 import { prismMessages } from "./client/messages";
-import { installComposerPillHarmony } from "./client/pill-harmony";
 import {
   CompanionSettingsScreen,
   getLatestCompanionPreferences,
   preferenceMessageKey,
   useCompanionPreferences,
 } from "./client/settings";
-import { cleanupCometStylesOnWeb } from "./client/status/comet-border";
 import { createStatusFlowSidebarView } from "./client/status/sidebar-view";
-import { cleanupStatusPillStylesOnWeb } from "./client/status/status-pill";
 import { CompanionWorkspaceStatusBadge } from "./client/status/workspace-badge";
 import { createVisualDemo, VisualReplyCard } from "./client/visual/card";
 import {
   legacyReviewResultKind,
   legacyReviewResultVersion,
+  legacySideChatSourceKey,
   publishVisualRpc,
   quotedUserMessageKind,
   quotedUserMessageSchema,
   quotedUserMessageVersion,
+  reviewSourceKey,
+  sideChatSourceKey,
   visualReplyKind,
   visualReplySchema,
   visualReplyVersion,
@@ -48,15 +53,47 @@ import {
   subagentResultVersion,
 } from "./shared/matter-contracts";
 
+const DISPATCH_UNSUPPORTED_MESSAGES = {
+  en: "Use /dispatch in a main thread or matter lead session, not in a worker, side chat, or helper session.",
+  "zh-CN": "请在主会话或事项负责人（Lead）会话中使用 /dispatch，不支持在执行子代理（Worker）、旁聊或后台辅助会话中发起派发。",
+} as const;
+
+function formatDispatchUnsupportedMessage(i18n: PluginClientContext["i18n"]): string {
+  const locale = typeof i18n?.locale === "string" ? i18n.locale : "";
+  return /^zh(?:-|$)/i.test(locale)
+    ? DISPATCH_UNSUPPORTED_MESSAGES["zh-CN"]
+    : DISPATCH_UNSUPPORTED_MESSAGES.en;
+}
+
+function isDispatchBlockedAgent(agent: PluginAgentCommandContext["agent"] | null | undefined): boolean {
+  if (!agent) return false;
+  const allowed = canDispatchFromAgent(agent);
+  if (typeof allowed === "boolean") return !allowed;
+  const labelRole = agent.labels?.["matter.role"];
+  const metaRole = agent.metadata?.["matter.role"];
+  const role =
+    typeof labelRole === "string" && labelRole.trim()
+      ? labelRole.trim().toLowerCase()
+      : typeof metaRole === "string" && metaRole.trim()
+        ? metaRole.trim().toLowerCase()
+        : "";
+  if (role === "worker") return true;
+  if (agent.background || ("internal" in agent && (agent as { internal?: unknown }).internal === true)) {
+    return true;
+  }
+  const metadata = agent.metadata ?? {};
+  return Boolean(
+    (typeof metadata[sideChatSourceKey] === "string" && metadata[sideChatSourceKey].trim()) ||
+      (typeof metadata[legacySideChatSourceKey] === "string" && metadata[legacySideChatSourceKey].trim()) ||
+      (typeof metadata[reviewSourceKey] === "string" && metadata[reviewSourceKey].trim()),
+  );
+}
+
 export default function contribute(client: PluginClientContext) {
   const cleanups: (() => void)[] = [];
   const { i18n } = client;
 
-  cleanups.push(installComposerPillHarmony());
-  cleanups.push(() => {
-    cleanupCometStylesOnWeb();
-    cleanupStatusPillStylesOnWeb();
-  });
+  cleanups.push(installHostCompat());
 
   cleanups.push(
     client.addSettingsScreen({
@@ -103,6 +140,15 @@ export default function contribute(client: PluginClientContext) {
       id: "pending-quotes",
       title: prismMessages.message("pendingQuotes"),
       Component: createPendingQuotesPill(client.composers, i18n),
+    }),
+  );
+
+  // Conditional Pill 5: Non-Web / Mobile Quick Quote & Annotate Pill (hidden on Web where selection toolbar is active)
+  cleanups.push(
+    client.addComposerPillItem({
+      id: "quick-quote",
+      title: prismMessages.message("quickQuote"),
+      Component: createQuickQuotePill(client),
     }),
   );
 
@@ -255,15 +301,23 @@ export default function contribute(client: PluginClientContext) {
     if (!canLaunchSideChat(agent)) {
       throw new Error(i18n.t(prismMessages, "sideUnsupported"));
     }
-    const aside = await createForkedSideChat({
+    const trimmedQuestion = question.trim();
+    const result = await resolveOrCreateSideChat({
       paseo,
       parentAgentId: agent.id,
+      parentRef: agent.ref,
       workspaceId: agent.workspaceId,
+      initialQuestion: trimmedQuestion,
       i18n,
     });
-    openSideChatInExplorer(workspaceLayout, aside.id, agent.hostId);
-    if (question) {
-      await aside.send(question);
+    openSideChatInExplorer(workspaceLayout, result.id, agent.hostId);
+    if (trimmedQuestion) {
+      await result.handle.send(trimmedQuestion);
+    } else {
+      void focusComposer(client, result.id);
+      if (result.reused) {
+        showCompanionInfoToast(i18n.t(companionMessages, "reusedEmptySideChat"));
+      }
     }
   }
 
@@ -359,6 +413,10 @@ export default function contribute(client: PluginClientContext) {
       onSubmit: async ({ agent, args, paseo }) => {
         if (!getLatestCompanionPreferences().enableMatterBoard) {
           throw new Error(i18n.t(prismMessages, preferenceMessageKey("boardDisabled")));
+        }
+        if (isDispatchBlockedAgent(agent)) {
+          showCompanionInfoToast(formatDispatchUnsupportedMessage(i18n));
+          return;
         }
         const task = args.trim() || i18n.t(prismMessages, "dispatchDefaultTask");
         await paseo.agents.ref(agent.id).send(

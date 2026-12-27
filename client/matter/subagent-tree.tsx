@@ -24,7 +24,34 @@ import { createChildSampler, observeSubtasks, type TaskState } from "./execution
 import { translateMatterGeneratedMessage } from "./generated-message";
 import { matterMessages } from "./messages";
 import { createRunStartTracker, formatMatterActivitySummary } from "./model";
-import { openMatterAgentInMainPane } from "./open-agent";
+import { openMatterAgentFromClient, openMatterAgentInMainPane } from "./open-agent";
+import { useSharedSecondClock } from "./shared-clock";
+
+function openSubagentInMainPane(
+  client: PluginClientContext,
+  targetAgentId: string,
+  targetWorkspaceId: string,
+  currentWorkspaceId: string,
+  onError?: () => void,
+): void {
+  if (typeof openMatterAgentFromClient === "function") {
+    openMatterAgentFromClient(client, {
+      targetAgentId,
+      targetWorkspaceId,
+      currentWorkspaceId,
+      ...(onError ? { onError } : {}),
+    });
+    return;
+  }
+  try {
+    openMatterAgentInMainPane(client.workspaceLayout(targetWorkspaceId), targetAgentId);
+  } catch {
+    onError?.();
+  }
+}
+
+const usePanelSecondClock: (active: boolean) => number =
+  typeof useSharedSecondClock === "function" ? useSharedSecondClock : () => Date.now();
 
 function helper(agent: PluginAgentSnapshot) {
   return agent.background || ("internal" in agent && agent.internal === true) || !!sideChatSource(agent) || isReviewAgent(agent);
@@ -70,7 +97,19 @@ function useBatch(
     hosts: [hostId],
     where: a => eligible(a) && parents.has(parentId(a) ?? ""),
     groupBy: a => ({
-      key: JSON.stringify([a.id, parentId(a), agentTone(a), Date.parse(a.createdAt) || 0, a.status === "running" || a.status === "initializing", a.provider, a.model, a.currentModeId, a.workspaceId]),
+      key: JSON.stringify([
+        a.id,
+        parentId(a),
+        agentTone(a),
+        Date.parse(a.createdAt) || 0,
+        a.status === "running" || a.status === "initializing",
+        a.provider,
+        a.model,
+        a.currentModeId,
+        a.workspaceId,
+        a.labels?.["matter.id"]?.trim() || null,
+        a.labels?.["matter.title"]?.trim() || null,
+      ]),
       title: a.title?.trim(),
     }),
   });
@@ -81,6 +120,15 @@ function useBatch(
     const members = new Map<string, MatterSubagentItem>();
     const localCards = cards.filter(card => card.workspaceId === workspaceId || card.parentAgentId === rootId);
     const byId = new Map(localCards.map(card => [card.agentId, card]));
+    const byMatterId = new Map<string, MatterCard>();
+    for (const card of cards) {
+      const cardMatterId = card.matterId?.trim();
+      if (cardMatterId && !byMatterId.has(cardMatterId)) byMatterId.set(cardMatterId, card);
+    }
+    for (const card of localCards) {
+      const cardMatterId = card.matterId?.trim();
+      if (cardMatterId) byMatterId.set(cardMatterId, card);
+    }
     const approvals = new Map<string, MatterAttentionItem>();
     const archived = new Set<string>();
     const errors = new Map<string, MatterAttentionItem>();
@@ -98,7 +146,31 @@ function useBatch(
     const refs = new Map<string, AgentRef>();
     const foreground = new Set<string>();
     const agents: BatchAgent[] = groups.map(group => {
-      const [id, parent, tone, createdAtMs, active, provider, model, modeId, childWorkspace] = JSON.parse(group.key) as [string, string, AgentTone, number, boolean, string, string | null, string | null, string];
+      const [
+        id,
+        parent,
+        tone,
+        createdAtMs,
+        active,
+        provider,
+        model,
+        modeId,
+        childWorkspace,
+        labelMatterId,
+        labelMatterTitle,
+      ] = JSON.parse(group.key) as [
+        string,
+        string,
+        AgentTone,
+        number,
+        boolean,
+        string,
+        string | null,
+        string | null,
+        string,
+        string | null,
+        string | null,
+      ];
       refs.set(id, group.items[0]);
       if (active && childWorkspace === workspaceId) foreground.add(id);
       const card = byId.get(id);
@@ -114,6 +186,12 @@ function useBatch(
       const old = previous.get(id);
       const clock = agentClock(effectiveTone, turn,
         old?.observedAtMs != null && old.workspaceId === childWorkspace ? old : undefined, now);
+      const cardMatterId = card?.matterId?.trim() || null;
+      const matterId = labelMatterId || (cardMatterId && cardMatterId !== id ? cardMatterId : null);
+      const matterCard = matterId ? byMatterId.get(matterId) : undefined;
+      const fallbackMatterTitle = matterCard
+        ? translateMatterGeneratedMessage(matterCard.titleMessage, t) || matterCard.title?.trim() || null
+        : null;
       return {
         id, parentId: parent, createdAtMs, workspaceId: childWorkspace, ...clock,
         error: error?.detail || member?.lastError || translateMatterGeneratedMessage(error?.summaryMessage, t) ||
@@ -121,6 +199,8 @@ function useBatch(
         archived: archived.has(id),
         tone: effectiveTone,
         title: group.title || translateMatterGeneratedMessage(card?.titleMessage, t) || card?.title || t("subagent"),
+        matterId,
+        matterTitle: labelMatterTitle || fallbackMatterTitle,
         provider, model, modeId,
       };
     });
@@ -156,7 +236,7 @@ function Session(props: SessionProps) {
   const batch = useBatch(agentId, host.id, workspaceId, boundary, snapshot?.matters ?? emptyCards, boundaryAtMs);
   // Keep the latest result visible until the next turn, even with no live rows.
   if (!tasks.tasks.length && !batch.rows.length) return driver;
-  return <>{driver}<Panel key={boundary} {...props} {...batch} tasks={tasks} /></>;
+  return <>{driver}<Panel key={batch.batchKey ?? boundary} {...props} {...batch} tasks={tasks} /></>;
 }
 
 function useMountedRef() {
@@ -181,9 +261,9 @@ function useGroupExpansion(resultKey: string | null, defaultOpen: boolean) {
 }
 
 function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, rows, byId, approvals, refs, foreground }: PanelProps) {
-  const { t } = useTranslation(matterMessages);
+  const { locale, t } = useTranslation(matterMessages);
   const paseo = usePaseo();
-  const toast = useToast();
+  const toast = typeof useToast === "function" ? useToast() : undefined;
   const mountedRef = useMountedRef();
   const colors = panelColors(theme);
   const [confirm, setConfirm] = useState<StopConfirmation>();
@@ -195,9 +275,7 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
   }, [rows, starts]);
   const submitted = useRef(new Map<string, "sending" | "blocked">());
   const [approvalStates, setApprovalStates] = useState(new Map(submitted.current));
-  const [, setNow] = useState(Date.now);
-  const now = Date.now();
-  const purpose = summarizeSubagentBatchPurpose(rows);
+  const purpose = summarizeSubagentBatchPurpose(rows, { locale });
   const runningIds = rows.filter(row => row.tone === "running" && foreground.has(row.id)).map(row => row.id);
   const batchKey = JSON.stringify(runningIds.map(id => [id, turnKey(byId.get(id))]));
   const confirming = confirm?.key === batchKey;
@@ -206,7 +284,6 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
   const done = rows.filter(row => row.tone === "done").length;
   const tone = purpose.approvals ? "permission" : purpose.errors ? "error" : purpose.running ? "running" :
     done < rows.length ? "stopped" : "done";
-  const totals = executionTotals(tasks.tasks, rows, now);
   const [tasksOpen, toggleTasks] = useGroupExpansion(
     tasks.tasks.length && !tasks.hasUnfinished ? JSON.stringify(tasks.tasks.map(task => task.key)) : null,
     computeDefaultSubtasksExpanded(tasks.tasks.length, rows.length));
@@ -217,11 +294,8 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
     self?.title.trim() || selfTitle?.trim() || t("panelPurpose");
   const ticking = purpose.approvals > 0 || (expanded && purpose.running > 0) ||
     (tasksOpen && tasks.tasks.some(task => task.status === "in_progress"));
-  useEffect(() => {
-    if (!ticking) return;
-    const interval = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(interval);
-  }, [ticking]);
+  const now = usePanelSecondClock(ticking);
+  const totals = executionTotals(tasks.tasks, rows, now);
   useEffect(() => {
     if (!confirm) return;
     const timeout = setTimeout(() => setConfirm(undefined), Math.max(0, confirm.expires - Date.now()));
@@ -262,13 +336,19 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
           return;
         }
         const count = results.filter(r => r.status === "fulfilled" && r.value).length;
-        toast.show(count === ids.length ? t("stopped", { count }) :
+        toast?.show?.(count === ids.length ? t("stopped", { count }) :
           t("stopPartial", { count, failed: ids.length - count }), { variant: "info" });
       } finally { if (mountedRef.current) setBusy(false); }
     });
   }
 
-  async function allow(id: string, binding: ApprovalBinding, stillShown: () => boolean, open: () => void) {
+  async function allow(
+    id: string,
+    binding: ApprovalBinding,
+    stillShown: () => boolean,
+    open: () => void,
+    behavior: "allow" | "deny" = "allow",
+  ) {
     if (workspaceFor(id) !== workspaceId) { open(); return; }
     const key = requestKey(id, binding.requestId);
     if (!mountedRef.current || submitted.current.has(key) || !stillShown()) return;
@@ -284,14 +364,19 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
         open();
         return;
       }
-      await agent.respondToPermission({ requestId: binding.requestId, response: { behavior: "allow" } });
+      await agent.respondToPermission({ requestId: binding.requestId, response: { behavior } });
       const after = (await agent.refresh())?.agent;
       if (after?.id !== id || after.workspaceId !== workspaceId ||
           after.pendingPermissions.some(r => r.id === binding.requestId)) throw new Error("approval unconfirmed");
-      if (mountedRef.current) toast.show("✓ " + t("panelAllowTool"), { variant: "success" });
+      if (mountedRef.current) {
+        toast?.show?.(
+          behavior === "allow" ? "✓ " + t("panelAllowTool") : t("panelDenySuccess"),
+          { variant: behavior === "allow" ? "success" : "info" },
+        );
+      }
     } catch {
       if (mountedRef.current) {
-        toast.error(t("panelApprovalFailed"));
+        toast?.error?.(t(behavior === "allow" ? "panelApprovalFailed" : "panelDenyFailed"));
         open();
       }
     } finally {
@@ -302,6 +387,7 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
   }
 
   const visible = visibleTreeRows(rows, expanded);
+  const notifyOpenError = () => toast?.error?.(t("openAgentError"));
   const lines = visible.map(row => {
     const id = row.id;
     const approval = approvals.get(id);
@@ -309,20 +395,19 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
         approval?.permissionId, row.tone === "permission"])}
       row={row} agentRef={refs.get(id)!} now={now} colors={colors} workspaceId={workspaceFor(id)} compact={layout.compact} strip={!expanded}
       readOnly={workspaceFor(id) !== workspaceId} starts={starts} approval={approval} states={approvalStates} allow={allow}
-      open={() => openMatterAgentInMainPane(client.workspaceLayout(workspaceFor(id)), id)} />;
+      open={() => openSubagentInMainPane(client, id, workspaceFor(id), workspaceId, notifyOpenError)} />;
   });
   return (
     <View style={[styles.outer, layout.compact && styles.compactOuter]}>
       <View style={[styles.panel, layout.compact && styles.compactPanel, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}
         testID="paseo-matter-subagent-tree">
-        {totals.combined != null && <View style={styles.total}>
-          <ElapsedTotal colors={colors} ms={totals.combined} whole />
-        </View>}
         {tasks.tasks.length > 0 && <>
           <SectionHeader colors={colors} title={title} tone={tasks.hasUnfinished ? "running" : "done"} compact={layout.compact}
             badge={t("panelTasks", { ratio: t("ratio", { current: tasks.doneCount, total: tasks.tasks.length }) })}
             expanded={tasksOpen} toggle={toggleTasks} testID="matter-tasks-toggle">
-            {totals.tasks != null && <ElapsedTotal colors={colors} ms={totals.tasks} whole={!rows.length} />}
+            {(totals.combined ?? totals.tasks) != null && (
+              <ElapsedTotal colors={colors} ms={totals.combined ?? totals.tasks} whole={totals.combined != null || !rows.length} />
+            )}
           </SectionHeader>
           <TaskList colors={colors} tasks={tasks.tasks} now={now} expanded={tasksOpen} />
           {tasksOpen && rows.length > 0 && <View style={[styles.divider, { backgroundColor: theme.colors.border }]} />}
@@ -330,12 +415,13 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
         {rows.length > 0 && <>
           <SectionHeader colors={colors} tone={tone} title={tone === "done" && !expanded ? t("completed") : purpose.title} compact={layout.compact}
             badge={t("panelAgents", { ratio: t("ratio", { current: done, total: rows.length }) })}
-            suffix={purpose.approvals ? t("panelApproval", { count: purpose.approvals }) :
-              purpose.running ? t("panelRunning", { count: purpose.running }) : tone === "stopped" ? t("panelStopped") : undefined}
+            suffix={purpose.approvals > 0 ? t("panelApproval", { count: purpose.approvals }) :
+              tone === "stopped" ? t("panelStopped") : undefined}
             expanded={expanded} toggle={toggleAgents} testID="matter-subagent-tree-toggle">
             {totals.agents != null && <ElapsedTotal colors={colors} ms={totals.agents} whole={!tasks.tasks.length} />}
             {runningIds.length > 0 && <Action label={t(busy ? "stopping" : confirming ? "confirmStop" : "stop")}
-              color={colors.error} disabled={busy} testID="matter-subagent-tree-stop" dense={!layout.compact}
+              color={colors.error} colors={colors} variant={confirming ? "confirm" : "danger"}
+              disabled={busy} testID="matter-subagent-tree-stop" dense={layout.compact === false}
               onPress={() => stop(runningIds, batchKey)} />}
           </SectionHeader>
           {visible.length > 0 && <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled"
@@ -355,8 +441,63 @@ type AgentLineProps = {
   workspaceId: string; readOnly: boolean; agentRef: AgentRef; compact: boolean; strip: boolean; open(): void;
   starts: ReturnType<typeof createRunStartTracker>;
   states: ReadonlyMap<string, "sending" | "blocked">;
-  allow(id: string, binding: ApprovalBinding, shown: () => boolean, open: () => void): Promise<void>;
+  allow(
+    id: string,
+    binding: ApprovalBinding,
+    shown: () => boolean,
+    open: () => void,
+    behavior?: "allow" | "deny",
+  ): Promise<void>;
 };
+
+function InlineApproval({
+  id,
+  title,
+  binding,
+  state,
+  compact,
+  colors,
+  onRespond,
+}: {
+  id: string;
+  title: string;
+  binding: ApprovalBinding;
+  state?: "sending" | "blocked";
+  compact: boolean;
+  colors: Palette;
+  onRespond: (behavior: "allow" | "deny") => void;
+}) {
+  const { t } = useTranslation(matterMessages);
+  return (
+    <View style={styles.inlineApprovalActions} testID={`matter-subagent-tree-approval-${id}`}>
+      <Action
+        label={state ? "…" : t("panelAllow")}
+        dense={!compact}
+        touchCompact={compact}
+        color={colors.permissionInk}
+        fill={colors.marks.permission}
+        colors={colors}
+        variant="permission"
+        disabled={!!state}
+        testID={`matter-subagent-tree-allow-${id}`}
+        accessibilityLabel={[t("panelAllowTool"), title, binding.detail].join(" · ")}
+        onPress={() => onRespond("allow")}
+      />
+      <Action
+        label={state ? "…" : t("panelDeny")}
+        dense={!compact}
+        touchCompact={compact}
+        color={colors.error}
+        colors={colors}
+        variant="danger"
+        disabled={!!state}
+        testID={`matter-subagent-tree-deny-${id}`}
+        accessibilityLabel={[t("panelDenyTool"), title, binding.detail].join(" · ")}
+        onPress={() => onRespond("deny")}
+      />
+    </View>
+  );
+}
 
 function AgentLine({ row, readOnly, colors, now, approval, workspaceId, agentRef, compact, strip, open, starts,
   states, allow }: AgentLineProps) {
@@ -419,21 +560,29 @@ function AgentLine({ row, readOnly, colors, now, approval, workspaceId, agentRef
     sampler.current?.request(pending);
   }, [activity, running, pending, id, paseo, agentRef, workspaceId, key, turnId, turnStartedAtMs]);
 
-  function approve() {
+  function respond(behavior: "allow" | "deny") {
     if (!binding || state) { open(); return; }
-    void allow(id, binding, () => mounted.current && shown.current === binding, open);
+    void allow(id, binding, () => mounted.current && shown.current === binding, open, behavior);
   }
   const elapsed = rowElapsedMs({ ...row, turnStartedAtMs: turnStartedAtMs ?? sampledAt ?? undefined }, now);
   const conflict = sample && approval?.permissionId && sample.requestId !== approval.permissionId;
   const permissionDetail = conflict ? null : binding?.detail || approval?.detail ||
     translateMatterGeneratedMessage(approval?.summaryMessage, t) || approval?.summary;
   const canAllow = binding && state !== "blocked";
-  const action = canAllow && <Action label={state ? "…" : t("panelAllow")} dense={!compact}
-    color={colors.permissionInk} fill={colors.marks.permission} disabled={!!state}
-    accessibilityLabel={[t("panelAllowTool"), row.title, binding.detail].join(" · ")} onPress={approve} />;
+  const action = canAllow ? (
+    <InlineApproval
+      id={id}
+      title={row.title}
+      binding={binding}
+      state={state ?? undefined}
+      compact={compact}
+      colors={colors}
+      onRespond={respond}
+    />
+  ) : null;
   return (
-    <AgentRow row={row} colors={colors} compact={compact} strip={strip} open={open} progress={progress}
-      elapsed={formatCompactElapsed(elapsed)} action={action}>
+    <AgentRow row={row} colors={colors} compact={compact} strip={strip} rowTap open={open} progress={progress}
+      status={tone !== "done"} elapsed={formatCompactElapsed(elapsed)} action={action}>
       {pending ? <Text selectable numberOfLines={canAllow ? undefined : 3}
         style={[styles.detail, { color: colors.permission }]}>
         {permissionDetail || t("permissionDetail")}
@@ -447,10 +596,10 @@ function AgentLine({ row, readOnly, colors, now, approval, workspaceId, agentRef
 
 const styles = StyleSheet.create({
   outer: { width: "100%", paddingTop: 10, paddingBottom: 6 },
-  compactOuter: { paddingTop: 6, paddingBottom: 4 },
+  compactOuter: { paddingTop: 4, paddingBottom: 2 },
   panel: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 4, overflow: "hidden" },
-  compactPanel: { paddingVertical: 2 },
-  total: { alignItems: "flex-end", paddingTop: 4 },
+  compactPanel: { paddingHorizontal: 8, paddingVertical: 2 },
   divider: { height: 1, marginVertical: 5 },
   detail: { fontSize: 11.5, lineHeight: 16 },
+  inlineApprovalActions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4, flexShrink: 0 },
 });

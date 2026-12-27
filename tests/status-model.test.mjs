@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
+import { fileURLToPath } from "node:url";
+import { createContext, runInContext } from "node:vm";
 import ts from "typescript";
 import * as motion from "../client/status/web-motion.ts";
 import * as math from "../client/status/comet-math.ts";
 import * as model from "../client/status/model.ts";
 import * as tracker from "../client/status/unread-tracker.ts";
+import * as matterModel from "../client/matter/model.ts";
 import { createWebStyleOwner } from "../client/status/web-style-owner.ts";
 import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 import {
@@ -173,17 +176,21 @@ test("相对时间、分页数量及可访问性包装随宿主语言变化，�
   }
 });
 
+const STATUS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../client/status");
+const HOST_COMPAT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../client/host-compat");
+
 // Node strips .ts types but cannot load TSX or React Native. Evaluate each bundle's
 // real DOM exports in isolation, with only the UI initialization stubbed out.
 function compileStatusModule(name, extension = ".tsx") {
   const fileName = name + extension;
-  const source = readFileSync(new URL("../client/status/" + fileName, import.meta.url), "utf8");
+  const entryPath = path.resolve(STATUS_DIR, fileName);
+  const entryDir = path.dirname(entryPath);
+  const source = readFileSync(entryPath, "utf8");
   const { outputText } = ts.transpileModule(source, {
     fileName,
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   });
   return (document, overrides = {}, globals = {}) => {
-    const exports = {};
     const modules = {
       react: { memo: (component) => component },
       "react-native": { StyleSheet: { create: (styles) => styles } },
@@ -194,8 +201,74 @@ function compileStatusModule(name, extension = ".tsx") {
       "./runtime-parser": { extractWorkspaceRuntime },
       ...overrides,
     };
-    runInNewContext(outputText, { document, exports, ...globals, require: (id) => modules[id] ?? {} }, { filename: fileName });
-    return exports;
+    const context = createContext({
+      document,
+      setTimeout,
+      clearTimeout,
+      console,
+      Symbol,
+      Map,
+      Set,
+      WeakSet,
+      WeakMap,
+      Array,
+      Object,
+      Date,
+      Math,
+      Number,
+      String,
+      Boolean,
+      RegExp,
+      Error,
+      ...globals,
+    });
+    const hostCompatCache = new Map();
+    function resolveHostCompatFile(fromDir, specifier) {
+      if (!specifier.startsWith(".")) return null;
+      const candidate = path.resolve(fromDir, specifier);
+      const withExt = candidate.endsWith(".ts") || candidate.endsWith(".tsx") ? candidate : `${candidate}.ts`;
+      const rel = path.relative(HOST_COMPAT_DIR, withExt);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+      return withExt;
+    }
+    function loadHostCompat(absPath) {
+      if (hostCompatCache.has(absPath)) return hostCompatCache.get(absPath);
+      const modSource = readFileSync(absPath, "utf8");
+      const { outputText: modCode } = ts.transpileModule(modSource, {
+        fileName: absPath,
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+      });
+      const moduleObj = { exports: {} };
+      hostCompatCache.set(absPath, moduleObj.exports);
+      const modDir = path.dirname(absPath);
+      const modRequire = (specifier) => {
+        if (specifier in modules) return modules[specifier];
+        if (specifier === "../icons.ts" || specifier === "../icons") {
+          return modules["./icons.ts"] ?? modules["../icons"] ?? { companionIcons: {}, inlineSvgMarkup: () => "" };
+        }
+        const resolvedCompat = resolveHostCompatFile(modDir, specifier);
+        if (resolvedCompat) return loadHostCompat(resolvedCompat);
+        return {};
+      };
+      const fn = runInContext(`(function(exports, require, module) {\n${modCode}\n})`, context, {
+        filename: path.basename(absPath),
+      });
+      fn(moduleObj.exports, modRequire, moduleObj);
+      hostCompatCache.set(absPath, moduleObj.exports);
+      return moduleObj.exports;
+    }
+    const moduleObj = { exports: {} };
+    const entryRequire = (specifier) => {
+      if (specifier in modules) return modules[specifier];
+      const resolvedCompat = resolveHostCompatFile(entryDir, specifier);
+      if (resolvedCompat) return loadHostCompat(resolvedCompat);
+      return {};
+    };
+    const entryFn = runInContext(`(function(exports, require, module) {\n${outputText}\n})`, context, {
+      filename: fileName,
+    });
+    entryFn(moduleObj.exports, entryRequire, moduleObj);
+    return moduleObj.exports;
   };
 }
 
@@ -807,7 +880,8 @@ test("原生胶囊隐藏与观察器跨实例按任意顺序释放，属性变�
     const bundles = [load(doc, modules, globals), load(doc, modules, globals)];
     const releases = bundles.map((bundle) => [bundle.installComposerPillHarmony(), bundle.acquireHideNativeSubagentPillOnWeb()]);
     assert.ok(observeOptions.attributeFilter.includes("style"));
-    assert.ok(observeOptions.characterData);
+    assert.equal(observeOptions.attributes, true);
+    assert.equal(Boolean(observeOptions.characterData), false);
     assert.equal(pill.getAttribute("data-companion-pill-tone"), "active");
     color = "rgb(128, 128, 128)";
     notify([{ type: "attributes", target: { nodeType: 1, closest: () => pill } }]);
@@ -861,6 +935,11 @@ test("宽布局操作常驻，compact 显示时间，切回失败提示，连点
     "@getpaseo/plugin/client/ui": { Modal: {}, useToast: () => ({ error: (message) => errors.push(message) }) },
     "../icons": { companionIcons: {} },
     "../ui-kit": { headingStyle: () => ({}), captionStyle: () => ({}) },
+    "../matter/board-store": {
+      getCachedWorkspaceBoardSnapshot: () => null,
+      useCachedWorkspaceBoardSnapshot: () => null,
+    },
+    "../matter/model": matterModel,
     "./comet-border": loadComet(undefined),
     "./workspace-runtime": { useWorkspaceRuntimeMap: () => ({}) },
     "./unread-tracker": { useSideChatUnreadVersion: () => 0, useSideChatObservations() {} },

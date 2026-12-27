@@ -579,7 +579,7 @@ test("悬挂 append 超时后不阻塞同批和下一批，超时卡片可补发
 test("按 timeline.append 最终 JSON 的 UTF-8 字节计量，识别转义膨胀", () => {
   const payload = { ...card("row", "标题✨"), subtitle: "说明", height: 320, html: '"'.repeat(34 * 1024) };
   const { id, ...data } = payload;
-  const actual = JSON.stringify({ type: "plugin", id, kind: "visual-reply", version: 1, data });
+  const actual = JSON.stringify({ type: "plugin", id, kind: "visual-reply", version: 1, data: { id, ...data } });
   assert.equal(measureVisualPayloadBytes(payload), Buffer.byteLength(actual));
   assert.ok(Buffer.byteLength(payload.html) < 46_000);
   assert.ok(measureVisualPayloadBytes(payload) > 64 * 1024);

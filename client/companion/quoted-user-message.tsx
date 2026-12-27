@@ -106,8 +106,8 @@ const styles = StyleSheet.create({
   outer: {
     flexDirection: "row",
     justifyContent: "flex-end",
-    marginTop: 10,
-    marginBottom: 8,
+    marginTop: 7,
+    marginBottom: 6,
   },
   bubble: {
     maxWidth: "90%",
@@ -116,9 +116,9 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     borderTopRightRadius: 4,
     borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 13,
-    paddingVertical: 10,
-    gap: 8,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    gap: 6,
   },
   quotesStack: {
     gap: 6,

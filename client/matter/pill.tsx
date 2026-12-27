@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import {
   useAgent,
   useAgents,
@@ -7,6 +7,7 @@ import {
   type PluginComposerPillItemProps,
 } from "@getpaseo/plugin/client";
 import { MATTER_PANEL_ID, type WorkspaceBoardSnapshot } from "../../shared/matter-contracts";
+import { deriveMatterAttentionKind } from "../../shared/matter-state";
 import { isNativeSubagent, isReviewAgent, sideChatSource } from "../companion/model";
 import { companionIcons } from "../icons";
 import { acquireHideNativeSubagentPillOnWeb } from "../pill-harmony";
@@ -16,32 +17,71 @@ import { classifyAgentLiveStatus, type LiveStatusKey } from "../status/model";
 import { StatusComposerPill } from "../status/status-pill";
 import { useSharedWorkspaceBoard } from "./board-store";
 import { matterMessages } from "./messages";
-import { formatMatterPillPresentation, mapMatterCardToLiveStatus } from "./model";
+import { formatMatterPillPresentation } from "./model";
+
+type BoardPillSignal = "idle" | "unread" | "review" | "running" | "error" | "decision" | "permission";
+type PillAgentSnapshot = Parameters<NonNullable<NonNullable<Parameters<typeof useAgents>[0]>["where"]>>[0];
+
+function cardPillSignal(card: WorkspaceBoardSnapshot["matters"][number]): BoardPillSignal {
+  if (card.archived) return "idle";
+  const attentionKind = card.attentionKind ?? deriveMatterAttentionKind(card);
+  if (attentionKind === "approval") return "permission";
+  if (attentionKind === "decision") return "decision";
+  if (card.status === "error") return "error";
+  if (card.status === "working" || card.hasRunningDescendant) return "running";
+  if (attentionKind === "review") return "review";
+  if (attentionKind === "unread") return "unread";
+  return "idle";
+}
 
 function countBoardAgents(
   snapshot: WorkspaceBoardSnapshot | null,
   groups: readonly { key: string; items: readonly { id: string }[] }[],
 ) {
-  const rank = { idle: 0, unread: 1, running: 2, error: 3, permission: 4 };
-  const tones = new Map<string, LiveStatusKey>();
+  const rank: Record<BoardPillSignal, number> = {
+    idle: 0,
+    unread: 1,
+    review: 2,
+    running: 3,
+    error: 4,
+    decision: 5,
+    permission: 6,
+  };
+  const signals = new Map<string, BoardPillSignal>();
   const excluded = new Set<string>();
+  const agentToCardKey = new Map<string, string>();
   for (const card of snapshot?.matters ?? []) {
+    const cardKey = card.matterId || card.agentId;
+    agentToCardKey.set(card.agentId, cardKey);
+    for (const executorId of card.executorIds ?? []) {
+      agentToCardKey.set(executorId, cardKey);
+    }
     if (card.archived || card.hidden || (snapshot?.hideDone && card.status === "done")) {
+      excluded.add(cardKey);
       excluded.add(card.agentId);
     } else {
-      tones.set(card.agentId, mapMatterCardToLiveStatus(card));
+      signals.set(cardKey, cardPillSignal(card));
     }
   }
   for (const group of groups) {
     const tone = group.key as LiveStatusKey;
     for (const { id } of group.items) {
-      if (excluded.has(id)) continue;
-      const prior = tones.get(id);
-      if (!prior || rank[tone] > rank[prior]) tones.set(id, tone);
+      const cardKey = agentToCardKey.get(id) ?? id;
+      if (excluded.has(id) || excluded.has(cardKey)) continue;
+      const prior = signals.get(cardKey);
+      if (!prior || rank[tone] > rank[prior]) signals.set(cardKey, tone);
     }
   }
-  const counts = { permission: 0, error: 0, running: 0, unread: 0, total: tones.size };
-  for (const tone of tones.values()) if (tone !== "idle") counts[tone]++;
+  const counts = {
+    permission: 0,
+    decision: 0,
+    error: 0,
+    running: 0,
+    review: 0,
+    unread: 0,
+    total: signals.size,
+  };
+  for (const signal of signals.values()) if (signal !== "idle") counts[signal]++;
   return counts;
 }
 
@@ -60,32 +100,42 @@ function ActiveMatterBoardPill({
   // The board already rolls grandchildren up to their L1. Only overlay the
   // corresponding direct children, or known top-level cards in the all view.
   const rootId = snapshot ? snapshot.effectiveRootAgentId : agentId;
-  const topLevel = new Set(snapshot?.matters.map(card => card.agentId));
-  const liveGroups = useAgents({
-    hosts: [host.id],
-    where: candidate => {
-      if (candidate.background || candidate.status === "closed" || candidate.workspaceId !== workspaceId ||
+  const topLevel = useMemo(
+    () => new Set(snapshot?.matters.map(card => card.agentId)),
+    [snapshot?.matters],
+  );
+  const hosts = useMemo(() => [host.id], [host.id]);
+  const where = useMemo(() => {
+    return (candidate: PillAgentSnapshot) => {
+      if (candidate.background || candidate.status === "closed" ||
           sideChatSource(candidate) || isReviewAgent(candidate)) return false;
       if (!rootId) return topLevel.has(candidate.id);
       if (candidate.parentAgent && candidate.parentAgent.hostId !== host.id) return false;
       const parent = candidate.parentAgent?.id ?? candidate.parentAgentId ??
         candidate.labels["paseo.parent-agent-id"] ?? candidate.labels["matter.parent_lead_id"];
       return parent === rootId && candidate.id !== rootId;
-    },
-    groupBy: candidate => classifyAgentLiveStatus(candidate),
-  });
-  const presentation = formatMatterPillPresentation(
-    null,
-    countBoardAgents(snapshot, liveGroups),
-    { compact: layout.platform !== "web" },
-    t,
+    };
+  }, [host.id, rootId, topLevel]);
+  const groupBy = useMemo(
+    () => (candidate: PillAgentSnapshot) => classifyAgentLiveStatus(candidate),
+    [],
+  );
+  const liveGroups = useAgents({ hosts, where, groupBy });
+  const counts = useMemo(() => countBoardAgents(snapshot, liveGroups), [snapshot, liveGroups]);
+  const compact = layout.platform !== "web";
+  const presentation = useMemo(
+    () => formatMatterPillPresentation(null, counts, { compact }, t),
+    [counts, compact, t],
   );
 
-  function handleOpenBoard() {
-    const wsLayout = client.workspaceLayout(workspaceId);
-    wsLayout.open({ panelId: MATTER_PANEL_ID }, { placement: { type: "explorer" } });
-    wsLayout.explorer.show();
-  }
+  const handleOpenBoard = useMemo(
+    () => () => {
+      const wsLayout = client.workspaceLayout(workspaceId);
+      wsLayout.open({ panelId: MATTER_PANEL_ID }, { placement: { type: "explorer" } });
+      wsLayout.explorer.show();
+    },
+    [client, workspaceId],
+  );
 
   return (
     <>

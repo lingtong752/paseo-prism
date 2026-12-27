@@ -34,8 +34,12 @@ export const DEFAULT_ROLE_AGENT_CONFIG: RoleAgentConfig = {
 export const matterOrchestrationSettingsSchema = z.object({
   /** Smart-dispatch orchestration switch: on by default so complex/parallel work auto-dispatches visible subagents while small edits stay fast in main chat. */
   enableOrchestration: z.boolean().default(true),
+  /** Host-visible mirror of the visual replies toggle so server hooks stop injecting render_visual when disabled. */
+  enableVisualReplies: z.boolean().default(true),
   l1: roleAgentConfigSchema.default({ ...DEFAULT_ROLE_AGENT_CONFIG, features: {} }),
   l2: roleAgentConfigSchema.default({ ...DEFAULT_ROLE_AGENT_CONFIG, features: {} }),
+  /** 0 means unlimited concurrent L1 leads; positive integer caps active L1 leads per L0 root. */
+  maxL1Concurrency: z.number().int().min(0).max(50).default(0),
   /** 0 means unlimited concurrent L2 workers; positive integer caps active L2 workers per L1 lead. */
   maxL2Concurrency: z.number().int().min(0).max(50).default(0),
 });
@@ -43,8 +47,10 @@ export type MatterOrchestrationSettings = z.infer<typeof matterOrchestrationSett
 
 export const DEFAULT_MATTER_ORCHESTRATION_SETTINGS: MatterOrchestrationSettings = {
   enableOrchestration: true,
+  enableVisualReplies: true,
   l1: { ...DEFAULT_ROLE_AGENT_CONFIG, features: {} },
   l2: { ...DEFAULT_ROLE_AGENT_CONFIG, features: {} },
+  maxL1Concurrency: 0,
   maxL2Concurrency: 0,
 };
 
@@ -96,8 +102,10 @@ export function normalizeOrchestrationSettings(
   const fields = matterOrchestrationSettingsSchema.shape;
   return {
     enableOrchestration: fields.enableOrchestration.safeParse(input?.enableOrchestration).data ?? true,
+    enableVisualReplies: fields.enableVisualReplies.safeParse(input?.enableVisualReplies).data ?? true,
     l1: normalizeRoleAgentConfig(input?.l1),
     l2: normalizeRoleAgentConfig(input?.l2),
+    maxL1Concurrency: fields.maxL1Concurrency.safeParse(input?.maxL1Concurrency).data ?? 0,
     maxL2Concurrency: fields.maxL2Concurrency.safeParse(input?.maxL2Concurrency).data ?? 0,
   };
 }

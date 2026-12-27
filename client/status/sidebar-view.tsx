@@ -6,11 +6,13 @@ import {
   usePaseo,
   useProject,
   useProjects,
+  useRpc,
   useSettings,
   useTranslation,
   useWorkspace,
   useWorkspaceLayout,
   useWorkspaces,
+  type AgentRef,
   type PluginSidebarViewProps,
   type ProjectRef,
   type WorkspaceRef,
@@ -40,10 +42,30 @@ import {
   formatCompactAge,
   formatWorkspaceStatusBadge,
   createArchiveGuard,
+  mergeStatusPriority,
+  sortStatusGroupsBySeverity,
   summarizeWorkspaceStatus,
   type AsideCounts,
   type LiveStatusKey,
 } from "./model";
+import {
+  boardRespondPermissionRpc,
+  boardSendMessageRpc,
+} from "../../shared/matter-contracts";
+import {
+  getCachedWorkspaceBoardSnapshot,
+  useCachedWorkspaceBoardSnapshot,
+} from "../matter/board-store";
+import {
+  GlobalInboxDriver,
+  getGlobalWorkspaceSignal,
+  summarizeGlobalWorkspaceSignal,
+  useGlobalWorkspaceSignal,
+  useMultiHostGlobalInbox,
+  type GlobalInboxEntry,
+} from "../matter/global-inbox-store";
+import { summarizeBoardSnapshotSignal } from "../matter/model";
+import { useCompanionPreferences } from "../settings";
 import { formatWorkspaceChecks, formatWorkspacePr, formatWorkspaceServices } from "./runtime-parser";
 import { explorerAgentId, isSideChatUnread, markSideChatViewed, useSideChatObservations, useSideChatUnreadVersion } from "./unread-tracker";
 import {
@@ -54,7 +76,51 @@ import {
 export { sidebarDisplaySettings };
 
 const COMPACT_HIT_SLOP = { top: 6, bottom: 6, left: 6, right: 6 } as const;
+const INBOX_DEFAULT_VISIBLE_COUNT = 4;
 const MONO_FONT_FAMILY = Platform.select({ ios: "Menlo", default: "monospace" });
+const WORKSPACE_PIN_KEY = "pin:";
+const WORKSPACE_GROUP_PREFIX = "grp:";
+const WORKSPACE_OPTION_PREFIX = "opt:";
+
+interface SidebarWorkspaceGroup {
+  readonly key: string;
+  readonly title: string | null;
+  readonly color: string | null;
+  readonly items: readonly WorkspaceRef[];
+}
+
+type SidebarWorkspaceSnapshot = Parameters<NonNullable<NonNullable<Parameters<typeof useWorkspaces>[0]>["where"]>>[0];
+
+function partitionWorkspaceGroups(rawGroups: readonly SidebarWorkspaceGroup[]) {
+  const pinnedRefs: WorkspaceRef[] = [];
+  const projectGroups: SidebarWorkspaceGroup[] = [];
+  const projectFilterOptions: SidebarWorkspaceGroup[] = [];
+
+  const collect = (key: string, title: string | null, color: string | null, items: readonly WorkspaceRef[]) => {
+    if (key === WORKSPACE_PIN_KEY) {
+      for (const ref of items) pinnedRefs.push(ref);
+    } else if (key.startsWith(WORKSPACE_GROUP_PREFIX)) {
+      projectGroups.push({ key: key.slice(WORKSPACE_GROUP_PREFIX.length), title, color, items });
+    } else if (key.startsWith(WORKSPACE_OPTION_PREFIX)) {
+      projectFilterOptions.push({ key: key.slice(WORKSPACE_OPTION_PREFIX.length), title, color, items });
+    }
+  };
+
+  for (const entry of rawGroups) {
+    if (typeof entry.key === "string") {
+      collect(entry.key, entry.title ?? null, entry.color ?? null, entry.items);
+      continue;
+    }
+    const record = entry as unknown as Record<string, unknown>;
+    for (let index = 0; ; index++) {
+      const candidate = record[String(index)] as { key?: unknown; title?: string | null; color?: string | null } | undefined;
+      if (!candidate || typeof candidate.key !== "string") break;
+      collect(candidate.key, candidate.title ?? null, candidate.color ?? null, entry.items);
+    }
+  }
+
+  return { pinnedRefs, projectGroups, projectFilterOptions };
+}
 
 function isHoverPointer(event: { nativeEvent?: { pointerType?: string } } | undefined): boolean {
   return event?.nativeEvent?.pointerType !== "touch";
@@ -93,6 +159,59 @@ function ActiveExplorerReadMarker({ workspace }: { workspace: WorkspaceRef }) {
   return null;
 }
 
+function useStableCallback<Args extends unknown[], Result>(
+  fn: (...args: Args) => Result,
+): (...args: Args) => Result {
+  const fnRef = useRef(fn);
+  fnRef.current = fn;
+  return useMemo(() => (...args: Args) => fnRef.current(...args), []);
+}
+
+function areAsideCountsEqual(prev: AsideCounts | undefined, next: AsideCounts): boolean {
+  return Boolean(
+    prev &&
+      prev.permission === next.permission &&
+      prev.error === next.error &&
+      prev.running === next.running &&
+      prev.unread === next.unread &&
+      prev.hasRunning === next.hasRunning,
+  );
+}
+
+function arePrefsEqual(prev: SidebarDisplayPrefs, next: SidebarDisplayPrefs): boolean {
+  const keys = Object.keys(next) as (keyof SidebarDisplayPrefs)[];
+  if (Object.keys(prev).length !== keys.length) return false;
+  for (const key of keys) {
+    if (!Object.is(prev[key], next[key])) return false;
+  }
+  return true;
+}
+
+const StatusGroupBoardSignalWatcher = memo(function StatusGroupBoardSignalWatcher({
+  workspaceId,
+  hostId,
+  onSignalChange,
+}: {
+  workspaceId: string;
+  hostId: string;
+  onSignalChange(): void;
+}) {
+  const snapshot = typeof useCachedWorkspaceBoardSnapshot === "function"
+    ? useCachedWorkspaceBoardSnapshot(workspaceId, hostId)
+    : null;
+  const signal = typeof summarizeBoardSnapshotSignal === "function"
+    ? summarizeBoardSnapshotSignal(snapshot)
+    : null;
+  const signalStatus: LiveStatusKey = signal?.status ?? "idle";
+  const prevStatusRef = useRef<LiveStatusKey>(signalStatus);
+  useEffect(() => {
+    if (prevStatusRef.current === signalStatus) return;
+    prevStatusRef.current = signalStatus;
+    onSignalChange();
+  }, [onSignalChange, signalStatus]);
+  return null;
+});
+
 interface WorkspaceActionTarget {
   readonly ref: WorkspaceRef;
   readonly id: string;
@@ -109,6 +228,482 @@ interface ArchiveTargetState extends WorkspaceActionTarget {
   readonly requireForce: boolean;
 }
 
+function useOptionalRpc<TInput, TOutput>(
+  contract: Parameters<typeof useRpc>[0] | undefined,
+): ((input: TInput) => Promise<TOutput>) | null {
+  if (typeof useRpc !== "function" || !contract) return null;
+  try {
+    return useRpc(contract as never) as (input: TInput) => Promise<TOutput>;
+  } catch {
+    return null;
+  }
+}
+
+function badgeToneToLiveStatus(tone: "warning" | "danger" | "info" | "success"): LiveStatusKey {
+  switch (tone) {
+    case "warning":
+      return "permission";
+    case "danger":
+      return "error";
+    case "info":
+      return "running";
+    case "success":
+      return "unread";
+  }
+}
+
+const GlobalInboxRow = memo(function GlobalInboxRow({
+  entry,
+  titleMode,
+  theme,
+  compact,
+  pending,
+  onOpenAgent,
+  onRespondPermission,
+  onAdoptRecommendation,
+}: {
+  entry: GlobalInboxEntry;
+  titleMode: SidebarDisplayPrefs["titleMode"];
+  theme: PluginSidebarViewProps["theme"];
+  compact: boolean;
+  pending: boolean;
+  onOpenAgent(entry: GlobalInboxEntry): void;
+  onRespondPermission(entry: GlobalInboxEntry, behavior: "allow" | "deny"): void;
+  onAdoptRecommendation(entry: GlobalInboxEntry, recommendation: string): void;
+}) {
+  const { t } = useTranslation(statusMessages);
+  const { item, hostId } = entry;
+  const wsRef = useMemo<WorkspaceRef>(
+    () => ({
+      kind: "workspace",
+      hostId,
+      id: item.workspaceId,
+      key: `${hostId}:${item.workspaceId}`,
+    }),
+    [hostId, item.workspaceId],
+  );
+  const resolvedWorkspaceName =
+    typeof useWorkspace === "function"
+      ? useWorkspace(wsRef, (w) => (titleMode === "title" ? w.title?.trim() || w.name : w.name))
+      : null;
+  const workspaceName = resolvedWorkspaceName || item.workspaceId;
+  const subjectName =
+    item.matterTitle && item.agentTitle && item.matterTitle !== item.agentTitle
+      ? `${item.matterTitle} · ${item.agentTitle}`
+      : item.matterTitle || item.agentTitle;
+  const recommendation = item.recommendation?.trim() || "";
+  const summaryText =
+    item.kind === "approval"
+      ? item.permissionLabel && item.summary && !item.summary.includes(item.permissionLabel)
+        ? `${item.permissionLabel}: ${item.summary}`
+        : item.summary || item.permissionLabel || t("inbox.approvalFallback")
+      : item.kind === "error"
+        ? item.summary || item.detail || t("inbox.errorFallback")
+        : item.summary || item.detail || "";
+
+  const dark = isDarkTheme(theme);
+  const kindColor =
+    item.kind === "error" ? theme.colors.statusDanger : theme.colors.statusWarning;
+  const kindIcon = item.kind === "error" ? companionIcons.xCircle : companionIcons.alert;
+  const allowBg = dark ? "rgba(34, 197, 94, 0.14)" : "rgba(22, 163, 74, 0.08)";
+  const denyBg = dark ? "rgba(239, 68, 68, 0.14)" : "rgba(220, 38, 38, 0.08)";
+  const adoptBg = dark ? "rgba(56, 189, 248, 0.14)" : "rgba(37, 99, 235, 0.08)";
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={() => onOpenAgent(entry)}
+      style={({ pressed }) => [
+        styles.inboxRow,
+        {
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+          opacity: pressed ? 0.85 : 1,
+        },
+      ]}
+      testID={`global-inbox-item-${item.itemId}`}
+    >
+      <View style={styles.inboxRowHeader}>
+        <Icon icon={kindIcon} size={11} color={kindColor} />
+        <Text numberOfLines={1} style={[styles.inboxRowTitle, { color: theme.colors.foreground }]}>
+          {workspaceName}
+          {subjectName ? ` · ${subjectName}` : ""}
+        </Text>
+      </View>
+
+      {summaryText ? (
+        <Text numberOfLines={2} style={[styles.inboxRowSummary, { color: theme.colors.foregroundMuted }]}>
+          {summaryText}
+        </Text>
+      ) : null}
+
+      {item.kind === "decision" && recommendation ? (
+        <Text numberOfLines={2} style={[styles.inboxRowRecommendation, { color: theme.colors.accent }]}>
+          {t("inbox.recommendationPrefix", { recommendation })}
+        </Text>
+      ) : null}
+
+      <View style={styles.inboxActionsRow}>
+        {item.kind === "approval" ? (
+          item.permissionId ? (
+            <>
+              <Pressable
+                accessibilityRole="button"
+                disabled={pending}
+                hitSlop={COMPACT_HIT_SLOP}
+                onPress={(e) => {
+                  e?.stopPropagation?.();
+                  onRespondPermission(entry, "allow");
+                }}
+                style={({ pressed }) => [
+                  compact ? styles.inboxBtnCompact : styles.inboxBtn,
+                  {
+                    borderColor: theme.colors.statusSuccess,
+                    backgroundColor: allowBg,
+                    opacity: pending || pressed ? 0.65 : 1,
+                  },
+                ]}
+                testID={`global-inbox-allow-${item.itemId}`}
+              >
+                <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.statusSuccess }]}>
+                  {t("inbox.allow")}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={pending}
+                hitSlop={COMPACT_HIT_SLOP}
+                onPress={(e) => {
+                  e?.stopPropagation?.();
+                  onRespondPermission(entry, "deny");
+                }}
+                style={({ pressed }) => [
+                  compact ? styles.inboxBtnCompact : styles.inboxBtn,
+                  {
+                    borderColor: theme.colors.statusDanger,
+                    backgroundColor: denyBg,
+                    opacity: pending || pressed ? 0.65 : 1,
+                  },
+                ]}
+                testID={`global-inbox-deny-${item.itemId}`}
+              >
+                <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.statusDanger }]}>
+                  {t("inbox.deny")}
+                </Text>
+              </Pressable>
+            </>
+          ) : (
+            <Pressable
+              accessibilityRole="button"
+              hitSlop={COMPACT_HIT_SLOP}
+              onPress={(e) => {
+                e?.stopPropagation?.();
+                onOpenAgent(entry);
+              }}
+              style={({ pressed }) => [
+                compact ? styles.inboxBtnCompact : styles.inboxBtn,
+                {
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  opacity: pressed ? 0.72 : 1,
+                },
+              ]}
+              testID={`global-inbox-open-${item.itemId}`}
+            >
+              <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.foreground }]}>
+                {t("inbox.open")}
+              </Text>
+            </Pressable>
+          )
+        ) : item.kind === "decision" ? (
+          <>
+            {recommendation ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={pending}
+                hitSlop={COMPACT_HIT_SLOP}
+                onPress={(e) => {
+                  e?.stopPropagation?.();
+                  onAdoptRecommendation(entry, recommendation);
+                }}
+                style={({ pressed }) => [
+                  compact ? styles.inboxBtnCompact : styles.inboxBtn,
+                  {
+                    borderColor: theme.colors.accent,
+                    backgroundColor: adoptBg,
+                    opacity: pending || pressed ? 0.65 : 1,
+                  },
+                ]}
+                testID={`global-inbox-adopt-${item.itemId}`}
+              >
+                <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.accent }]}>
+                  {t("inbox.adopt")}
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              hitSlop={COMPACT_HIT_SLOP}
+              onPress={(e) => {
+                e?.stopPropagation?.();
+                onOpenAgent(entry);
+              }}
+              style={({ pressed }) => [
+                compact ? styles.inboxBtnCompact : styles.inboxBtn,
+                {
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  opacity: pressed ? 0.72 : 1,
+                },
+              ]}
+              testID={`global-inbox-open-${item.itemId}`}
+            >
+              <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.foreground }]}>
+                {t("inbox.open")}
+              </Text>
+            </Pressable>
+          </>
+        ) : (
+          <Pressable
+            accessibilityRole="button"
+            hitSlop={COMPACT_HIT_SLOP}
+            onPress={(e) => {
+              e?.stopPropagation?.();
+              onOpenAgent(entry);
+            }}
+            style={({ pressed }) => [
+              compact ? styles.inboxBtnCompact : styles.inboxBtn,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                opacity: pressed ? 0.72 : 1,
+              },
+            ]}
+            testID={`global-inbox-inspect-${item.itemId}`}
+          >
+            <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.foreground }]}>
+              {t("inbox.inspect")}
+            </Text>
+          </Pressable>
+        )}
+      </View>
+    </Pressable>
+  );
+});
+
+const GlobalActionInbox = memo(function GlobalActionInbox({
+  entries,
+  titleMode,
+  theme,
+  compact,
+  onOpenAgent,
+}: {
+  entries: readonly GlobalInboxEntry[];
+  titleMode: SidebarDisplayPrefs["titleMode"];
+  theme: PluginSidebarViewProps["theme"];
+  compact: boolean;
+  onOpenAgent(entry: GlobalInboxEntry): void;
+}) {
+  const { t } = useTranslation(statusMessages);
+  const toast = useToast();
+  const respondPermissionRpc = useOptionalRpc<
+    {
+      workspaceId: string;
+      agentId: string;
+      requestId: string;
+      behavior: "allow" | "deny";
+      expectedLabel?: string;
+    },
+    { ok: boolean; issue?: "stale" | "sessionMissing" | "actionFailed"; error?: string | null }
+  >(boardRespondPermissionRpc);
+  const sendMessageRpc = useOptionalRpc<
+    { workspaceId: string; agentId: string; message: string },
+    { ok: boolean; deliveryMode: "queue" | "default"; error: string | null }
+  >(boardSendMessageRpc);
+
+  const [collapsed, setCollapsed] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+  const [pendingKeys, setPendingKeys] = useState<Record<string, boolean>>({});
+  const inFlightRef = useRef<Set<string>>(new Set());
+
+  const setLock = useStableCallback((lockKey: string, locked: boolean) => {
+    if (locked) {
+      inFlightRef.current.add(lockKey);
+    } else {
+      inFlightRef.current.delete(lockKey);
+    }
+    setPendingKeys((prev) => {
+      if (locked) {
+        if (prev[lockKey]) return prev;
+        return { ...prev, [lockKey]: true };
+      }
+      if (!prev[lockKey]) return prev;
+      const next = { ...prev };
+      delete next[lockKey];
+      return next;
+    });
+  });
+
+  const handleRespondPermission = useStableCallback(
+    async (entry: GlobalInboxEntry, behavior: "allow" | "deny") => {
+      const requestId = entry.item.permissionId;
+      if (!requestId) return;
+      const lockKey = `${entry.hostId}:${entry.item.itemId}`;
+      if (inFlightRef.current.has(lockKey)) return;
+      if (!respondPermissionRpc) {
+        toast.error(t("inbox.permissionFailed"));
+        return;
+      }
+      setLock(lockKey, true);
+      try {
+        const res = await respondPermissionRpc({
+          workspaceId: entry.item.targetWorkspaceId || entry.item.workspaceId,
+          agentId: entry.item.agentId,
+          requestId,
+          behavior,
+          ...(entry.item.permissionLabel ? { expectedLabel: entry.item.permissionLabel } : {}),
+        });
+        if (res?.ok) {
+          toast.show(
+            t(behavior === "allow" ? "inbox.permissionAllowed" : "inbox.permissionDenied"),
+            { variant: "success" },
+          );
+        } else if (res?.issue === "stale") {
+          toast.show(t("inbox.permissionStale"), { variant: "info" });
+        } else {
+          toast.error(res?.error || t("inbox.permissionFailed"));
+        }
+      } catch {
+        toast.error(t("inbox.permissionFailed"));
+      } finally {
+        setLock(lockKey, false);
+      }
+    },
+  );
+
+  const handleAdoptRecommendation = useStableCallback(
+    async (entry: GlobalInboxEntry, recommendation: string) => {
+      const clean = recommendation.trim();
+      if (!clean) return;
+      const lockKey = `${entry.hostId}:${entry.item.itemId}`;
+      if (inFlightRef.current.has(lockKey)) return;
+      if (!sendMessageRpc) {
+        toast.error(t("inbox.adoptFailed"));
+        return;
+      }
+      setLock(lockKey, true);
+      try {
+        const res = await sendMessageRpc({
+          workspaceId: entry.item.targetWorkspaceId || entry.item.workspaceId,
+          agentId: entry.item.agentId,
+          message: t("inbox.adoptMessage", { recommendation: clean }),
+        });
+        if (res?.ok) {
+          toast.show(t("inbox.adopted"), { variant: "success" });
+        } else {
+          toast.error(res?.error || t("inbox.adoptFailed"));
+        }
+      } catch {
+        toast.error(t("inbox.adoptFailed"));
+      } finally {
+        setLock(lockKey, false);
+      }
+    },
+  );
+
+  if (entries.length === 0) return null;
+
+  const dark = isDarkTheme(theme);
+  const hasWarning = entries.some(
+    (entry) => entry.item.kind === "approval" || entry.item.kind === "decision",
+  );
+  const accentColor = hasWarning ? theme.colors.statusWarning : theme.colors.statusDanger;
+  const cardBg = hasWarning
+    ? dark
+      ? "rgba(245, 158, 11, 0.10)"
+      : "rgba(245, 158, 11, 0.06)"
+    : dark
+      ? "rgba(239, 68, 68, 0.10)"
+      : "rgba(220, 38, 38, 0.05)";
+  const cardBorder = hasWarning
+    ? dark
+      ? "rgba(245, 158, 11, 0.30)"
+      : "rgba(217, 119, 6, 0.25)"
+    : dark
+      ? "rgba(239, 68, 68, 0.30)"
+      : "rgba(220, 38, 38, 0.22)";
+  const visibleEntries = showAll ? entries : entries.slice(0, INBOX_DEFAULT_VISIBLE_COUNT);
+  const hasOverflow = entries.length > INBOX_DEFAULT_VISIBLE_COUNT;
+
+  return (
+    <View
+      style={[
+        styles.inboxCard,
+        {
+          backgroundColor: cardBg,
+          borderColor: cardBorder,
+        },
+      ]}
+      testID="status-sidebar-global-inbox"
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: !collapsed }}
+        hitSlop={COMPACT_HIT_SLOP}
+        onPress={() => setCollapsed((prev) => !prev)}
+        style={styles.inboxHeader}
+        testID="global-inbox-toggle"
+      >
+        <View style={styles.inboxHeaderLeft}>
+          <Icon icon={hasWarning ? companionIcons.alert : companionIcons.xCircle} size={12} color={accentColor} />
+          <Text numberOfLines={1} style={[styles.inboxHeaderTitle, { color: accentColor }]}>
+            {t("inbox.title", { count: entries.length })}
+          </Text>
+        </View>
+        <Icon
+          icon={collapsed ? companionIcons.chevronRight : companionIcons.chevronDown}
+          size={13}
+          color={theme.colors.foregroundMuted}
+        />
+      </Pressable>
+
+      {!collapsed ? (
+        <View style={styles.inboxList}>
+          {visibleEntries.map((entry) => {
+            const lockKey = `${entry.hostId}:${entry.item.itemId}`;
+            return (
+              <GlobalInboxRow
+                key={lockKey}
+                entry={entry}
+                titleMode={titleMode}
+                theme={theme}
+                compact={compact}
+                pending={Boolean(pendingKeys[lockKey])}
+                onOpenAgent={onOpenAgent}
+                onRespondPermission={handleRespondPermission}
+                onAdoptRecommendation={handleAdoptRecommendation}
+              />
+            );
+          })}
+          {hasOverflow ? (
+            <Pressable
+              accessibilityRole="button"
+              hitSlop={COMPACT_HIT_SLOP}
+              onPress={() => setShowAll((prev) => !prev)}
+              style={styles.inboxShowAllBtn}
+              testID="global-inbox-expand-all"
+            >
+              <Text style={[styles.inboxShowAllText, { color: accentColor }]}>
+                {showAll ? t("inbox.showLess") : t("inbox.showAll", { count: entries.length })}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+});
+
 const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
   reference,
   counts,
@@ -116,7 +711,11 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
   hostLabel,
   runtime,
   prefs,
-  view,
+  matterBoardEnabled = false,
+  theme,
+  platform,
+  compact,
+  onOpenWorkspace,
   onAskArchive,
   onOpenMenu,
 }: {
@@ -126,11 +725,14 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
   hostLabel: string | null;
   runtime: WorkspaceRuntimeExtras | null;
   prefs: SidebarDisplayPrefs;
-  view: PluginSidebarViewProps;
+  matterBoardEnabled?: boolean;
+  theme: PluginSidebarViewProps["theme"];
+  platform: PluginSidebarViewProps["layout"]["platform"];
+  compact: boolean;
+  onOpenWorkspace(ref: WorkspaceRef): void;
   onAskArchive(target: WorkspaceActionTarget): void;
   onOpenMenu(target: WorkspaceActionTarget): void;
 }) {
-  const { theme, layout } = view;
   const { t } = useTranslation(statusMessages);
   const [hovered, setHovered] = useState(false);
   const [hoveredAction, setHoveredAction] = useState<"archive" | "more" | null>(null);
@@ -151,19 +753,82 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
     lastPromptAt: w.lastPromptAt,
     createdAt: w.createdAt,
   }));
+  const cachedBoardSnapshot =
+    typeof useCachedWorkspaceBoardSnapshot === "function"
+      ? useCachedWorkspaceBoardSnapshot(ws?.id ?? null, reference.hostId)
+      : null;
+  const globalWorkspaceSignal =
+    typeof useGlobalWorkspaceSignal === "function"
+      ? useGlobalWorkspaceSignal(reference.hostId, matterBoardEnabled ? (ws?.id ?? null) : null)
+      : null;
 
   if (!ws) return null;
-  const { status: combinedStatus, companion, hasRunning } = summarizeWorkspaceStatus(ws, counts, prefs.companionStatus);
+  const { status: baseStatus, companion, hasRunning: baseHasRunning } = summarizeWorkspaceStatus(ws, counts, prefs.companionStatus);
+  const cachedMatterSignal =
+    typeof summarizeBoardSnapshotSignal === "function"
+      ? summarizeBoardSnapshotSignal(cachedBoardSnapshot)
+      : null;
+  const globalMatterSignal =
+    matterBoardEnabled && typeof summarizeGlobalWorkspaceSignal === "function"
+      ? summarizeGlobalWorkspaceSignal(globalWorkspaceSignal)
+      : null;
+  let combinedStatus = baseStatus;
+  if (cachedMatterSignal && cachedMatterSignal.status !== "idle") {
+    combinedStatus = mergeStatusPriority(combinedStatus, cachedMatterSignal.status);
+  }
+  if (globalMatterSignal && globalMatterSignal.priority !== "idle") {
+    combinedStatus = mergeStatusPriority(combinedStatus, globalMatterSignal.priority);
+  }
+  const hasRunning =
+    baseHasRunning ||
+    Boolean(cachedMatterSignal?.hasRunning) ||
+    Boolean(globalMatterSignal && globalMatterSignal.workingCount > 0);
   const surface = statusSurfaceColors(combinedStatus, theme, active, hovered);
-  const companionBadge = prefs.companionStatus && counts
-    ? formatWorkspaceStatusBadge({
-        asidePermission: counts.permission,
-        asideError: counts.error,
-        asideRunning: counts.running,
-        asideUnread: counts.unread,
-      }, t)
-    : null;
-  const badgeColor = companionBadge ? statusSurfaceColors(companion, theme).accentColor : undefined;
+  const hasSideChatCounts = Boolean(prefs.companionStatus && counts);
+  const hasMatterCounts = Boolean(matterBoardEnabled && (cachedMatterSignal || globalMatterSignal));
+  const companionBadge =
+    hasSideChatCounts || hasMatterCounts
+      ? formatWorkspaceStatusBadge(
+          {
+            asidePermission: hasSideChatCounts ? (counts?.permission ?? 0) : 0,
+            asideError: hasSideChatCounts ? (counts?.error ?? 0) : 0,
+            asideRunning: hasSideChatCounts ? (counts?.running ?? 0) : 0,
+            asideUnread: hasSideChatCounts ? (counts?.unread ?? 0) : 0,
+            ...(hasMatterCounts
+              ? {
+                  matterApproval: Math.max(
+                    cachedMatterSignal?.approvalCount ?? 0,
+                    globalMatterSignal?.approvalCount ?? 0,
+                  ),
+                  matterDecision: Math.max(
+                    cachedMatterSignal?.decisionCount ?? 0,
+                    globalMatterSignal?.decisionCount ?? 0,
+                  ),
+                  matterError: Math.max(
+                    cachedMatterSignal?.errorCount ?? 0,
+                    globalMatterSignal?.errorCount ?? 0,
+                  ),
+                  matterWorking: Math.max(
+                    cachedMatterSignal?.runningCount ?? 0,
+                    globalMatterSignal?.workingCount ?? 0,
+                  ),
+                  matterReview: Math.max(
+                    cachedMatterSignal?.reviewCount ?? 0,
+                    globalMatterSignal?.reviewCount ?? 0,
+                  ),
+                  matterUnread: globalMatterSignal?.unreadCount ?? 0,
+                }
+              : {}),
+          },
+          t,
+        )
+      : null;
+  const badgeStatusKey = companionBadge
+    ? hasMatterCounts
+      ? badgeToneToLiveStatus(companionBadge.tone)
+      : companion
+    : "idle";
+  const badgeColor = companionBadge ? statusSurfaceColors(badgeStatusKey, theme).accentColor : undefined;
 
   const displayTitle = prefs.titleMode === "title" ? ws.title : ws.name;
   const activityAt = prefs.lastActivity ? ws.lastPromptAt ?? ws.createdAt : null;
@@ -203,7 +868,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
         lenPct={42}
         durSec={3.4}
         effectMode={prefs.runningEffect}
-        platform={layout.platform}
+        platform={platform}
         theme={theme}
         backgroundColor={surface.backgroundColor}
         solidBackgroundColor={surface.solidBackgroundColor}
@@ -211,7 +876,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
       >
         <Pressable
           accessibilityRole="button"
-          onPress={() => view.navigation.openWorkspace(reference)}
+          onPress={() => onOpenWorkspace(reference)}
           style={styles.wsCardInner}
           testID={`status-sidebar-ws-${ws.id}`}
         >
@@ -246,7 +911,13 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
             ) : null}
 
             <View style={styles.wsRightSlot}>
-              {hovered && !layout.compact ? (
+              {activityAt ? (
+                <View pointerEvents="none" style={{ opacity: hovered && !compact ? 0 : 1 }}>
+                  <ActivityAge iso={activityAt} color={theme.colors.foregroundMuted} />
+                </View>
+              ) : null}
+              {hovered && !compact ? (
+                <View style={styles.wsArchiveOverlay}>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={t("sidebar.archiveNamed", { title: displayTitle })}
@@ -270,8 +941,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
                     color={hoveredAction === "archive" ? theme.colors.foreground : theme.colors.foregroundMuted}
                   />
                 </Pressable>
-              ) : activityAt ? (
-                <ActivityAge iso={activityAt} color={theme.colors.foregroundMuted} />
+                </View>
               ) : null}
             </View>
             <Pressable
@@ -285,7 +955,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
                 onOpenMenu(actionTarget);
               }}
               style={({ pressed }) => [
-                layout.compact ? styles.miniIconBtnCompact : styles.miniIconBtn,
+                compact ? styles.miniIconBtnCompact : styles.miniIconBtn,
                 hoveredAction === "more" && { backgroundColor: btnHoverBg },
                 pressed && { backgroundColor: btnPressBg },
               ]}
@@ -422,7 +1092,17 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
         {companionBadge ? (
           <View style={styles.metaChip}>
             <Icon
-              icon={companionBadge.icon === "AlertCircle" ? companionIcons.xCircle : companionBadge.icon === "ShieldAlert" ? companionIcons.alert : companionIcons.sideChat}
+              icon={
+                companionBadge.icon === "AlertCircle"
+                  ? companionIcons.xCircle
+                  : companionBadge.icon === "ShieldAlert"
+                    ? companionIcons.alert
+                    : companionBadge.icon === "Subagent"
+                      ? companionIcons.subagent
+                      : companionBadge.icon === "CheckCircle"
+                        ? companionIcons.checkCircle
+                        : companionIcons.sideChat
+              }
               size={11}
               color={badgeColor}
             />
@@ -447,20 +1127,23 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
   );
 });
 
-function ProjectSectionHeader({
+const ProjectSectionHeader = memo(function ProjectSectionHeader({
+  groupKey,
   projectRef,
   fallbackName,
   collapsed,
-  onToggle,
-  view,
+  onToggleGroup,
+  onOpenProject,
+  theme,
 }: {
+  groupKey: string;
   projectRef: ProjectRef | null;
   fallbackName: string;
   collapsed: boolean;
-  onToggle(): void;
-  view: PluginSidebarViewProps;
+  onToggleGroup(groupKey: string): void;
+  onOpenProject(projectRef: ProjectRef): void;
+  theme: PluginSidebarViewProps["theme"];
 }) {
-  const { theme } = view;
   const { t } = useTranslation(statusMessages);
   const project = useProject(projectRef ?? ({ hostId: "", id: "", key: "" } as ProjectRef));
   const [addHovered, setAddHovered] = useState(false);
@@ -474,7 +1157,7 @@ function ProjectSectionHeader({
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: !collapsed }}
-        onPress={onToggle}
+        onPress={() => onToggleGroup(groupKey)}
         style={styles.projectHeader}
       >
         <View style={styles.projectHeaderLeft}>
@@ -495,7 +1178,7 @@ function ProjectSectionHeader({
                 onPress={(e) => {
                   e.stopPropagation();
                   setAddHovered(false);
-                  view.navigation.openProject(projectRef);
+                  onOpenProject(projectRef);
                 }}
                 style={({ pressed }) => [
                   styles.miniIconBtn,
@@ -522,7 +1205,7 @@ function ProjectSectionHeader({
       </Pressable>
     </View>
   );
-}
+});
 
 export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promise<void>) {
   return function StatusFlowSidebarView(view: PluginSidebarViewProps) {
@@ -531,12 +1214,23 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
     const paseo = usePaseo();
     const toast = useToast();
     const displaySettings = useSettings(sidebarDisplaySettings);
+    const companionPreferences =
+      typeof useCompanionPreferences === "function" ? useCompanionPreferences() : null;
+    const matterBoardEnabled = Boolean(companionPreferences?.enableMatterBoard);
     const [pending, setPending] = useState<Partial<SidebarDisplayPrefs>>({});
     const saving = useRef(false);
     const savedRevision = useRef<string | null>(null);
     const [, wakeQueue] = useReducer((n) => n + 1, 0);
     const base = displaySettings.status === "ready" ? displaySettings.values : defaultSidebarDisplayPrefs;
-    const prefs = useMemo(() => ({ ...base, ...pending }), [base, pending]);
+    const prevPrefsRef = useRef<SidebarDisplayPrefs | null>(null);
+    const prefs = useMemo(() => {
+      const candidate = Object.keys(pending).length > 0 ? { ...base, ...pending } : base;
+      if (prevPrefsRef.current && arePrefsEqual(prevPrefsRef.current, candidate)) {
+        return prevPrefsRef.current;
+      }
+      prevPrefsRef.current = candidate;
+      return candidate;
+    }, [base, pending]);
 
     const [displayOpen, setDisplayOpen] = useState(false);
     const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
@@ -545,6 +1239,7 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
     const [menuTarget, setMenuTarget] = useState<WorkspaceActionTarget | null>(null);
     const [renameTarget, setRenameTarget] = useState<{ ref: WorkspaceRef; draft: string } | null>(null);
     const [busy, setBusy] = useState(false);
+    const [boardSignalVersion, bumpBoardSignalVersion] = useReducer((n: number) => n + 1, 0);
 
     const [archiveGuard] = useState(createArchiveGuard);
     useEffect(() => () => archiveGuard.invalidate(), [archiveGuard]);
@@ -553,14 +1248,48 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
       if (archiveGuard.select(null)) setArchiveTarget(null);
     }
 
-    function openArchiveDialog(target: WorkspaceActionTarget) {
+    const openArchiveDialog = useStableCallback((target: WorkspaceActionTarget) => {
       if (busy || !archiveGuard.select(target.ref.key)) return;
       setArchiveTarget({
         ...target,
         warnings: [],
         requireForce: false,
       });
-    }
+    });
+    const openWorkspaceMenu = useStableCallback((target: WorkspaceActionTarget) => {
+      setMenuTarget(target);
+    });
+    const openWorkspace = useStableCallback((ref: WorkspaceRef) => {
+      view.navigation?.openWorkspace(ref);
+    });
+    const openInboxAgent = useStableCallback((entry: GlobalInboxEntry) => {
+      const agentRef: AgentRef = {
+        kind: "agent",
+        hostId: entry.hostId,
+        id: entry.item.agentId,
+        key: `${entry.hostId}:${entry.item.agentId}`,
+      };
+      if (typeof view.navigation?.openAgent === "function") {
+        view.navigation.openAgent(agentRef);
+      } else {
+        const targetWorkspaceId = entry.item.targetWorkspaceId || entry.item.workspaceId;
+        view.navigation?.openWorkspace({
+          kind: "workspace",
+          hostId: entry.hostId,
+          id: targetWorkspaceId,
+          key: `${entry.hostId}:${targetWorkspaceId}`,
+        });
+      }
+    });
+    const openProject = useStableCallback((projectRef: ProjectRef) => {
+      view.navigation?.openProject(projectRef);
+    });
+    const toggleProjectGroup = useStableCallback((groupKey: string) => {
+      setCollapsedProjects((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+    });
+    const handleBoardSignalChange = useStableCallback(() => {
+      bumpBoardSignalVersion();
+    });
 
     function patchDisplay(patch: Partial<SidebarDisplayPrefs>) {
       setPending((prev) => ({ ...prev, ...patch }));
@@ -617,28 +1346,29 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
     const hosts = useHosts();
     const hostLabels = useMemo(() => new Map(hosts.map((h) => [h.serverId, h.label])), [hosts]);
     const runtimeMap = useWorkspaceRuntimeMap(hosts);
+    const onlineHostIds = useMemo(
+      () =>
+        hosts
+          .filter((h) => h.status === "online")
+          .map((h) => h.serverId)
+          .filter(Boolean),
+      [hosts],
+    );
+    const activeInboxHostIds = useMemo(
+      () => (matterBoardEnabled ? onlineHostIds : []),
+      [matterBoardEnabled, onlineHostIds],
+    );
+    const multiHostInbox =
+      typeof useMultiHostGlobalInbox === "function"
+        ? useMultiHostGlobalInbox(activeInboxHostIds)
+        : { entries: [] as readonly GlobalInboxEntry[], signalVersion: 0 };
+    const globalInboxEntries = matterBoardEnabled ? multiHostInbox.entries : [];
 
     const allProjects = useProjects();
     const projectRefLookup = useMemo(
       () => new Map<string, ProjectRef>(allProjects.map((p) => [p.key, p])),
       [allProjects],
     );
-
-    const matchesFilters = (ws: {
-      archivingAt: string | null;
-      background: boolean;
-      hostId: string;
-      project: ProjectRef | null;
-    }) => {
-      if (ws.archivingAt) return false;
-      if (!prefs.showBackgroundWorkspaces && ws.background) return false;
-      if (prefs.hostFilter !== "all" && ws.hostId !== prefs.hostFilter) return false;
-      if (prefs.projFilter !== "all") {
-        const key = ws.project?.key ?? "__no_project__";
-        if (key !== prefs.projFilter) return false;
-      }
-      return true;
-    };
 
     useSideChatUnreadVersion();
     const companionGroups = useAgents({
@@ -649,52 +1379,127 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
         return JSON.stringify([agent.workspace.key, status, running]);
       },
     });
+    const prevCountsByWorkspaceRef = useRef<Map<string, AsideCounts>>(new Map());
     const { countsByWorkspace, observations } = useMemo(() => {
-      const countsByWorkspace = new Map<string, AsideCounts>();
+      const prevMap = prevCountsByWorkspaceRef.current;
+      const rawCounts = new Map<string, AsideCounts>();
       const observations = companionGroups.map((group) => {
         const [key, status, running]: [string, LiveStatusKey, boolean] = JSON.parse(group.key);
-        const counts = countsByWorkspace.get(key) ?? { permission: 0, error: 0, running: 0, unread: 0, hasRunning: false };
+        const counts = rawCounts.get(key) ?? { permission: 0, error: 0, running: 0, unread: 0, hasRunning: false };
         if (status !== "idle") counts[status] += group.items.length;
         counts.hasRunning ||= running;
-        countsByWorkspace.set(key, counts);
+        rawCounts.set(key, counts);
         return { status, items: group.items };
       });
-      return { countsByWorkspace, observations };
+      const nextMap = new Map<string, AsideCounts>();
+      let changed = prevMap.size !== rawCounts.size;
+      for (const [key, counts] of rawCounts) {
+        const prev = prevMap.get(key);
+        if (prev && areAsideCountsEqual(prev, counts)) {
+          nextMap.set(key, prev);
+        } else {
+          changed = true;
+          nextMap.set(key, counts);
+        }
+      }
+      const stableCounts = changed ? nextMap : prevMap;
+      prevCountsByWorkspaceRef.current = stableCounts;
+      return { countsByWorkspace: stableCounts, observations };
     }, [companionGroups]);
     useSideChatObservations(observations, view.active.agent?.hostId, view.active.agent?.id, prefs.companionStatus);
 
-    const pinnedRefs = useWorkspaces({
-      where: (ws) => matchesFilters(ws) && Boolean(ws.pinnedAt),
-      orderBy: prefs.sortMode === "activity" ? ["lastPromptAt", "desc"] : ["createdAt", "desc"],
-    });
-
-    const projectGroups = useWorkspaces({
-      where: (ws) => matchesFilters(ws) && !ws.pinnedAt,
-      orderBy: prefs.sortMode === "activity" ? ["lastPromptAt", "desc"] : ["createdAt", "desc"],
-      groupBy: (ws) => {
-        if (prefs.groupMode === "none") return { key: "__all__", title: t("sidebar.allWorkspaces") };
-        if (prefs.groupMode === "host") {
-          const label = hostLabels.get(ws.hostId) || ws.hostId || t("sidebar.local");
-          return { key: `host:${ws.hostId}`, title: label };
-        }
-        if (prefs.groupMode === "status") {
-          const { status: st } = summarizeWorkspaceStatus(ws, countsByWorkspace.get(ws.ref.key), prefs.companionStatus);
-          return { key: st, title: t(`sidebar.${st}`) };
-        }
-        return ws.project
+    const statusSignalToken =
+      prefs.groupMode === "status"
+        ? `${boardSignalVersion}:${matterBoardEnabled ? multiHostInbox.signalVersion : 0}`
+        : "0";
+    const workspaceWhere = useMemo(
+      () => (ws: SidebarWorkspaceSnapshot) =>
+        !ws.archivingAt && (prefs.showBackgroundWorkspaces || !ws.background),
+      [prefs.showBackgroundWorkspaces],
+    );
+    const workspaceOrderBy = useMemo(
+      () => (prefs.sortMode === "activity" ? (["lastPromptAt", "desc"] as const) : (["createdAt", "desc"] as const)),
+      [prefs.sortMode],
+    );
+    const workspaceGroupBy = useMemo(
+      () => (ws: SidebarWorkspaceSnapshot) => {
+        const projectOption = ws.project
           ? { key: ws.project.key, title: ws.projectDisplayName || t("sidebar.project") }
           : { key: "__no_project__", title: t("sidebar.noProject") };
+        const keys: { key: string; title?: string }[] = [
+          { key: WORKSPACE_OPTION_PREFIX + projectOption.key, title: projectOption.title },
+        ];
+        const hostOk = prefs.hostFilter === "all" || ws.hostId === prefs.hostFilter;
+        const projOk = prefs.projFilter === "all" || projectOption.key === prefs.projFilter;
+        if (!hostOk || !projOk) return keys;
+        if (ws.pinnedAt) {
+          keys.push({ key: WORKSPACE_PIN_KEY, title: "" });
+        } else if (prefs.groupMode === "none") {
+          keys.push({ key: `${WORKSPACE_GROUP_PREFIX}__all__`, title: t("sidebar.allWorkspaces") });
+        } else if (prefs.groupMode === "host") {
+          const label = hostLabels.get(ws.hostId) || ws.hostId || t("sidebar.local");
+          keys.push({ key: `${WORKSPACE_GROUP_PREFIX}host:${ws.hostId}`, title: label });
+        } else if (prefs.groupMode === "status") {
+          const { status: baseSt } = summarizeWorkspaceStatus(ws, countsByWorkspace.get(ws.ref.key), prefs.companionStatus);
+          const cachedSnapshot = typeof getCachedWorkspaceBoardSnapshot === "function"
+            ? getCachedWorkspaceBoardSnapshot(ws.id, ws.hostId)
+            : null;
+          const cachedSignal = typeof summarizeBoardSnapshotSignal === "function"
+            ? summarizeBoardSnapshotSignal(cachedSnapshot)
+            : null;
+          const globalSignal = matterBoardEnabled && typeof getGlobalWorkspaceSignal === "function"
+            ? getGlobalWorkspaceSignal(ws.hostId, ws.id)
+            : null;
+          const globalSummary = globalSignal && typeof summarizeGlobalWorkspaceSignal === "function"
+            ? summarizeGlobalWorkspaceSignal(globalSignal)
+            : null;
+          let st = baseSt;
+          if (cachedSignal && cachedSignal.status !== "idle" && typeof mergeStatusPriority === "function") {
+            st = mergeStatusPriority(st, cachedSignal.status);
+          }
+          if (globalSummary && globalSummary.priority !== "idle" && typeof mergeStatusPriority === "function") {
+            st = mergeStatusPriority(st, globalSummary.priority);
+          }
+          keys.push({ key: WORKSPACE_GROUP_PREFIX + st, title: t(`sidebar.${st}`) });
+        } else {
+          keys.push({ key: WORKSPACE_GROUP_PREFIX + projectOption.key, title: projectOption.title });
+        }
+        return keys;
       },
+      [prefs.hostFilter, prefs.projFilter, prefs.groupMode, prefs.companionStatus, matterBoardEnabled, hostLabels, countsByWorkspace, statusSignalToken, t],
+    );
+    const workspaceBuckets = useWorkspaces({
+      where: workspaceWhere,
+      orderBy: workspaceOrderBy,
+      groupBy: workspaceGroupBy,
     });
-
-    // Build project filter options from live project groups & allProjects.
-    const projectFilterOptions = useWorkspaces({
-      where: (ws) => !ws.archivingAt && (prefs.showBackgroundWorkspaces || !ws.background),
-      groupBy: (ws) =>
-        ws.project
-          ? { key: ws.project.key, title: ws.projectDisplayName || t("sidebar.project") }
-          : { key: "__no_project__", title: t("sidebar.noProject") },
-    });
+    const { pinnedRefs, projectGroups: rawProjectGroups, projectFilterOptions } = useMemo(
+      () => partitionWorkspaceGroups(workspaceBuckets),
+      [workspaceBuckets],
+    );
+    const projectGroups = useMemo(() => {
+      if (
+        prefs.groupMode === "status" &&
+        typeof summarizeGlobalWorkspaceSignal === "function" &&
+        typeof sortStatusGroupsBySeverity === "function"
+      ) {
+        return sortStatusGroupsBySeverity(rawProjectGroups);
+      }
+      return rawProjectGroups;
+    }, [prefs.groupMode, rawProjectGroups]);
+    const statusWatchedRefs = useMemo(() => {
+      if (prefs.groupMode !== "status") return [];
+      const seen = new Set<string>();
+      const refs: WorkspaceRef[] = [];
+      for (const group of projectGroups) {
+        for (const ref of group.items) {
+          if (seen.has(ref.key)) continue;
+          seen.add(ref.key);
+          refs.push(ref);
+        }
+      }
+      return refs;
+    }, [prefs.groupMode, projectGroups]);
 
     async function togglePin(target: WorkspaceActionTarget) {
       if (busy) return;
@@ -783,6 +1588,19 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
         {prefs.companionStatus && view.active.workspace ? (
           <ActiveExplorerReadMarker workspace={view.active.workspace} />
         ) : null}
+        {matterBoardEnabled && typeof GlobalInboxDriver === "function"
+          ? onlineHostIds.map((hostId) => (
+              <GlobalInboxDriver key={`global-inbox:${hostId}`} hostId={hostId} />
+            ))
+          : null}
+        {statusWatchedRefs.map((ref) => (
+          <StatusGroupBoardSignalWatcher
+            key={`sig:${ref.key}`}
+            workspaceId={ref.id}
+            hostId={ref.hostId}
+            onSignalChange={handleBoardSignalChange}
+          />
+        ))}
         {/* Clean Header with Paseo-native SlidersHorizontal Display Options icon + Switch Default */}
         <View
           style={[
@@ -825,6 +1643,15 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
           style={styles.grow}
           contentContainerStyle={layout.compact ? styles.listCompact : styles.list}
         >
+          {matterBoardEnabled && globalInboxEntries.length > 0 ? (
+            <GlobalActionInbox
+              entries={globalInboxEntries}
+              titleMode={prefs.titleMode}
+              theme={theme}
+              compact={layout.compact}
+              onOpenAgent={openInboxAgent}
+            />
+          ) : null}
           {isEmpty ? (
             <View style={styles.emptyState}>
               <Icon icon={companionIcons.folder} size={20} color={theme.colors.foregroundMuted} />
@@ -856,9 +1683,13 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                   hostLabel={hostLabels.get(ref.hostId) ?? null}
                   runtime={runtimeMap[`${ref.hostId}:${ref.id}`] ?? null}
                   prefs={prefs}
-                  view={view}
+                  matterBoardEnabled={matterBoardEnabled}
+                  theme={theme}
+                  platform={layout.platform}
+                  compact={layout.compact}
+                  onOpenWorkspace={openWorkspace}
                   onAskArchive={openArchiveDialog}
-                  onOpenMenu={setMenuTarget}
+                  onOpenMenu={openWorkspaceMenu}
                 />
               ))}
             </View>
@@ -874,11 +1705,13 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
               <View key={group.key} style={styles.groupBlock}>
                 {prefs.groupMode !== "none" ? (
                   <ProjectSectionHeader
+                    groupKey={group.key}
                     projectRef={projectRefLookup.get(group.key) ?? null}
                     fallbackName={group.title || t("sidebar.workspaces")}
                     collapsed={collapsed}
-                    onToggle={() => setCollapsedProjects((prev) => ({ ...prev, [group.key]: !prev[group.key] }))}
-                    view={view}
+                    onToggleGroup={toggleProjectGroup}
+                    onOpenProject={openProject}
+                    theme={theme}
                   />
                 ) : null}
 
@@ -893,9 +1726,13 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
                         hostLabel={hostLabels.get(ref.hostId) ?? null}
                         runtime={runtimeMap[`${ref.hostId}:${ref.id}`] ?? null}
                         prefs={prefs}
-                        view={view}
+                        matterBoardEnabled={matterBoardEnabled}
+                        theme={theme}
+                        platform={layout.platform}
+                        compact={layout.compact}
+                        onOpenWorkspace={openWorkspace}
                         onAskArchive={openArchiveDialog}
-                        onOpenMenu={setMenuTarget}
+                        onOpenMenu={openWorkspaceMenu}
                       />
                     ))}
                     {hiddenCount > 0 ? (
@@ -1434,13 +2271,107 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 14,
-    paddingVertical: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   topBarActions: { flexDirection: "row", alignItems: "center", gap: 4 },
   list: { paddingHorizontal: 6, paddingVertical: 5, gap: 5 },
-  listCompact: { paddingHorizontal: 10, paddingVertical: 6, gap: 5 },
+  listCompact: { paddingHorizontal: 8, paddingVertical: 4, gap: 4 },
+  inboxCard: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 9,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    gap: 5,
+  },
+  inboxHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+    minHeight: 20,
+  },
+  inboxHeaderLeft: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  inboxHeaderTitle: {
+    flexShrink: 1,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  inboxList: {
+    gap: 5,
+  },
+  inboxRow: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    gap: 3,
+  },
+  inboxRowHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  inboxRowTitle: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: "500",
+    lineHeight: 16,
+  },
+  inboxRowSummary: {
+    fontSize: 11.5,
+    lineHeight: 15.5,
+  },
+  inboxRowRecommendation: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: "500",
+  },
+  inboxActionsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    paddingTop: 2,
+  },
+  inboxBtn: {
+    minHeight: 24,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 5,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  inboxBtnCompact: {
+    minHeight: 28,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  inboxBtnText: {
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
+  inboxShowAllBtn: {
+    alignSelf: "flex-start",
+    paddingHorizontal: 4,
+    paddingVertical: 2,
+  },
+  inboxShowAllText: {
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
   groupBlock: { gap: 3 },
   sectionTitleRow: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 4, paddingTop: 2 },
   projectHeader: {
@@ -1481,7 +2412,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 2,
   },
-  wsRightSlot: { minWidth: 24, alignItems: "flex-end", justifyContent: "center" },
+  wsRightSlot: { position: "relative", minWidth: 24, height: 24, alignItems: "flex-end", justifyContent: "center" },
+  wsArchiveOverlay: { position: "absolute", right: 0, top: 0, bottom: 0, justifyContent: "center" },
   wsAge: { fontSize: 11 },
   miniIconBtn: {
     width: 24,

@@ -1,0 +1,378 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { prismMessages } from "../client/messages.ts";
+import { matterMessages } from "../client/matter/messages.ts";
+import { isPeerWorkerAggregateCard, sanitizeMatterSummary } from "../client/matter/model.ts";
+import { registerMatterBoardServer } from "../server/matter/register.ts";
+import { MatterBoardStore } from "../server/matter/store.ts";
+import {
+  MATTER_COMMON_PROMPT_MARKER,
+  MATTER_LEAD_PROMPT_MARKER,
+  MATTER_ORCHESTRATION_PROMPT_MARKER,
+  MATTER_SYSTEM_GUIDANCE,
+  MATTER_WORKER_PROMPT_MARKER,
+  attachMatterToolsHook,
+  buildLeadParallelGuidance,
+  buildOrchestrationGuidance,
+  buildRoleSystemPrompts,
+  buildSmartDispatchGuidance,
+  buildWorkerDeliveryGuidance,
+  createMatterAgentTools,
+} from "../server/matter/tools.ts";
+import * as contracts from "../shared/matter-contracts.ts";
+import { normalizeOrchestrationSettings } from "../shared/matter-settings.ts";
+
+function makeContext(overrides = {}) {
+  return {
+    role: "normal",
+    rawRole: null,
+    labels: {},
+    agentId: "agent-root-1",
+    workspaceId: "ws-1",
+    provider: "codex",
+    model: "gpt-5.4",
+    modeId: null,
+    thinkingOptionId: null,
+    ...overrides,
+  };
+}
+
+test("L0 智能分流提示词包含总管控制态、直接执行态及核心边界约束", () => {
+  const settings = normalizeOrchestrationSettings({
+    enableOrchestration: true,
+    maxL2Concurrency: 3,
+  });
+  const guidance = buildSmartDispatchGuidance(makeContext({ agentId: "main-l0" }), settings);
+
+  assert.ok(guidance.includes(MATTER_ORCHESTRATION_PROMPT_MARKER));
+  assert.match(guidance, /总管控制态.*至少 1 个活跃子代理/);
+  assert.match(guidance, /不要自己下场直接动手/);
+  assert.match(guidance, /matter_spawn_agent.*实时并入当前子代理树/);
+  assert.match(guidance, /直到当前这一批活跃子代理全部结束/);
+  assert.match(guidance, /直接执行态.*没有多任务\/活跃子代理/);
+  assert.match(guidance, /小事直做/);
+  assert.match(guidance, /2 层.*role="worker".*matterId.*matterTitle/);
+  assert.match(guidance, /3 层.*role="lead".*自治降噪防火墙/);
+  assert.match(guidance, /500 字以内/);
+  assert.match(guidance, /严禁转发子代理过程流水账/);
+  assert.match(guidance, /轻量纯问答.*直接回复/);
+  assert.match(guidance, /matterId.*matterTitle.*看板聚合/);
+  assert.match(guidance, /workspaceId/);
+  assert.match(guidance, /maxL2Concurrency.*3/);
+  assert.match(guidance, /get_agent_status\(\{ agentId: "main-l0" \}\).*currentModeId.*settings\.modeId/);
+
+  assert.equal(
+    buildOrchestrationGuidance("normal", makeContext({ agentId: "main-l0" }), settings),
+    guidance,
+  );
+});
+
+test("L1/L2 与公共事项看板提示词保持角色一致性锁与边界一致", () => {
+  const leadCtx = makeContext({ role: "lead", rawRole: "lead", agentId: "lead-1" });
+  const capped = normalizeOrchestrationSettings({ enableOrchestration: true, maxL2Concurrency: 4 });
+  const unlimited = normalizeOrchestrationSettings({ enableOrchestration: true, maxL2Concurrency: 0 });
+
+  const leadGuidance = buildLeadParallelGuidance(leadCtx, capped);
+  assert.ok(leadGuidance.includes(MATTER_LEAD_PROMPT_MARKER));
+  assert.match(leadGuidance, /总管控制态.*不要自己下场直接动手/);
+  assert.match(leadGuidance, /matter_spawn_agent.*role="worker"/);
+  assert.match(leadGuidance, /直到当前这一批活跃子代理全部结束/);
+  assert.match(leadGuidance, /直接执行态/);
+  assert.match(leadGuidance, /自治降噪防火墙/);
+  assert.match(leadGuidance, /最多 3 轮防死循环/);
+  assert.match(leadGuidance, /严禁把中间态.*上抛给 L0/);
+  assert.match(leadGuidance, /500 字以内/);
+  assert.match(leadGuidance, /maxL2Concurrency.*4/);
+  assert.match(leadGuidance, /matterId.*matterTitle/);
+  assert.match(leadGuidance, /workspaceId/);
+  assert.match(leadGuidance, /get_agent_status\(\{ agentId: "lead-1" \}\).*currentModeId.*settings\.modeId/);
+  assert.equal(buildOrchestrationGuidance("lead", leadCtx, capped), leadGuidance);
+
+  const unlimitedLeadGuidance = buildLeadParallelGuidance(leadCtx, unlimited);
+  assert.match(unlimitedLeadGuidance, /不设 `maxL2Concurrency` 并发上限/);
+
+  const workerGuidance = buildWorkerDeliveryGuidance();
+  assert.ok(workerGuidance.includes(MATTER_WORKER_PROMPT_MARKER));
+  assert.match(workerGuidance, /严禁直接唤醒总管（L0）/);
+  assert.match(workerGuidance, /严禁操作任务看板/);
+  assert.match(workerGuidance, /只读 CR.*不改代码/);
+  assert.match(workerGuidance, /不要继续分裂 L3/);
+  assert.equal(buildOrchestrationGuidance("worker", makeContext({ role: "worker" }), capped), null);
+
+  assert.ok(MATTER_SYSTEM_GUIDANCE.includes(MATTER_COMMON_PROMPT_MARKER));
+  assert.match(MATTER_SYSTEM_GUIDANCE, /matter_update.*matterId/);
+  assert.match(MATTER_SYSTEM_GUIDANCE, /matter_clear_attention.*matterId/);
+
+  const leadPrompts = buildRoleSystemPrompts(leadCtx, capped);
+  assert.equal(leadPrompts.length, 2);
+  const workerPrompts = buildRoleSystemPrompts(makeContext({ role: "worker", rawRole: "worker" }), capped);
+  assert.equal(workerPrompts.length, 1);
+  assert.equal(workerPrompts.some((entry) => entry.includes(MATTER_COMMON_PROMPT_MARKER)), false);
+  assert.ok(workerPrompts[0].includes(MATTER_WORKER_PROMPT_MARKER));
+});
+
+test("Worker 会话在 agent.open.before 不挂载看板/派发工具，且服务端硬拒绝 worker 调用 matter_update 与 matter_clear_attention", async () => {
+  const store = new MatterBoardStore({ persist: false });
+  const hooks = new Map();
+  const server = {
+    addHook(name, handler) {
+      const list = hooks.get(name) ?? [];
+      list.push(handler);
+      hooks.set(name, list);
+      return () => {};
+    },
+  };
+  const dispose = attachMatterToolsHook(server, {
+    store,
+    notifyWorkspaceChanged() {},
+    getOrchestrationSettings: () => normalizeOrchestrationSettings({ enableOrchestration: true }),
+  });
+  try {
+    const openHook = hooks.get("agent.open.before")[0];
+    const capabilities = { tools: true, disabledTools: [], appendSystemPrompt: true };
+
+    const leadOut = await openHook({
+      request: {
+        agentId: "lead-1",
+        workspaceId: "ws-1",
+        purpose: "interactive",
+        labels: { "matter.role": "lead" },
+        capabilities,
+        tools: [{ name: "existing_tool" }],
+      },
+    });
+    assert.ok(leadOut.tools.some((item) => item.name === "matter_spawn_agent"));
+    assert.ok(leadOut.tools.some((item) => item.name === "matter_update"));
+    assert.ok(leadOut.tools.some((item) => item.name === "matter_clear_attention"));
+
+    const workerOut = await openHook({
+      request: {
+        agentId: "worker-1",
+        workspaceId: "ws-1",
+        purpose: "interactive",
+        labels: { "matter.role": "worker", "matter.parent_lead_id": "lead-1" },
+        capabilities,
+        tools: [{ name: "existing_tool" }, { name: "matter_update" }],
+      },
+    });
+    assert.deepEqual(
+      workerOut.tools.map((item) => item.name),
+      ["existing_tool"],
+    );
+    assert.equal(workerOut.appendSystemPrompt.length, 1);
+    assert.ok(workerOut.appendSystemPrompt[0].includes(MATTER_WORKER_PROMPT_MARKER));
+    assert.equal(workerOut.appendSystemPrompt.some((s) => s.includes(MATTER_COMMON_PROMPT_MARKER)), false);
+  } finally {
+    dispose();
+  }
+
+  const leadAgent = {
+    id: "lead-1",
+    workspaceId: "ws-1",
+    status: "idle",
+    labels: { "matter.role": "lead", "matter.id": "mtr-1" },
+  };
+  const workerAgent = {
+    id: "worker-1",
+    workspaceId: "ws-1",
+    parentAgentId: "lead-1",
+    status: "running",
+    labels: { "matter.role": "worker", "matter.parent_lead_id": "lead-1", "matter.id": "mtr-1" },
+  };
+  const agentsById = new Map([
+    [leadAgent.id, leadAgent],
+    [workerAgent.id, workerAgent],
+  ]);
+  const paseo = {
+    agents: {
+      ref(id) {
+        return {
+          async refresh() {
+            const found = agentsById.get(id);
+            return found ? { agent: found } : null;
+          },
+        };
+      },
+    },
+  };
+
+  const tools = createMatterAgentTools({ store, notifyWorkspaceChanged() {} });
+  const updateTool = tools.find((item) => item.name === "matter_update");
+  const clearTool = tools.find((item) => item.name === "matter_clear_attention");
+
+  // Case 1: worker with labels on context.agent is rejected immediately (both self and parent L1)
+  const updSelf = await updateTool.execute({ summary: "hijack" }, { agent: workerAgent, paseo });
+  assert.equal(updSelf.isError, true);
+  assert.equal(updSelf.structuredContent.code, "worker_forbidden");
+
+  const updLead = await updateTool.execute(
+    { agentId: leadAgent.id, summary: "hijack lead" },
+    { agent: workerAgent, paseo },
+  );
+  assert.equal(updLead.isError, true);
+  assert.equal(updLead.structuredContent.code, "worker_forbidden");
+
+  const clrSelf = await clearTool.execute({}, { agent: workerAgent, paseo });
+  assert.equal(clrSelf.isError, true);
+  assert.equal(clrSelf.structuredContent.code, "worker_forbidden");
+
+  // Case 2: worker whose context.agent lacks labels is still caught after live refresh
+  const strippedWorker = { id: workerAgent.id, workspaceId: "ws-1" };
+  const updStripped = await updateTool.execute(
+    { agentId: leadAgent.id, summary: "sneak" },
+    { agent: strippedWorker, paseo },
+  );
+  assert.equal(updStripped.isError, true);
+  assert.equal(updStripped.structuredContent.code, "worker_forbidden");
+
+  const clrStripped = await clearTool.execute(
+    { agentId: leadAgent.id },
+    { agent: strippedWorker, paseo },
+  );
+  assert.equal(clrStripped.isError, true);
+  assert.equal(clrStripped.structuredContent.code, "worker_forbidden");
+
+  assert.equal(store.getMatter(leadAgent.id), undefined);
+  assert.equal(store.getMatter(workerAgent.id), undefined);
+});
+
+test("纯并列 Worker 聚合卡识别与设置页动态分层中英文文案对齐", () => {
+  assert.equal(
+    isPeerWorkerAggregateCard({
+      leadAgentId: null,
+      executors: [
+        { role: "worker" },
+        { role: "worker" },
+      ],
+    }),
+    true,
+  );
+  assert.equal(
+    isPeerWorkerAggregateCard({
+      leadAgentId: "lead-1",
+      executors: [
+        { role: "lead" },
+        { role: "worker" },
+      ],
+    }),
+    false,
+  );
+  assert.equal(
+    isPeerWorkerAggregateCard({
+      leadAgentId: null,
+      executors: [{ role: "worker" }],
+    }),
+    false,
+  );
+
+  assert.equal(sanitizeMatterSummary("正在推进中"), null);
+  assert.equal(sanitizeMatterSummary("Working on this task"), null);
+
+  const { en, "zh-CN": zh } = matterMessages.resources;
+  assert.match(zh.orchestrationIntro, /动态 1\/2\/3 层分流/);
+  assert.match(zh.leadModel, /LD/);
+  assert.match(zh.workerModel, /Worker/);
+  assert.match(zh.concurrency, /单会话并发 Worker 上限/);
+  assert.equal(zh.summaryWorking, "正在推进中");
+  assert.match(en.orchestrationIntro, /Dynamic 1\/2\/3-layer/i);
+  assert.match(en.concurrency, /Max concurrent workers per session/i);
+  assert.equal(en.summaryWorking, "Working on this task");
+});
+
+test("/dispatch 中英文提示词键名与插值对齐，且均包含总管控制态与直接执行态约束", () => {
+  const { en, "zh-CN": zh } = prismMessages.resources;
+  assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
+
+  const placeholders = (text) => (text.match(/\{\{.*?\}\}/g) ?? []).sort();
+  for (const key of Object.keys(en)) {
+    assert.deepEqual(placeholders(en[key]), placeholders(zh[key]), `placeholder mismatch for ${key}`);
+  }
+
+  assert.match(en.dispatchIntro, /Coordinator vs Direct Execution/i);
+  assert.match(en.dispatchIntro, /1\/2\/3-layer/i);
+  assert.match(en.dispatchIntro, /500 chars/i);
+  assert.match(en.dispatchReadConfig, /matter_get_config.*currentModeId.*maxL2Concurrency/);
+  assert.match(en.dispatchDelegate, /Coordinator mode while any subagent is running/i);
+  assert.match(en.dispatchDelegate, /do NOT execute them directly/i);
+  assert.match(en.dispatchDelegate, /live subagent tree/i);
+  assert.match(en.dispatchDelegate, /Direct execution mode when no subagents are running/i);
+  assert.match(en.dispatchDelegate, /role="worker".*matterId.*matterTitle/);
+  assert.match(en.dispatchDelegate, /role="lead".*noise firewall/i);
+  assert.match(en.dispatchDelegate, /lightweight Q&A/i);
+  assert.match(en.dispatchDelegate, /matterId.*matterTitle/);
+  assert.match(en.dispatchDelegate, /workspaceId/);
+  assert.match(en.dispatchDelegate, /maxL2Concurrency/);
+  assert.match(en.dispatchDelegate, /get_agent_status.*\{\{agentId\}\}.*currentModeId.*settings\.modeId/);
+
+  assert.match(zh.dispatchIntro, /总管控制态 vs 直接执行态/);
+  assert.match(zh.dispatchIntro, /1\/2\/3 层/);
+  assert.match(zh.dispatchIntro, /500 字/);
+  assert.match(zh.dispatchReadConfig, /matter_get_config.*currentModeId.*maxL2Concurrency/);
+  assert.match(zh.dispatchDelegate, /总管控制态.*至少 1 个活跃子代理/);
+  assert.match(zh.dispatchDelegate, /不要自己下场直接动手/);
+  assert.match(zh.dispatchDelegate, /实时并入当前子代理树/);
+  assert.match(zh.dispatchDelegate, /直到当前这批活跃子代理全部结束/);
+  assert.match(zh.dispatchDelegate, /直接执行态.*无活跃子代理/);
+  assert.match(zh.dispatchDelegate, /小事直做/);
+  assert.match(zh.dispatchDelegate, /role="worker".*matterId.*matterTitle/);
+  assert.match(zh.dispatchDelegate, /role="lead".*自治降噪防火墙/);
+  assert.match(zh.dispatchDelegate, /轻量纯问答.*直接回复/);
+  assert.match(zh.dispatchDelegate, /matterId.*matterTitle/);
+  assert.match(zh.dispatchDelegate, /workspaceId/);
+  assert.match(zh.dispatchDelegate, /maxL2Concurrency/);
+  assert.match(zh.dispatchDelegate, /get_agent_status.*\{\{agentId\}\}.*currentModeId.*settings\.modeId/);
+});
+
+test("registerMatterBoardServer 不再注册 skill RPC，且兼容新旧调用签名不报错", async (t) => {
+  assert.equal("boardSkillStatusRpc" in contracts, false);
+  assert.equal("boardSkillInstallRpc" in contracts, false);
+  assert.equal("boardSkillReadRpc" in contracts, false);
+  assert.equal("skillTargetStateSchema" in contracts, false);
+  assert.equal("skillTargetStatusSchema" in contracts, false);
+
+  const createServerMock = () => {
+    const rpcNames = [];
+    return {
+      rpcNames,
+      server: {
+        handle(contract) {
+          rpcNames.push(contract.name);
+        },
+        addHook() {
+          return () => {};
+        },
+        registerSettings: () => ({
+          read: async () => ({ status: "ready", values: { enableOrchestration: true } }),
+          subscribe: () => () => {},
+        }),
+      },
+    };
+  };
+
+  // Standard signature: (server, store, options)
+  const standard = createServerMock();
+  const store1 = new MatterBoardStore({ persist: false });
+  const dispose1 = registerMatterBoardServer(standard.server, store1, {});
+  t.after(dispose1);
+  assert.ok(standard.rpcNames.length > 0);
+  assert.equal(standard.rpcNames.some((name) => name.includes("skill")), false);
+
+  // Legacy 3rd/4th positional signature compatibility: (server, store, legacyRefreshFn, options)
+  let legacyRefreshCalled = false;
+  const legacy = createServerMock();
+  const store2 = new MatterBoardStore({ persist: false });
+  const dispose2 = registerMatterBoardServer(
+    legacy.server,
+    store2,
+    async () => {
+      legacyRefreshCalled = true;
+    },
+    {},
+  );
+  t.after(dispose2);
+  assert.equal(legacyRefreshCalled, false);
+  assert.equal(legacy.rpcNames.some((name) => name.includes("skill")), false);
+
+  await dispose1();
+  await dispose2();
+});

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
-import { runInNewContext } from "node:vm";
+import { fileURLToPath } from "node:url";
+import { createContext, runInContext } from "node:vm";
 import ts from "typescript";
 import * as pending from "../client/companion/pending-quotes.ts";
 import * as attachment from "../client/companion/quote-attachment.ts";
@@ -11,6 +13,8 @@ import * as selection from "../client/companion/selection.ts";
 import {
   asideDisplayTitle,
   asideTitleKey,
+  canDispatchFromAgent,
+  canLaunchSideChat,
   deriveAdaptiveAsideTitle,
   extractAssistantReplies,
   formatAnnotatedCitations,
@@ -26,6 +30,7 @@ import {
   quoteRecentReply,
   relatedGroup,
   reviewSourceKey,
+  sideChatSource,
   sourceKey,
   splitReplyIntoBlocks,
   stripMarkdownForPreview,
@@ -54,6 +59,20 @@ test("background 旁聊正确归入 aside，而普通 background helper 仍排�
   assert.equal(relatedGroup({ ...baseAgent, background: true }, "local", "parent"), null);
   assert.equal(relatedGroup(baseAgent, "local", "parent"), "idle");
   assert.equal(relatedGroup({ ...baseAgent, status: "closed" }, "local", "parent"), null);
+  assert.equal(
+    relatedGroup({ ...baseAgent, background: true, status: "closed", metadata: { [sourceKey]: "parent" } }, "local", "parent"),
+    "aside",
+  );
+  assert.equal(
+    relatedGroup({
+      ...baseAgent,
+      background: true,
+      status: "closed",
+      archivedAt: "2026-12-25T00:00:00.000Z",
+      metadata: { [sourceKey]: "parent" },
+    }, "local", "parent"),
+    null,
+  );
   assert.equal(relatedGroup(baseAgent, "remote", "parent"), null);
 });
 
@@ -247,18 +266,67 @@ test("planSideChatCloseAndReturn handles missing parent tab and compact overlay 
   assert.deepEqual(plan.tabIdsToClose, ["tab-side"]);
   assert.equal(plan.hideExplorer, true);
   assert.equal(plan.parentTabId, null);
+  assert.equal(plan.parentTabInExplorerId, null);
+  assert.equal(plan.parentTabIsSheet, false);
 });
 
+test("planSideChatCloseAndReturn identifies hidden Explorer tabs and separates parent tabs stuck in Explorer", () => {
+  const planHidden = planSideChatCloseAndReturn(
+    {
+      explorer: { visible: true },
+      panes: [{ id: "pane-main", kind: "main" }],
+      tabs: [
+        { id: "tab-side", paneId: "pane-exp-hidden", panelId: "paseo/agent", params: { agentId: "side-1" } },
+        { id: "tab-parent-exp", paneId: "pane-exp-hidden", panelId: "paseo/agent", params: { agentId: "main-1" } },
+      ],
+    },
+    "side-1",
+    "main-1",
+  );
+  assert.deepEqual(planHidden.tabIdsToClose, ["tab-side"]);
+  assert.equal(planHidden.hideExplorer, true);
+  assert.equal(planHidden.parentTabId, null);
+  assert.equal(planHidden.parentTabInExplorerId, "tab-parent-exp");
+  assert.equal(planHidden.parentTabIsSheet, false);
+
+  const planSheet = planSideChatCloseAndReturn(
+    {
+      explorer: { visible: true },
+      panes: [{ id: "pane-main", kind: "main" }],
+      tabs: [
+        { id: "tab-side", paneId: "pane-exp", panelId: "paseo/agent", params: { agentId: "side-1" } },
+        { id: "tab-parent-sheet", paneId: null, panelId: "paseo/agent", params: { agentId: "main-1" } },
+      ],
+    },
+    "side-1",
+    "main-1",
+  );
+  assert.equal(planSheet.parentTabId, "tab-parent-sheet");
+  assert.equal(planSheet.parentTabInExplorerId, null);
+  assert.equal(planSheet.parentTabIsSheet, true);
+
+  assert.equal(canDispatchFromAgent({ labels: {}, metadata: {} }), true);
+  assert.equal(canDispatchFromAgent({ labels: { "matter.role": "lead" }, metadata: {} }), true);
+  assert.equal(canDispatchFromAgent({ labels: { "matter.role": "worker" }, metadata: {} }), false);
+  assert.equal(canDispatchFromAgent({ metadata: { [sourceKey]: "main-1" } }), false);
+  assert.equal(canDispatchFromAgent({ background: true, metadata: {} }), false);
+});
+
+const COMPANION_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../client/companion");
+const HOST_COMPAT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../client/host-compat");
+
 // Run the real TSX handlers without loading React Native or contacting a host.
-function mountCompanion(name, target, globals, modules) {
+function mountCompanion(name, target, globals = {}, modules = {}) {
   const fileName = name + ".tsx";
-  const source = readFileSync(new URL("../client/companion/" + fileName, import.meta.url), "utf8");
+  const entryPath = path.join(COMPANION_DIR, fileName);
+  const source = readFileSync(entryPath, "utf8");
   const { outputText } = ts.transpileModule(source, {
     fileName,
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   });
   const effects = [];
   const ref = { kind: "agent", hostId: target.hostId, id: target.agentId, key: "ref" };
+  const agentSnapshot = { ...target, id: ref.id, ref, metadata: {}, ...modules.agent };
   const imports = {
     react: {
       useRef: (current) => ({ current }), useId: () => "instance", useState: (v) => [v],
@@ -269,7 +337,7 @@ function mountCompanion(name, target, globals, modules) {
     "react-native": { StyleSheet: { create: (styles) => styles } },
     "@getpaseo/plugin/client": {
       useTranslation: () => ({ t: (key) => key }),
-      useAgent: (_, select) => select({ ...target, id: ref.id, ref, metadata: {} }),
+      useAgent: (_, select) => select(agentSnapshot),
       usePaseo: () => ({}), ...modules.client,
     },
     "@getpaseo/plugin/client/ui": { useToast: () => modules.toast ?? { show() {}, error: assert.fail } },
@@ -279,18 +347,78 @@ function mountCompanion(name, target, globals, modules) {
     "../settings": { useCompanionPreferences: () => ({ enableCompanion: true, enableSelectionBar: true }) },
     "./pending-quotes": { ...pending, usePendingQuotes: pending.getPendingQuotes },
     "./quote-attachment": attachment, "./selection": selection, "./quote-format": format,
-    "./model": { sideChatSource: () => null, isReviewAgent, isNativeSubagent },
+    "./model": { asideDisplayTitle, canLaunchSideChat, sideChatSource, isReviewAgent, isNativeSubagent },
     "./pill": modules.pill,
   };
-  const exports = {};
-  runInNewContext(outputText, {
-    exports, require: (id) => imports[id] ?? {}, setTimeout: () => 1, clearTimeout() {}, ...globals,
-  }, { filename: fileName });
+  const context = createContext({
+    setTimeout: () => 1,
+    clearTimeout() {},
+    console: { ...console, warn() {} },
+    Symbol,
+    Map,
+    Set,
+    WeakSet,
+    WeakMap,
+    Array,
+    Object,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    Error,
+    ...globals,
+  });
+  const hostCompatCache = new Map();
+  function resolveHostCompatFile(fromDir, specifier) {
+    if (!specifier.startsWith(".")) return null;
+    const candidate = path.resolve(fromDir, specifier);
+    const withExt = candidate.endsWith(".ts") || candidate.endsWith(".tsx") ? candidate : `${candidate}.ts`;
+    const rel = path.relative(HOST_COMPAT_DIR, withExt);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+    return withExt;
+  }
+  function loadHostCompat(absPath) {
+    if (hostCompatCache.has(absPath)) return hostCompatCache.get(absPath);
+    const modSource = readFileSync(absPath, "utf8");
+    const { outputText: modCode } = ts.transpileModule(modSource, {
+      fileName: absPath,
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    });
+    const moduleObj = { exports: {} };
+    hostCompatCache.set(absPath, moduleObj.exports);
+    const modDir = path.dirname(absPath);
+    const modRequire = (specifier) => {
+      if (specifier in imports) return imports[specifier];
+      if (specifier === "../icons.ts" || specifier === "../icons") return imports["../icons"];
+      const resolvedCompat = resolveHostCompatFile(modDir, specifier);
+      if (resolvedCompat) return loadHostCompat(resolvedCompat);
+      return {};
+    };
+    const fn = runInContext(`(function(exports, require, module) {\n${modCode}\n})`, context, {
+      filename: path.basename(absPath),
+    });
+    fn(moduleObj.exports, modRequire, moduleObj);
+    hostCompatCache.set(absPath, moduleObj.exports);
+    return moduleObj.exports;
+  }
+  const moduleObj = { exports: {} };
+  const entryRequire = (specifier) => {
+    if (specifier in imports) return imports[specifier];
+    const resolvedCompat = resolveHostCompatFile(COMPANION_DIR, specifier);
+    if (resolvedCompat) return loadHostCompat(resolvedCompat);
+    return {};
+  };
+  const entryFn = runInContext(`(function(exports, require, module) {\n${outputText}\n})`, context, {
+    filename: fileName,
+  });
+  entryFn(moduleObj.exports, entryRequire, moduleObj);
   const props = {
     agentId: target.agentId, workspaceId: target.workspaceId, host: { id: target.hostId },
     layout: { platform: "web" }, theme: { colors: {} },
   };
-  return { ...exports, props, ref, mount: () => effects.map((fn) => fn()) };
+  return { ...moduleObj.exports, props, ref, mount: () => effects.map((fn) => fn()) };
 }
 
 function eventNode() {
@@ -514,4 +642,120 @@ test("selection-bar 区分暂存和原生附件，划词与旁聊使用当前主
   buttons.at(-1).handlers.click();
   await new Promise(setImmediate);
   assert.deepEqual(opened, [["ws", "aside", "remote"]]);
+});
+
+test("selection-bar 划词「问旁聊」允许 L1 事项主会话，禁止 L2 worker、普通子代理与旁聊会话", async () => {
+  async function probeSelectionBar(agentOverrides) {
+    const target = { hostId: "remote", workspaceId: "ws", agentId: "agent-sel" };
+    const scroll = {};
+    const bubble = {
+      nodeType: 1,
+      closest: (s) => (s.includes("agent-chat-scroll") ? scroll : s.includes("assistant-message") ? bubble : null),
+    };
+    const selected = {
+      rangeCount: 1,
+      anchorNode: bubble,
+      focusNode: bubble,
+      toString: () => "划词测试片段",
+      getRangeAt: () => ({ getBoundingClientRect: () => ({ width: 32, height: 12, top: 60, left: 40 }) }),
+      removeAllRanges() {},
+    };
+    const buttons = [];
+    let markerId;
+    const document = {
+      ...eventNode(),
+      body: { appendChild() {} },
+      getElementById: (id) => (id === markerId ? { closest: () => scroll } : null),
+      createElement(tag) {
+        const el = {
+          ...eventNode(),
+          children: [],
+          style: {},
+          appendChild(child) { this.children.push(child); },
+          remove() {},
+          setAttribute() {},
+          getBoundingClientRect: () => ({ width: 100 }),
+        };
+        if (tag === "button") buttons.push(el);
+        return el;
+      },
+    };
+    const window = { ...eventNode(), getSelection: () => selected, innerWidth: 800 };
+    const opened = [];
+    const forked = [];
+    const ui = mountCompanion(
+      "selection-bar",
+      target,
+      { document, window, setTimeout: (fn) => fn() },
+      {
+        agent: agentOverrides,
+        toast: { show() {}, error: assert.fail },
+        client: { usePaseo: () => ({ agents: { ref: () => ({ timeline: { refetch: async () => ({ entries: [] }) } }) } }) },
+        pill: {
+          createForkedSideChat: async (args) => {
+            forked.push(args);
+            return { id: "aside-l1" };
+          },
+          focusComposer() {},
+          openSideChatInExplorer: (...args) => opened.push(args),
+        },
+      },
+    );
+    const Footer = ui.createSelectionCiteFooter({
+      i18n: { t: (_, key) => key },
+      composers: () => [],
+      workspaceLayout: (id) => id,
+    });
+    markerId = Footer(ui.props).nativeID;
+    const cleanups = ui.mount();
+    document.handlers.mouseup?.({});
+    const labels = buttons.map((button) => button.children.map((child) => child.textContent ?? "").join(""));
+    return {
+      buttons,
+      labels,
+      forked,
+      opened,
+      dispose: () => {
+        for (const cleanup of cleanups) cleanup?.();
+      },
+    };
+  }
+
+  // L1 事项主会话（有 parentAgent 且 matter.role=lead）：允许划词「问旁聊」
+  const lead = await probeSelectionBar({
+    parentAgent: { id: "l0-root", hostId: "remote" },
+    labels: { "matter.role": "lead" },
+    metadata: {},
+  });
+  assert.deepEqual(lead.labels, ["quote", "annotate", "askSideChat"]);
+  lead.buttons[2].handlers.click();
+  await new Promise(setImmediate);
+  assert.equal(lead.forked.length, 1);
+  assert.deepEqual(lead.opened, [["ws", "aside-l1", "remote"]]);
+  lead.dispose();
+
+  // L2 worker 子会话：禁止划词「问旁聊」
+  const worker = await probeSelectionBar({
+    parentAgent: { id: "l1-lead", hostId: "remote" },
+    labels: { "matter.role": "worker" },
+    metadata: {},
+  });
+  assert.deepEqual(worker.labels, ["quote", "annotate"]);
+  worker.dispose();
+
+  // 无 lead 标记的普通子代理：禁止划词「问旁聊」
+  const subagent = await probeSelectionBar({
+    parentAgent: { id: "l0-root", hostId: "remote" },
+    metadata: {},
+  });
+  assert.deepEqual(subagent.labels, ["quote", "annotate"]);
+  subagent.dispose();
+
+  // 旁聊会话本身：禁止继续套娃「问旁聊」
+  const aside = await probeSelectionBar({
+    parentAgent: { id: "l0-root", hostId: "remote" },
+    metadata: { [sourceKey]: "l0-root" },
+  });
+  assert.deepEqual(aside.labels, ["quoteToMain", "annotateToMain"]);
+  aside.dispose();
 });

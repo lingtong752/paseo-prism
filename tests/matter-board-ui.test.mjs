@@ -9,6 +9,7 @@ import * as filters from "../client/matter/done-filter.ts";
 import * as model from "../client/matter/model.ts";
 import * as execution from "../client/matter/execution-panel-model.ts";
 import * as timing from "../shared/matter-timing.ts";
+import * as state from "../shared/matter-state.ts";
 import * as summary from "../shared/matter-summary.ts";
 import * as generated from "../client/matter/generated-message.ts";
 import { matterMessages } from "../client/matter/messages.ts";
@@ -27,7 +28,7 @@ function load(name, helpers, overrides = {}) {
   const modules = {
     "./model": model, "./execution-panel-model": execution, "./done-filter": filters,
     "./generated-message": generated, "./sort-order": sorting,
-    "../../shared/matter-timing": timing, "../../shared/matter-summary": summary,
+    "../../shared/matter-timing": timing, "../../shared/matter-state": state, "../../shared/matter-summary": summary,
     "react": { memo: fn => fn },
     "react/jsx-runtime": { jsx: (type, props) => ({ type, props }) },
     "react-native": { StyleSheet: { create: value => value } },
@@ -136,17 +137,73 @@ test("a later turn, including its approvals, does not hide a prior batch member'
 test("pill overlays each direct child once, excludes hidden/done cards and preserves native fallback", () => {
   const { countBoardAgents } = load("pill", "countBoardAgents");
   const counts = countBoardAgents({ hideDone: true, matters: [
-    { agentId: "a", status: "working" }, { agentId: "b", status: "waiting_user" },
+    { agentId: "a", status: "working" },
+    { agentId: "b", status: "waiting_user", attentions: [{ source: "permission" }] },
+    { agentId: "b2", status: "waiting_user", attentions: [{ source: "reported" }] },
+    { agentId: "r", status: "review" },
     { agentId: "c", status: "done" }, { agentId: "d", hidden: true }, { agentId: "e", archived: true },
   ] }, [{ key: "error", items: [{ id: "a" }, { id: "b" }] },
     { key: "running", items: ["c","d","e","f"].map(id => ({ id })) }]);
-  assert.deepEqual(counts, { permission: 1, error: 1, running: 1, unread: 0, total: 3 });
+  assert.deepEqual(counts, { permission: 1, decision: 1, error: 1, running: 1, review: 1, unread: 0, total: 5 });
   assert.match(source("pill"), /parent === rootId/);
   assert.doesNotMatch(source("pill"), /matter\.root_agent_id|Math\.max/);
   assert.match(source("pill"), /!showBoardPill\) return;\s+return acquireHideNativeSubagentPillOnWeb/);
 });
 
 const panel = load("board-panel", "cardRows, cardMatches, protectedMatter, attentionCleared, sampleBoardApproval, submitApproval");
+const panelFocus = load("board-panel", "resolveActiveFocusedAgentId");
+
+test("resolveActiveFocusedAgentId prioritizes mobile sheet focusedTabId and ignores Explorer side-chat tabs", () => {
+  assert.equal(
+    panelFocus.resolveActiveFocusedAgentId({
+      panes: [
+        { id: "main-1", kind: "main", activeTabId: "tab-root" },
+        { id: "exp-1", kind: "explorer", activeTabId: "tab-side" },
+      ],
+      tabs: [
+        { id: "tab-root", paneId: "main-1", panelId: "paseo/agent", params: { agentId: "root-0" } },
+        { id: "tab-side", paneId: "exp-1", panelId: "paseo/agent", params: { agentId: "side-1" } },
+        { id: "tab-sheet", paneId: null, panelId: "paseo/agent", params: { agentId: "worker-2" } },
+      ],
+      focusedPaneId: "main-1",
+      focusedTabId: "tab-sheet",
+    }),
+    "worker-2",
+    "phone sheet agent tab (paneId=null) wins over underlying main pane tab",
+  );
+
+  assert.equal(
+    panelFocus.resolveActiveFocusedAgentId({
+      panes: [
+        { id: "main-1", kind: "main", activeTabId: "tab-root" },
+        { id: "exp-1", kind: "explorer", activeTabId: "tab-side" },
+      ],
+      tabs: [
+        { id: "tab-root", paneId: "main-1", panelId: "paseo/agent", params: { agentId: "root-0" } },
+        { id: "tab-side", paneId: "exp-1", panelId: "paseo/agent", params: { agentId: "side-1" } },
+      ],
+      focusedPaneId: "main-1",
+      focusedTabId: "tab-side",
+    }),
+    "root-0",
+    "Explorer agent tab is ignored and falls back to main pane activeTabId",
+  );
+
+  assert.equal(
+    panelFocus.resolveActiveFocusedAgentId({
+      panes: [{ id: "main-1", kind: "main", activeTabId: "tab-root" }],
+      tabs: [
+        { id: "tab-root", paneId: "main-1", panelId: "paseo/agent", params: { agentId: "root-0" } },
+        { id: "tab-file", paneId: null, panelId: "paseo/file", params: { path: "README.md" } },
+      ],
+      focusedPaneId: "main-1",
+      focusedTabId: "tab-file",
+    }),
+    "root-0",
+    "non-agent focused tab falls back to main pane agent tab",
+  );
+});
+
 test("W4 members retain finished siblings and nested errors, search combines translated fields", () => {
   const members = [
     { agentId: "one", title: "First", status: "idle", parentAgentId: "root" },
@@ -212,13 +269,13 @@ test("clear/complete are guarded before mutation and after re-read", () => {
   }
 });
 
-test("matter translations have identical keys and interpolation, including folder plurals", () => {
+test("matter translations have identical keys and interpolation, including subagent plurals", () => {
   const { en, "zh-CN": zh } = matterMessages.resources;
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
   const fields = text => (text.match(/{{.*?}}/g) ?? []).sort();
   for (const key in en) assert.deepEqual(fields(en[key]), fields(zh[key]), key);
-  assert.match(t("skillChanged", { count: 1 }), /1 folder$/);
-  assert.match(t("skillChanged", { count: 2 }), /2 folders$/);
+  assert.match(t("batchTitle", { count: 1 }), /^1 subagent$/);
+  assert.match(t("batchTitle", { count: 2 }), /^2 subagents$/);
 });
 
 function mountPanel() {
@@ -391,6 +448,180 @@ test("switching off an open board unmounts its reader and cancels pending action
   assert.deepEqual(mutations, []);
   assert.deepEqual(successes, []);
   assert.deepEqual(errors, []);
+});
+
+test("resolveMatter uses snapshot effectiveRootAgentId, cross-workspace writes use board workspaceId, and disconnected writes are blocked", async () => {
+  const getBoardCalls = [];
+  const writeCalls = [];
+  const errors = [];
+  const successes = [];
+  let connectionStatus = "live";
+  const localCard = {
+    workspaceId: "ws",
+    agentId: "lead-local",
+    matterId: "m-local",
+    title: "Local Lead",
+    status: "review",
+    agentStatus: "idle",
+    turnId: "t-1",
+    statusChangedAt: iso(1),
+    resolutionToken: "tok-1",
+    subagents: [],
+    attentions: [],
+    createdAt: iso(1),
+  };
+  const crossWsCard = {
+    ...localCard,
+    workspaceId: "ws-other",
+    agentId: "lead-cross",
+    matterId: "m-cross",
+    title: "Cross Workspace Lead",
+    status: "working",
+    agentStatus: "running",
+    hasRunningDescendant: true,
+  };
+  const snapshot = {
+    effectiveRootAgentId: "root-1",
+    summary: { visibleCount: 2 },
+    matters: [localCard, crossWsCard],
+  };
+  let completedCard = null;
+  let cursor = 0;
+  const hooks = [];
+  const state = initial => {
+    const index = cursor++;
+    if (!(index in hooks)) hooks[index] = typeof initial === "function" ? initial() : initial;
+    return [hooks[index], value => { hooks[index] = typeof value === "function" ? value(hooks[index]) : value; }];
+  };
+  const react = {
+    useState: state, useRef: value => state({ current: value })[0], useMemo: fn => fn(),
+    useEffect() {}, useLayoutEffect(fn) { fn(); }, memo: fn => fn,
+  };
+  const boardStoreCalls = [];
+  const jsx = (type, props) => ({ type, props });
+  const { createMatterBoardPanel } = load("board-panel", "cardRows", {
+    react,
+    "react/jsx-runtime": { jsx, jsxs: jsx },
+    "../../shared/matter-contracts": {
+      boardGetRpc: async input => {
+        getBoardCalls.push(input);
+        return {
+          matters: input.focusedAgentId === "root-1" ? [completedCard ?? localCard] : [],
+        };
+      },
+      boardCompleteMatterRpc: async input => {
+        writeCalls.push(["complete", input]);
+        completedCard = { ...localCard, status: "done" };
+        return { matters: [completedCard] };
+      },
+      boardSendMessageRpc: async input => {
+        writeCalls.push(["send", input]);
+        return { ok: true };
+      },
+      boardStopMatterRpc: async input => {
+        writeCalls.push(["stop", input]);
+        return { ok: true, stoppedCount: 1 };
+      },
+      boardArchiveMatterRpc: async input => {
+        writeCalls.push(["archive", input]);
+        return { matters: [] };
+      },
+      boardUnarchiveMatterRpc: async input => {
+        writeCalls.push(["unarchive", input]);
+        return { matters: [] };
+      },
+    },
+    "../icons": { companionIcons: {} },
+    "@getpaseo/plugin/client": {
+      useRpc: rpc => rpc,
+      useTranslation: () => ({ t }),
+      // Mobile sheet currently views a different agent (root-2) than snapshot.effectiveRootAgentId (root-1)
+      useWorkspaceLayout: (_, select) => select({
+        panes: [{ id: "m1", kind: "main", activeTabId: "t-main" }],
+        tabs: [
+          { id: "t-main", paneId: "m1", panelId: "paseo/agent", params: { agentId: "root-1" } },
+          { id: "t-sheet", paneId: null, panelId: "paseo/agent", params: { agentId: "lead-local" } },
+        ],
+        focusedPaneId: "m1",
+        focusedTabId: "t-sheet",
+      }),
+    },
+    "@getpaseo/plugin/client/ui": {
+      useToast: () => ({ show: text => successes.push(text), error: text => errors.push(text) }),
+    },
+    "../settings": { useCompanionPreferences: () => ({ enableMatterBoard: true }) },
+    "../status/comet-border": { isDarkTheme: () => false },
+    "../status/display-prefs": { useSidebarDisplayPrefs: () => ({}) },
+    "../ui-kit": { captionStyle() {}, headingStyle() {} },
+    "./board-store": {
+      useSharedWorkspaceBoard: (...args) => {
+        boardStoreCalls.push(args);
+        return { snapshot, connectionStatus };
+      },
+    },
+  });
+
+  const Panel = createMatterBoardPanel({ i18n: { t: (_m, key, opts) => t(key, opts) } });
+  const renderCards = () => {
+    cursor = 0;
+    const found = [];
+    function visit(node) {
+      if (Array.isArray(node)) return node.forEach(visit);
+      if (node?.props?.card) found.push(node.props);
+      else if (node?.props) visit(node.props.children);
+    }
+    const content = Panel({ workspaceId: "ws", host: { id: "host" }, theme: { colors: {} }, layout: { platform: "android", compact: true } });
+    visit(content.type(content.props));
+    return new Map(found.map(item => [item.card.agentId, item]));
+  };
+
+  const initialCards = renderCards();
+  assert.equal(initialCards.get("lead-local").selected, true, "mobile sheet agent highlights matching card");
+  assert.deepEqual(boardStoreCalls.at(-1), ["ws", "lead-local", "host"]);
+  assert.equal(initialCards.get("lead-cross").connected, true, "cross-workspace descendant card is actionable on parent board");
+
+  // Complete local card: before/after getBoard both use snapshot.effectiveRootAgentId ('root-1'), preventing false boardStale
+  initialCards.get("lead-local").onComplete();
+  await flush();
+  assert.deepEqual(getBoardCalls, [
+    { workspaceId: "ws", focusedAgentId: "root-1" },
+    { workspaceId: "ws", focusedAgentId: "root-1" },
+  ]);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(successes, [t("markedDone")]);
+
+  // Cross-workspace card writes route through the board's workspaceId ("ws"), never the foreign card.workspaceId
+  writeCalls.length = 0;
+  initialCards.get("lead-cross").onPromptChange("cross prompt");
+  const crossProps = renderCards().get("lead-cross");
+  crossProps.onSendPrompt();
+  await flush();
+  crossProps.onAdoptRecommendation("Option A");
+  await flush();
+  crossProps.onStopMatter();
+  renderCards().get("lead-cross").onStopMatter();
+  await flush();
+  crossProps.onUnarchive();
+  await flush();
+  assert.deepEqual(writeCalls, [
+    ["send", { workspaceId: "ws", agentId: "lead-cross", message: "cross prompt" }],
+    ["send", { workspaceId: "ws", agentId: "lead-cross", message: t("adoptRecommendationMessage", { recommendation: "Option A" }) }],
+    ["stop", { workspaceId: "ws", agentId: "lead-cross", matterId: "m-cross", expectedTurns: { "lead-cross": "t-1" } }],
+    ["unarchive", { workspaceId: "ws", agentId: "lead-cross", matterId: "m-cross" }],
+  ]);
+
+  // Disconnected writes (local and cross-workspace) are blocked at handler layer
+  writeCalls.length = 0;
+  connectionStatus = "error";
+  initialCards.get("lead-local").onPromptChange("offline prompt");
+  const offlineCards = renderCards();
+  const offlineLocal = offlineCards.get("lead-local");
+  assert.equal(offlineCards.get("lead-cross").connected, false);
+  offlineLocal.onSendPrompt();
+  offlineLocal.onAdoptRecommendation("Option B");
+  offlineCards.get("lead-cross").onUnarchive();
+  await flush();
+  assert.deepEqual(writeCalls, []);
 });
 
 test("footer keeps only this host's linked children and opens the actual workspace at both levels", () => {
@@ -628,7 +859,8 @@ test("batch cards correct an old longest-member header using the actual member i
   ];
   const tree = BatchTreeCard({ entries, data:{batchId:"batch",durationMs:110000},theme:{colors:{}} });
   const labels = descendants(tree).filter(n=>n.type==="Text").map(n=>n.props.children);
-  assert.ok(labels.includes("2/2 · 2m41s"));
+  assert.ok(labels.includes("2m41s"));
+  assert.equal(labels.some(text => typeof text === "string" && text.includes("2/2")), false);
 });
 
 test("completion cards show one short result at a time and only a title navigates", () => {
@@ -658,8 +890,9 @@ test("completion cards show one short result at a time and only a title navigate
   };
   const press=(id)=>render().find(n=>n.props.testID===id).props.onPress();
   const digest=(compact)=>render(compact).filter(n=>n.props.selectable);
-  assert.equal(render().filter(n=>n.props.onPress).length,1);
-  render().find(n=>n.props.onPress).props.onPress();
+  assert.equal(render().filter(n=>n.props.onPress).length,2);
+  assert.equal(render().some(n=>typeof n.props.testID==="string" && n.props.testID.startsWith("matter-result-")),false);
+  press("matter-batch-toggle");
   assert.equal(digest().length,0);
   press("matter-result-summary-A");
   assert.equal(digest()[0].props.children,"只显示结论 A。");

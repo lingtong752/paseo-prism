@@ -52,6 +52,7 @@ export function CompactButton({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? label ?? (typeof icon === "string" ? icon : undefined)}
       accessibilityState={{ disabled, selected: active }}
+      hitSlop={compact || Platform.OS !== "web" ? 5 : 2}
       disabled={disabled}
       onPress={onPress}
       testID={testID}
@@ -92,7 +93,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
   },
   buttonDesktop: { minHeight: 30, paddingVertical: 4 },
-  buttonCompact: { minHeight: 44, minWidth: 44, paddingVertical: 6 },
+  buttonCompact: { minHeight: 32, minWidth: 34, paddingVertical: 4, paddingHorizontal: 8 },
   iconOnly: { paddingHorizontal: 7 },
   buttonText: { fontSize: 12, fontWeight: "500" },
 });

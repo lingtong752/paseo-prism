@@ -1,0 +1,138 @@
+export {
+  cancelWebAnimationFrame,
+  copyWebText,
+  downloadWebHtmlFile,
+  getComputedWebStyle,
+  getMutationObserverCtor,
+  getWebDocument,
+  getWebWindow,
+  isWebDomAvailable,
+  isWebElement,
+  nearestWebElement,
+  readWebStorageItem,
+  requestWebAnimationFrame,
+  sanitizeDownloadFilename,
+  subscribePrefersReducedMotion,
+  usePrefersReducedMotion,
+  writeWebStorageItem,
+  type NativeReduceMotionSource,
+  type WebDomClipboardLike,
+  type WebDomDocumentLike,
+  type WebDomElementLike,
+  type WebDomMediaQueryLike,
+  type WebDomMutationObserverCtor,
+  type WebDomMutationObserverLike,
+  type WebDomNavigatorLike,
+  type WebDomRectLike,
+  type WebDomSelectionLike,
+  type WebDomStorageLike,
+  type WebDomStyleLike,
+  type WebDomUrlApiLike,
+  type WebDomWindowLike,
+} from "./env.ts";
+
+export {
+  HOST_SELECTORS,
+  probeAssistantMessages,
+  probeComposerDock,
+  probeNativeSubagentHeader,
+  probeParentReturnPill,
+  resetComposerDockDriftWarningForTests,
+  type ComposerDockProbeResult,
+} from "./selectors.ts";
+
+export {
+  acquireLease,
+  getLeaseOwnerCount,
+  hasActiveLease,
+  HOST_COMPAT_REGISTRY_SYMBOL,
+  peekLeaseValue,
+  type LeaseHandle,
+  type LeaseOptions,
+} from "./lease.ts";
+
+export {
+  acquireStyleSheet,
+  cleanupAllBundleStyleOwners,
+  createWebStyleOwner,
+  type WebStyleOwner,
+  type WebStyleOwnerOptions,
+} from "./style-owner.ts";
+
+export {
+  pauseDomObserverDuring,
+  subscribeDomMutations,
+  type DomMutationSubscriber,
+} from "./dom-observer.ts";
+
+export {
+  acquireHideNativeSubagentPill,
+  acquireWebCometVisibilityPause,
+  attachWebOverlay,
+  buildOpaqueActivePillTokens,
+  COMET_PAUSED_ATTR,
+  COMET_SVG_ATTR,
+  createCometSvgNode,
+  installPillHarmonyOnWeb,
+  installVisualModalSizingOnWeb,
+  isNeutralGrayColor,
+  mountStatusComposerPillChrome,
+  mountWebCometOverlay,
+  PILL_ACCENT_VAR,
+  PILL_HARMONY_STYLE_ID,
+  PILL_TONE_ATTR,
+  registerWebComet,
+  VISUAL_MODAL_STYLE_ID,
+  type CometLayerSpecLike,
+  type CometSvgOptions,
+  type OpaqueActivePillTokens,
+  type StatusPillPaletteLike,
+} from "./overlay-host.ts";
+
+export {
+  bindNativeParentReturnPill,
+  bindScopedComposerSendInterceptor,
+  findScopedComposer,
+  isSendActionButton,
+  validateScopedComposerEvent,
+  type ScopedComposer,
+} from "./composer-bridge.ts";
+
+export {
+  SELECTION_OVERLAY_ID,
+  subscribeSelectionOverlay,
+  type SelectionOverlayHandle,
+  type SelectionOverlayIcons,
+  type SelectionOverlayLabels,
+  type SelectionOverlaySubscriberOptions,
+  type SelectionOverlayThemeColors,
+} from "./selection-overlay.ts";
+
+export { signalUserScrollUp, type ScrollSignalOptions } from "./scroll-signal.ts";
+
+import { installPillHarmonyOnWeb, installVisualModalSizingOnWeb } from "./overlay-host.ts";
+import { cleanupAllBundleStyleOwners } from "./style-owner.ts";
+
+export interface InstallHostCompatOptions {
+  readonly doc?: Document | null;
+  readonly scope?: unknown;
+  readonly extraCleanups?: ReadonlyArray<() => void>;
+}
+
+export function installHostCompat(options?: InstallHostCompatOptions): () => void {
+  const releaseHarmony = installPillHarmonyOnWeb(options?.doc, options?.scope);
+  const releaseVisualModalSizing = installVisualModalSizingOnWeb(options?.doc, options?.scope);
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    releaseHarmony();
+    releaseVisualModalSizing();
+    cleanupAllBundleStyleOwners();
+    if (options?.extraCleanups) {
+      for (const cleanup of options.extraCleanups) {
+        cleanup();
+      }
+    }
+  };
+}

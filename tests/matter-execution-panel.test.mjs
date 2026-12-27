@@ -123,10 +123,10 @@ test("collapse exposes all approvals, including grandchildren, without stale bra
   assert.deepEqual(visibleTreeRows([agents[0]], false), []);
 });
 
-test("batch purpose skips completed siblings, uses two titles at most and counts approval separately", () => {
+test("batch purpose summarizes all siblings stably across completion and counts approval separately", () => {
   assert.deepEqual(summarizeSubagentBatchPurpose(buildNestedSubagentBatchTree("root", agents)),
-    { title: "A2 · B", running: 1, approvals: 1, errors: 1 });
-  assert.equal(summarizeSubagentBatchPurpose([agents[2], agents[0]]).title, "B");
+    { title: "A, A1 +3 more", running: 1, approvals: 1, errors: 1 });
+  assert.equal(summarizeSubagentBatchPurpose([agents[2], agents[0]]).title, "A1 & B");
   assert.equal(summarizeSubagentBatchPurpose([agents[2]]).title, "A1");
   assert.equal(summarizeSubagentBatchPurpose([]).title, "");
 });
@@ -202,7 +202,19 @@ test("panel badge and plural translations resolve in both locales", () => {
     assert.equal(t("panelAgents", { ratio: "2/3" }), locale === "en" ? "Agents 2/3" : "子代理 2/3");
     assert.equal(
       t("completedBatch", { count: 3 }),
-      locale === "en" ? "This batch: all 3 subagents finished" : "本批 3 个子智能体已全部完成",
+      locale === "en" ? "All 3 subagents completed" : "本批 3 个子代理已全部完成",
+    );
+    assert.equal(
+      t("completedBatchWithErrors", { count: 3, failed: 1 }),
+      locale === "en" ? "3 subagents finished (1 failed)" : "本批 3 个子代理完成（1 个异常）",
+    );
+    assert.equal(
+      t("batchDoneShort", { count: 3 }),
+      locale === "en" ? "3 subagents done" : "本批 3 个子代理已完成",
+    );
+    assert.equal(
+      t("batchFailedShort", { failed: 1 }),
+      locale === "en" ? "1 failed in batch" : "本批 1 个异常",
     );
     for (const count of [1, 4]) {
       assert.equal(t("panelRunning", { count }), locale === "en" ? "· " + count + " running" : "· " + count + " 运行中");

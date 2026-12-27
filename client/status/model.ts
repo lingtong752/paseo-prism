@@ -80,36 +80,95 @@ export function formatWorkspaceStatusBadge(input: {
   asideError: number;
   asideRunning: number;
   asideUnread: number;
+  matterApproval?: number;
+  matterDecision?: number;
+  matterError?: number;
+  matterWorking?: number;
+  matterReview?: number;
+  matterUnread?: number;
 }, t: StatusTranslate): {
   icon: string;
   label: string;
   tone: "warning" | "danger" | "info" | "success";
 } | null {
-  if (input.asidePermission > 0) {
+  const matterApproval = Math.max(0, input.matterApproval ?? 0);
+  const matterDecision = Math.max(0, input.matterDecision ?? 0);
+  const matterError = Math.max(0, input.matterError ?? 0);
+  const matterWorking = Math.max(0, input.matterWorking ?? 0);
+  const matterReview = Math.max(0, input.matterReview ?? 0);
+  const matterUnread = Math.max(0, input.matterUnread ?? 0);
+
+  if (input.asidePermission > 0 || matterApproval > 0) {
+    if (matterApproval === 0) {
+      return {
+        icon: "ShieldAlert",
+        label: input.asidePermission > 1 ? t("badge.permissionCount", { count: input.asidePermission }) : t("badge.permission"),
+        tone: "warning",
+      };
+    }
+    const totalApproval = input.asidePermission + matterApproval;
     return {
       icon: "ShieldAlert",
-      label: input.asidePermission > 1 ? t("badge.permissionCount", { count: input.asidePermission }) : t("badge.permission"),
+      label: totalApproval > 1 ? t("badge.matterApprovalCount", { count: totalApproval }) : t("badge.matterApproval"),
       tone: "warning",
     };
   }
-  if (input.asideError > 0) {
+  if (matterDecision > 0) {
+    return {
+      icon: "ShieldAlert",
+      label: matterDecision > 1 ? t("badge.matterDecisionCount", { count: matterDecision }) : t("badge.matterDecision"),
+      tone: "warning",
+    };
+  }
+  if (input.asideError > 0 || matterError > 0) {
+    if (matterError === 0) {
+      return {
+        icon: "AlertCircle",
+        label: input.asideError > 1 ? t("badge.errorCount", { count: input.asideError }) : t("badge.error"),
+        tone: "danger",
+      };
+    }
+    const totalError = input.asideError + matterError;
     return {
       icon: "AlertCircle",
-      label: input.asideError > 1 ? t("badge.errorCount", { count: input.asideError }) : t("badge.error"),
+      label: totalError > 1 ? t("badge.matterErrorCount", { count: totalError }) : t("badge.matterError"),
       tone: "danger",
     };
   }
-  if (input.asideRunning > 0) {
+  if (input.asideRunning > 0 || matterWorking > 0) {
+    if (matterWorking === 0) {
+      return {
+        icon: "MessagesSquare",
+        label: input.asideRunning > 1 ? t("badge.runningCount", { count: input.asideRunning }) : t("badge.running"),
+        tone: "info",
+      };
+    }
+    const totalRunning = input.asideRunning + matterWorking;
     return {
-      icon: "MessagesSquare",
-      label: input.asideRunning > 1 ? t("badge.runningCount", { count: input.asideRunning }) : t("badge.running"),
+      icon: "Subagent",
+      label: totalRunning > 1 ? t("badge.matterRunningCount", { count: totalRunning }) : t("badge.matterRunning"),
       tone: "info",
     };
   }
-  if (input.asideUnread > 0) {
+  if (matterReview > 0) {
     return {
-      icon: "MessagesSquare",
-      label: input.asideUnread > 1 ? t("badge.unreadCount", { count: input.asideUnread }) : t("badge.unread"),
+      icon: "CheckCircle",
+      label: matterReview > 1 ? t("badge.matterReviewCount", { count: matterReview }) : t("badge.matterReview"),
+      tone: "success",
+    };
+  }
+  if (input.asideUnread > 0 || matterUnread > 0) {
+    if (matterUnread === 0) {
+      return {
+        icon: "MessagesSquare",
+        label: input.asideUnread > 1 ? t("badge.unreadCount", { count: input.asideUnread }) : t("badge.unread"),
+        tone: "success",
+      };
+    }
+    const totalUnread = input.asideUnread + matterUnread;
+    return {
+      icon: "Subagent",
+      label: totalUnread > 1 ? t("badge.matterUnreadCount", { count: totalUnread }) : t("badge.matterUnread"),
       tone: "success",
     };
   }
@@ -144,15 +203,31 @@ function mapIndicatorToLiveStatus(indicator: string): LiveStatusKey {
   }
 }
 
-function mergeStatusPriority(a: LiveStatusKey, b: LiveStatusKey): LiveStatusKey {
-  const rank: Record<LiveStatusKey, number> = {
-    permission: 0,
-    error: 1,
-    running: 2,
-    unread: 3,
-    idle: 4,
-  };
-  return rank[a] <= rank[b] ? a : b;
+export const STATUS_PRIORITY_RANK: Readonly<Record<LiveStatusKey, number>> = {
+  permission: 0,
+  error: 1,
+  running: 2,
+  unread: 3,
+  idle: 4,
+};
+
+export function getStatusPriorityRank(status: string): number {
+  if (status in STATUS_PRIORITY_RANK) {
+    return STATUS_PRIORITY_RANK[status as LiveStatusKey];
+  }
+  return 99;
+}
+
+export function sortStatusGroupsBySeverity<T extends { readonly key: string }>(
+  groups: readonly T[],
+): T[] {
+  return [...groups].sort(
+    (a, b) => getStatusPriorityRank(a.key) - getStatusPriorityRank(b.key),
+  );
+}
+
+export function mergeStatusPriority(a: LiveStatusKey, b: LiveStatusKey): LiveStatusKey {
+  return STATUS_PRIORITY_RANK[a] <= STATUS_PRIORITY_RANK[b] ? a : b;
 }
 
 export interface AsideCounts {

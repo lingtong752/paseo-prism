@@ -88,7 +88,7 @@ export function translateMatterGeneratedMessage(
 
 export function formatMatterActionFailure(
   failure: MatterActionFailure,
-  action: "archive" | "restore" | "skill",
+  action: "archive" | "restore",
   t: MatterTranslate,
 ): string {
   const title = failure.title;
@@ -102,10 +102,8 @@ export function formatMatterActionFailure(
         return title ? t("archiveRunningNamed", { title }) : t("archiveRunning");
       case "restoreNotConfirmed":
         return t("restoreNotConfirmed");
-      case "skillMissing":
-        return t("skillSourceMissing");
       default:
-        return t(action === "archive" ? "archiveError" : action === "restore" ? "restoreError" : "skillSyncError");
+        return t(action === "archive" ? "archiveError" : "restoreError");
     }
   })();
   const detail = [failure.issue === "actionFailed" ? title : null, ...(failure.details ?? [])].filter(Boolean);

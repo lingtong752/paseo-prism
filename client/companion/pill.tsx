@@ -13,16 +13,17 @@ import {
   type PluginI18n,
   type PluginWorkspaceLayout,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, useToast, type ToastApi } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { forkQuoteKey, forkSeqKey, sideChatLocaleKey } from "../../shared/contracts";
 import { companionIcons } from "../icons";
+import { bindNativeParentReturnPill } from "../host-compat/composer-bridge";
 import { attachExplorerLinkRedirector } from "../matter/open-agent";
 import { useCompanionPreferences } from "../settings";
 import { CometCardFrame, isDarkTheme, statusSurfaceColors } from "../status/comet-border";
 import { useSidebarDisplayPrefs, type RunningEffectMode } from "../status/display-prefs";
 import { statusMessages } from "../status/messages";
-import { classifyAgentLiveStatus, formatSideChatPillPresentation } from "../status/model";
+import { classifyAgentLiveStatus, formatSideChatPillPresentation, type LiveStatusKey } from "../status/model";
 import { StatusComposerPill } from "../status/status-pill";
 import {
   explorerAgentId,
@@ -41,15 +42,20 @@ import {
   asideTitleKey,
   deriveAdaptiveAsideTitle,
   extractAssistantReplies,
+  extractLatestTimelineSeq,
+  findReusableEmptySideChat,
   isGenericAsideTitle,
+  isSideChatArchiveGuarded,
   normalizeProviderModel,
   planSideChatCloseAndReturn,
   relatedGroup,
+  SIDE_CHAT_ARCHIVE_CONFIRM_MS,
   sideChatSource,
   sourceKey,
   stripMarkdownForPreview,
   truncateCodePoints,
   workerState,
+  type ReusableSideChatCandidate,
 } from "./model";
 import { quoteAttachmentParams, quoteTargetKey } from "./pending-quotes";
 import { stageQuoteToComposer } from "./quote-attachment";
@@ -57,6 +63,24 @@ import { stageQuoteToComposer } from "./quote-attachment";
 export { canLaunchSideChat } from "./model";
 
 const REPLY_WINDOW = 20;
+let latestCompanionToast: ToastApi | null = null;
+
+export function showCompanionInfoToast(message: string, directToast?: ToastApi | null) {
+  const target = directToast ?? latestCompanionToast;
+  target?.show(message, { variant: "info" });
+}
+
+async function readParentLatestSeq(paseo: any, parentTarget: string | AgentRef): Promise<number | null> {
+  try {
+    const ref = paseo.agents?.ref?.(parentTarget);
+    if (!ref?.timeline || typeof ref.timeline.refetch !== "function") return null;
+    const tail = await ref.timeline.refetch({ direction: "tail", projection: "projected", limit: 1 });
+    if (!tail || tail.error || !Array.isArray(tail.entries)) return null;
+    return extractLatestTimelineSeq(tail.entries, Boolean(tail.hasOlder));
+  } catch {
+    return null;
+  }
+}
 
 // Paseo focus() opens the tab if necessary and resolves once the input is ready.
 // No timer should outlive a closed popover or steal focus from a later tab.
@@ -82,6 +106,37 @@ export function useRelatedAgents(hostId: string, parentId: string) {
  */
 export function openSideChatInExplorer(layout: PluginWorkspaceLayout, asideId: string, hostId: string) {
   markSideChatViewed(hostId, asideId);
+  let state: ReturnType<PluginWorkspaceLayout["get"]> | null = null;
+  try {
+    state = typeof layout.get === "function" ? layout.get() : null;
+  } catch {
+    state = null;
+  }
+  if (state) {
+    const mainPaneIds = new Set(
+      state.panes.filter((pane) => pane.kind === "main").map((pane) => pane.id),
+    );
+    const existingOutsideExplorer = state.tabs.find(
+      (tab) =>
+        tab.panelId === "paseo/agent" &&
+        tab.params.agentId === asideId &&
+        (tab.paneId === null || mainPaneIds.has(tab.paneId)),
+    );
+    if (existingOutsideExplorer) {
+      let moved = false;
+      try {
+        layout.move(existingOutsideExplorer.id, { type: "explorer" });
+        layout.focus(existingOutsideExplorer.id);
+        moved = true;
+      } catch {
+        // Fall through to open in Explorer if the pane topology rejected the move.
+      }
+      if (moved) {
+        layout.explorer.show();
+        return;
+      }
+    }
+  }
   layout.open(
     { panelId: "paseo/agent", params: { agentId: asideId } },
     { placement: { type: "explorer" }, intent: "reveal" },
@@ -132,6 +187,121 @@ export async function createForkedSideChat(input: {
   });
 }
 
+export async function resolveOrCreateSideChat(input: {
+  paseo: any;
+  workspaceId: string;
+  parentAgentId: string;
+  parentRef?: AgentRef | null;
+  candidateRefs?: readonly (string | AgentRef)[];
+  knownNonEmptyIds?: ReadonlySet<string>;
+  quote?: string | null;
+  forkSeq?: number | null;
+  titleHint?: string | null;
+  initialQuestion?: string | null;
+  i18n?: PluginI18n;
+}): Promise<{ id: string; reused: boolean; handle: any }> {
+  const {
+    paseo,
+    workspaceId,
+    parentAgentId,
+    parentRef,
+    candidateRefs,
+    knownNonEmptyIds,
+    quote,
+    forkSeq,
+    titleHint,
+    initialQuestion,
+    i18n,
+  } = input;
+
+  const trimmedQuote = typeof quote === "string" ? quote.trim() : "";
+  const trimmedQuestion = typeof initialQuestion === "string" ? initialQuestion.trim() : "";
+  const canAttemptReuse = !trimmedQuote && !trimmedQuestion && forkSeq == null;
+
+  let parentLatestSeq: number | null = null;
+  if (canAttemptReuse) {
+    parentLatestSeq = await readParentLatestSeq(paseo, parentRef ?? parentAgentId);
+
+    const refreshedCandidates: Array<{ ref: string | AgentRef; agent: ReusableSideChatCandidate }> = [];
+    if (candidateRefs !== undefined) {
+      for (const candidateRef of candidateRefs) {
+        const candidateId = typeof candidateRef === "string" ? candidateRef : candidateRef.id;
+        if (knownNonEmptyIds?.has(candidateId)) continue;
+        try {
+          const snapshot = await paseo.agents.ref(candidateRef).refresh();
+          if (snapshot?.agent) {
+            refreshedCandidates.push({ ref: candidateRef, agent: snapshot.agent });
+          }
+        } catch {
+          // Skip unreachable candidate and continue checking others.
+        }
+      }
+    } else if (typeof paseo.agents?.list === "function") {
+      try {
+        const listed = await paseo.agents.list({
+          filter: { workspaceId, includeArchived: false, includeBackground: true },
+          page: { limit: 100 },
+        });
+        const rawAgents = (listed?.entries ?? [])
+          .map((entry: { agent?: ReusableSideChatCandidate } | null) => entry?.agent)
+          .filter((agent: ReusableSideChatCandidate | undefined): agent is ReusableSideChatCandidate => Boolean(agent));
+        for (const listedAgent of rawAgents) {
+          if (knownNonEmptyIds?.has(listedAgent.id)) continue;
+          if (!findReusableEmptySideChat([listedAgent], { parentAgentId })) continue;
+          try {
+            const snapshot = await paseo.agents.ref(listedAgent.id).refresh();
+            if (snapshot?.agent) {
+              refreshedCandidates.push({ ref: listedAgent.id, agent: snapshot.agent });
+            }
+          } catch {
+            // Skip unreachable candidate.
+          }
+        }
+      } catch {
+        // Fall back to creating a fresh side chat when agent listing fails.
+      }
+    }
+
+    const verifiedCandidates: Array<ReusableSideChatCandidate & { readonly _handle: any }> = [];
+    for (const item of refreshedCandidates) {
+      if (!findReusableEmptySideChat([item.agent], { parentAgentId, parentLatestSeq })) continue;
+      try {
+        const handle = paseo.agents.ref(item.ref);
+        const page = await handle.timeline?.refetch?.({ direction: "tail", projection: "projected", limit: 1 });
+        const timelineEmpty = Boolean(
+          page && !page.error && Array.isArray(page.entries) && page.entries.length === 0 && !page.hasOlder,
+        );
+        verifiedCandidates.push({ ...item.agent, timelineEmpty, _handle: handle });
+      } catch {
+        // Treat unreadable timeline as non-reusable to avoid false reuse.
+      }
+    }
+
+    const reusable = findReusableEmptySideChat(verifiedCandidates, {
+      parentAgentId,
+      parentLatestSeq,
+      quote: trimmedQuote,
+      initialQuestion: trimmedQuestion,
+      requireTimelineVerified: true,
+    });
+    if (reusable) {
+      return { id: reusable.id, reused: true, handle: reusable._handle };
+    }
+  }
+
+  const resolvedForkSeq = forkSeq ?? (parentLatestSeq !== null && parentLatestSeq > 0 ? parentLatestSeq : undefined);
+  const created = await createForkedSideChat({
+    paseo,
+    workspaceId,
+    parentAgentId,
+    quote,
+    forkSeq: resolvedForkSeq,
+    titleHint,
+    i18n,
+  });
+  return { id: created.id, reused: false, handle: created };
+}
+
 function closeOpenSideChatTabs(layout: PluginWorkspaceLayout, asideId: string) {
   const snapshot = layout.get();
   for (const tab of snapshot.tabs) {
@@ -159,6 +329,7 @@ function statusDotColor(colorKey: ReturnType<typeof workerState>["color"], theme
 function SideChatPopoverRow({
   reference,
   isActiveInExplorer,
+  confirmingArchive,
   compact,
   platform,
   effectMode,
@@ -170,6 +341,7 @@ function SideChatPopoverRow({
 }: {
   reference: AgentRef;
   isActiveInExplorer: boolean;
+  confirmingArchive: boolean;
   compact: boolean;
   platform: "ios" | "android" | "web";
   effectMode: RunningEffectMode;
@@ -177,7 +349,7 @@ function SideChatPopoverRow({
   busy: boolean;
   onReportEmpty(id: string, isEmpty: boolean): void;
   onSelect(): void;
-  onArchive(title: string): void;
+  onArchive(title: string, liveStatus: LiveStatusKey): void;
 }) {
   const paseo = usePaseo();
   const { locale, t } = useTranslation(companionMessages);
@@ -293,8 +465,27 @@ function SideChatPopoverRow({
     facts = [row.model, relTime].filter(Boolean).join(" · ");
   }
 
-  const showArchiveBtn = compact || hovered;
-  const showCurrentBadge = isActiveInExplorer && !showArchiveBtn;
+  const isConfirming = confirmingArchive && isSideChatArchiveGuarded(row.liveStatus);
+  const showArchiveBtn = compact || hovered || isConfirming;
+  const darkTheme = isDarkTheme(theme);
+  const confirmAccentColor =
+    row.liveStatus === "permission" ? theme.colors.statusWarning : theme.colors.statusDanger;
+  const confirmBgColor =
+    row.liveStatus === "permission"
+      ? darkTheme
+        ? "rgba(245, 158, 11, 0.22)"
+        : "rgba(217, 119, 6, 0.14)"
+      : darkTheme
+        ? "rgba(248, 113, 113, 0.22)"
+        : "rgba(220, 38, 38, 0.14)";
+  const confirmBorderColor =
+    row.liveStatus === "permission"
+      ? darkTheme
+        ? "rgba(245, 158, 11, 0.52)"
+        : "rgba(217, 119, 6, 0.45)"
+      : darkTheme
+        ? "rgba(248, 113, 113, 0.52)"
+        : "rgba(220, 38, 38, 0.45)";
   const surface = statusSurfaceColors(row.liveStatus, theme, isActiveInExplorer, hovered);
   const statusTag =
     row.liveStatus === "running"
@@ -351,29 +542,76 @@ function SideChatPopoverRow({
           </Text>
           {compact ? (
             <View style={styles.asideCompactRight}>
-              {isActiveInExplorer ? (
+              {isActiveInExplorer && !isConfirming ? (
                 <View style={[styles.currentBadge, { backgroundColor: theme.colors.surface2 }]}>
                   <Text style={[styles.currentBadgeText, { color: theme.colors.statusSuccess }]}>{t("current")}</Text>
                 </View>
               ) : null}
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={t("archiveSideChat", { title })}
+                accessibilityLabel={t(isConfirming ? "confirmArchiveSideChat" : "archiveSideChat", { title })}
                 disabled={busy}
                 onPress={(e) => {
                   e.stopPropagation();
-                  onArchive(resolvedTitle);
+                  onArchive(resolvedTitle, row.liveStatus);
                 }}
-                style={({ pressed }) => [styles.archiveBtnCompact, pressed && { opacity: 0.65 }]}
+                style={({ pressed }) => [
+                  isConfirming
+                    ? [
+                        styles.archiveConfirmBtn,
+                        styles.archiveConfirmBtnCompact,
+                        { backgroundColor: confirmBgColor, borderColor: confirmBorderColor },
+                      ]
+                    : styles.archiveBtnCompact,
+                  pressed && { opacity: 0.65 },
+                ]}
                 testID={`sidechat-popover-archive-${reference.id}`}
               >
-                <Icon icon={companionIcons.archive} size={15} color={theme.colors.foregroundMuted} />
+                <Icon
+                  icon={companionIcons.archive}
+                  size={isConfirming ? 13 : 15}
+                  color={isConfirming ? confirmAccentColor : theme.colors.foregroundMuted}
+                />
+                {isConfirming ? (
+                  <Text style={[styles.archiveConfirmText, { color: confirmAccentColor }]}>
+                    {t("confirmArchiveAction")}
+                  </Text>
+                ) : null}
+              </Pressable>
+            </View>
+          ) : isConfirming ? (
+            <View style={styles.asideCompactRight}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("confirmArchiveSideChat", { title })}
+                disabled={busy}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  onArchive(resolvedTitle, row.liveStatus);
+                }}
+                style={({ pressed }) => [
+                  styles.archiveConfirmBtn,
+                  { backgroundColor: confirmBgColor, borderColor: confirmBorderColor },
+                  pressed && { opacity: 0.65 },
+                ]}
+                testID={`sidechat-popover-archive-${reference.id}`}
+              >
+                <Icon icon={companionIcons.archive} size={11.5} color={confirmAccentColor} />
+                <Text style={[styles.archiveConfirmText, { color: confirmAccentColor }]}>
+                  {t("confirmArchiveAction")}
+                </Text>
               </Pressable>
             </View>
           ) : (
             <View style={styles.asideRightSlot}>
-              {showCurrentBadge ? (
-                <View style={[styles.currentBadge, { backgroundColor: theme.colors.surface2 }]}>
+              {isActiveInExplorer ? (
+                <View
+                  pointerEvents="none"
+                  style={[
+                    styles.currentBadge,
+                    { backgroundColor: theme.colors.surface2, opacity: showArchiveBtn ? 0 : 1 },
+                  ]}
+                >
                   <Text style={[styles.currentBadgeText, { color: theme.colors.statusSuccess }]}>{t("current")}</Text>
                 </View>
               ) : null}
@@ -387,14 +625,14 @@ function SideChatPopoverRow({
                   disabled={busy}
                   onPress={(e) => {
                     e.stopPropagation();
-                    onArchive(resolvedTitle);
+                    onArchive(resolvedTitle, row.liveStatus);
                   }}
                   onHoverIn={() => setArchiveHovered(true)}
                   onHoverOut={() => setArchiveHovered(false)}
                   style={({ pressed }) => [
                     styles.archiveBtn,
                     archiveHovered && {
-                      backgroundColor: isDarkTheme(theme)
+                      backgroundColor: darkTheme
                         ? "rgba(255, 255, 255, 0.10)"
                         : "rgba(15, 23, 42, 0.06)",
                     },
@@ -449,6 +687,34 @@ export function createSideChatComposerPill(client: PluginClientContext) {
 
     const [busy, setBusy] = useState(false);
     const [emptyMap, setEmptyMap] = useState<Record<string, boolean>>({});
+    const [pendingArchiveId, setPendingArchiveId] = useState<string | null>(null);
+    const archiveConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const clearPendingArchive = useCallback(() => {
+      if (archiveConfirmTimerRef.current !== null) {
+        clearTimeout(archiveConfirmTimerRef.current);
+        archiveConfirmTimerRef.current = null;
+      }
+      setPendingArchiveId(null);
+    }, []);
+
+    const armPendingArchive = useCallback((asideId: string) => {
+      if (archiveConfirmTimerRef.current !== null) {
+        clearTimeout(archiveConfirmTimerRef.current);
+      }
+      setPendingArchiveId(asideId);
+      archiveConfirmTimerRef.current = setTimeout(() => {
+        archiveConfirmTimerRef.current = null;
+        setPendingArchiveId((current) => (current === asideId ? null : current));
+      }, SIDE_CHAT_ARCHIVE_CONFIRM_MS);
+    }, []);
+
+    useEffect(() => () => {
+      if (archiveConfirmTimerRef.current !== null) {
+        clearTimeout(archiveConfirmTimerRef.current);
+        archiveConfirmTimerRef.current = null;
+      }
+    }, []);
 
     const handleReportEmpty = useCallback((id: string, isEmpty: boolean) => {
       setEmptyMap((prev) => {
@@ -458,20 +724,30 @@ export function createSideChatComposerPill(client: PluginClientContext) {
     }, []);
 
     const emptyIds = asideItems.map((item) => item.id).filter((id) => emptyMap[id] === true);
+    const knownNonEmptyIds = useMemo(
+      () => new Set(asideItems.map((item) => item.id).filter((id) => emptyMap[id] === false)),
+      [asideItems, emptyMap],
+    );
 
     async function handleCreate() {
       if (busy || !online) return;
+      clearPendingArchive();
       setBusy(true);
       try {
-        const aside = await createForkedSideChat({
+        const result = await resolveOrCreateSideChat({
           paseo,
           i18n,
           workspaceId,
           parentAgentId: agentId,
+          candidateRefs: asideItems,
+          knownNonEmptyIds,
         });
         close();
-        openSideChatInExplorer(client.workspaceLayout(workspaceId), aside.id, host.id);
-        void focusComposer(client, aside.id);
+        openSideChatInExplorer(client.workspaceLayout(workspaceId), result.id, host.id);
+        void focusComposer(client, result.id);
+        if (result.reused) {
+          toast.show(i18n.t(companionMessages, "reusedEmptySideChat"), { variant: "info" });
+        }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "createFailed"));
       } finally {
@@ -479,17 +755,32 @@ export function createSideChatComposerPill(client: PluginClientContext) {
       }
     }
 
-    async function handleArchive(asideId: string, title: string) {
+    async function handleArchive(asideId: string, title: string, liveStatus: LiveStatusKey) {
       if (busy) return;
+      const guarded = isSideChatArchiveGuarded(liveStatus);
+      if (guarded && pendingArchiveId !== asideId) {
+        armPendingArchive(asideId);
+        toast.show(
+          i18n.t(companionMessages, liveStatus === "permission" ? "archiveGuardPermission" : "archiveGuardRunning"),
+          { variant: "warning" },
+        );
+        return;
+      }
+      clearPendingArchive();
       setBusy(true);
       try {
         const wsLayout = client.workspaceLayout(workspaceId);
         await paseo.agents.ref(asideId).archive();
         closeOpenSideChatTabs(wsLayout, asideId);
         if (asideItems.length <= 1) close();
-        toast.show(i18n.t(companionMessages, "archived", { title: title || i18n.t(companionMessages, "newSideChat") }), {
-          variant: "info",
-        });
+        const resolvedTitle = title || i18n.t(companionMessages, "newSideChat");
+        const notice = guarded
+          ? i18n.t(companionMessages, "archivedGuarded", {
+              title: resolvedTitle,
+              status: i18n.t(companionMessages, liveStatus === "permission" ? "permission" : "running"),
+            })
+          : i18n.t(companionMessages, "archived", { title: resolvedTitle });
+        toast.show(notice, { variant: "info" });
       } catch {
         toast.error(i18n.t(companionMessages, "archiveFailed"));
       } finally {
@@ -499,6 +790,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
 
     async function handleCleanEmpty() {
       if (busy || emptyIds.length === 0) return;
+      clearPendingArchive();
       setBusy(true);
       try {
         const wsLayout = client.workspaceLayout(workspaceId);
@@ -597,6 +889,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
               key={reference.key}
               reference={reference}
               isActiveInExplorer={activeExplorerAgentId === reference.id}
+              confirmingArchive={pendingArchiveId === reference.id}
               compact={layout.compact}
               platform={layout.platform}
               effectMode={displayPrefs.runningEffect}
@@ -604,10 +897,11 @@ export function createSideChatComposerPill(client: PluginClientContext) {
               busy={busy}
               onReportEmpty={handleReportEmpty}
               onSelect={() => {
+                clearPendingArchive();
                 close();
                 openSideChatInExplorer(client.workspaceLayout(workspaceId), reference.id, reference.hostId);
               }}
-              onArchive={(title) => void handleArchive(reference.id, title)}
+              onArchive={(title, liveStatus) => void handleArchive(reference.id, title, liveStatus)}
             />
           ))}
         </ScrollView>
@@ -642,6 +936,9 @@ export function createSideChatComposerPill(client: PluginClientContext) {
     const displayPrefs = useSidebarDisplayPrefs();
     const paseo = usePaseo();
     const toast = useToast();
+    if (toast && typeof toast.show === "function") {
+      latestCompanionToast = toast;
+    }
     const online = useHosts().some((entry) => entry.serverId === host.id && entry.status === "online");
     const canLaunch = useAgent(agentId, canLaunchSideChat);
     const groups = useRelatedAgents(host.id, agentId);
@@ -695,14 +992,17 @@ export function createSideChatComposerPill(client: PluginClientContext) {
       }
       setCreating(true);
       try {
-        const aside = await createForkedSideChat({
+        const result = await resolveOrCreateSideChat({
           paseo,
           i18n,
           workspaceId,
           parentAgentId: agentId,
         });
-        openSideChatInExplorer(client.workspaceLayout(workspaceId), aside.id, host.id);
-        void focusComposer(client, aside.id);
+        openSideChatInExplorer(client.workspaceLayout(workspaceId), result.id, host.id);
+        void focusComposer(client, result.id);
+        if (result.reused) {
+          toast.show(i18n.t(companionMessages, "reusedEmptySideChat"), { variant: "info" });
+        }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "createFailed"));
       } finally {
@@ -728,38 +1028,6 @@ export function createSideChatComposerPill(client: PluginClientContext) {
   };
 }
 
-const COMPOSER_TRACK_SCROLL_SELECTOR = '[data-testid="composer-track-scroll"]';
-const PARENT_AGENT_PILL_SELECTOR = '[data-testid="composer-parent-agent-pill"]';
-
-interface WebDomElementLike {
-  closest(selector: string): WebDomElementLike | null;
-  querySelector(selector: string): WebDomElementLike | null;
-  getAttribute(name: string): string | null;
-  setAttribute(name: string, value: string): void;
-  removeAttribute(name: string): void;
-}
-
-interface WebDomDocumentLike {
-  getElementById(id: string): WebDomElementLike | null;
-  addEventListener(type: string, handler: (event: any) => void, capture?: boolean): void;
-  removeEventListener(type: string, handler: (event: any) => void, capture?: boolean): void;
-}
-
-function getWebDocument(): WebDomDocumentLike | null {
-  const g = globalThis as unknown as { document?: WebDomDocumentLike };
-  if (!g.document || typeof g.document.getElementById !== "function") return null;
-  return g.document;
-}
-
-function nearestWebElement(node: unknown): WebDomElementLike | null {
-  if (!node || typeof node !== "object") return null;
-  const maybe = node as { nodeType?: number; parentElement?: WebDomElementLike | null; closest?: unknown };
-  if (maybe.nodeType === 1 && typeof maybe.closest === "function") {
-    return node as WebDomElementLike;
-  }
-  return maybe.parentElement ?? null;
-}
-
 /**
  * Close the current side-chat tab, collapse the right Explorer sidebar (when hosted there),
  * and focus the parent main session + its composer.
@@ -769,19 +1037,31 @@ export function closeSideChatAndReturnToMain(input: {
   workspaceId: string;
   sideChatAgentId: string;
   parentAgentId: string;
+  compact?: boolean;
 }) {
-  const { client, workspaceId, sideChatAgentId, parentAgentId } = input;
+  const { client, workspaceId, sideChatAgentId, parentAgentId, compact } = input;
   const wsLayout = client.workspaceLayout(workspaceId);
   const plan = planSideChatCloseAndReturn(wsLayout.get(), sideChatAgentId, parentAgentId);
 
   for (const tabId of plan.tabIdsToClose) {
     wsLayout.close(tabId);
   }
+  let movedParentFromExplorer = false;
+  if (!plan.parentTabId && plan.parentTabInExplorerId) {
+    try {
+      wsLayout.move(plan.parentTabInExplorerId, { type: "focused" });
+      movedParentFromExplorer = true;
+    } catch {
+      // Fall back to opening the parent in the focused main pane below.
+    }
+  }
   if (plan.hideExplorer) {
     wsLayout.explorer.hide();
   }
   if (plan.parentTabId) {
     wsLayout.focus(plan.parentTabId);
+  } else if (movedParentFromExplorer && plan.parentTabInExplorerId) {
+    wsLayout.focus(plan.parentTabInExplorerId);
   } else {
     wsLayout.open(
       { panelId: "paseo/agent", params: { agentId: parentAgentId } },
@@ -789,7 +1069,9 @@ export function closeSideChatAndReturnToMain(input: {
     );
   }
 
-  void focusComposer(client, parentAgentId);
+  if (!(compact && plan.parentTabIsSheet)) {
+    void focusComposer(client, parentAgentId);
+  }
 }
 
 export function createSideChatBringBackPill(client: PluginClientContext) {
@@ -799,6 +1081,9 @@ export function createSideChatBringBackPill(client: PluginClientContext) {
     const preferences = useCompanionPreferences();
     const paseo = usePaseo();
     const toast = useToast();
+    if (toast && typeof toast.show === "function") {
+      latestCompanionToast = toast;
+    }
     const info = useAgent(agentId, (agent) => {
       if (agent.hostId !== host.id || agent.workspaceId !== workspaceId ||
           agent.ref.hostId !== host.id || agent.ref.id !== agentId) return null;
@@ -830,77 +1115,28 @@ export function createSideChatBringBackPill(client: PluginClientContext) {
       if (layout.platform !== "web" || !preferences.enableCompanion || !info?.originId) {
         return;
       }
-      const doc = getWebDocument();
-      if (!doc) return;
-
-      const findOwnParentPill = (): WebDomElementLike | null => {
-        const anchor = doc.getElementById(parentPillAnchorId);
-        const trackScroll = anchor?.closest(COMPOSER_TRACK_SCROLL_SELECTOR) ?? null;
-        return trackScroll?.querySelector(PARENT_AGENT_PILL_SELECTOR) ?? null;
-      };
-
-      const tooltip = t("closeAndReturn");
-      const originalTitles = new Map<WebDomElementLike, string | null>();
-      const syncTooltip = () => {
-        const pill = findOwnParentPill();
-        if (pill && pill.getAttribute("title") !== tooltip) {
-          originalTitles.set(pill, pill.getAttribute("title"));
-          pill.setAttribute("title", tooltip);
-        }
-      };
-
-      syncTooltip();
-      const tooltipTimer = setTimeout(syncTooltip, 150);
-
-      const handleActivate = (event: any) => {
-        const originId = latestOriginRef.current;
-        if (!originId) return;
-        const targetEl = nearestWebElement(event?.target);
-        const clickedPill = targetEl?.closest(PARENT_AGENT_PILL_SELECTOR) ?? null;
-        if (!clickedPill) return;
-        const ownPill = findOwnParentPill();
-        if (!ownPill || clickedPill !== ownPill) return;
-
-        event.preventDefault?.();
-        event.stopImmediatePropagation?.();
-        event.stopPropagation?.();
-
-        try {
-          closeSideChatAndReturnToMain({
-            client,
-            workspaceId,
-            sideChatAgentId: agentId,
-            parentAgentId: originId,
-          });
-        } catch (error) {
-          toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "returnFailed"));
-        }
-      };
-
-      const onClick = (event: any) => {
-        if (typeof event?.button === "number" && event.button !== 0) return;
-        handleActivate(event);
-      };
-
-      const onKeyDown = (event: any) => {
-        const key = event?.key;
-        if (key !== "Enter" && key !== " " && key !== "Spacebar") return;
-        handleActivate(event);
-      };
-
-      doc.addEventListener("click", onClick, true);
-      doc.addEventListener("keydown", onKeyDown, true);
-      return () => {
-        clearTimeout(tooltipTimer);
-        for (const [pill, originalTitle] of originalTitles) {
-          if (pill.getAttribute("title") !== tooltip) continue;
-          if (originalTitle === null) pill.removeAttribute("title");
-          else pill.setAttribute("title", originalTitle);
-        }
-        doc.removeEventListener("click", onClick, true);
-        doc.removeEventListener("keydown", onKeyDown, true);
-      };
-    }, [agentId, info?.originId, layout.platform, parentPillAnchorId, preferences.enableCompanion, i18n, t, toast, workspaceId]);
+      return bindNativeParentReturnPill({
+        anchorId: parentPillAnchorId,
+        tooltip: t("closeAndReturn"),
+        isActive: () => Boolean(latestOriginRef.current),
+        onActivate: () => {
+          const originId = latestOriginRef.current;
+          if (!originId) return;
+          try {
+            closeSideChatAndReturnToMain({
+              client,
+              workspaceId,
+              sideChatAgentId: agentId,
+              parentAgentId: originId,
+              compact: layout.compact,
+            });
+          } catch (error) {
+            toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "returnFailed"));
+          }
+        },
+        scope: globalThis,
+      });
+    }, [agentId, info?.originId, layout.compact, layout.platform, parentPillAnchorId, preferences.enableCompanion, i18n, t, toast, workspaceId]);
 
     useEffect(() => {
       if (!preferences.enableCompanion || !info?.originId) {
@@ -945,6 +1181,19 @@ export function createSideChatBringBackPill(client: PluginClientContext) {
         });
         if (staged === "empty") throw new Error(i18n.t(companionMessages, "noContent"));
         toast.show(i18n.t(companionMessages, staged === "attached" ? "broughtBack" : "broughtBackPending"), { variant: "success" });
+        if (layout.compact) {
+          try {
+            closeSideChatAndReturnToMain({
+              client,
+              workspaceId,
+              sideChatAgentId: agentId,
+              parentAgentId: info.originId,
+              compact: true,
+            });
+          } catch {
+            // Keep the staged quote success toast even if closing Explorer fails.
+          }
+        }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : i18n.t(companionMessages, "bringBackFailed"));
       } finally {
@@ -1109,6 +1358,26 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     alignItems: "center",
     justifyContent: "center",
+  },
+  archiveConfirmBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3.5,
+    height: 22,
+    paddingHorizontal: 6.5,
+    borderRadius: 6,
+    borderWidth: 1,
+    flexShrink: 0,
+  },
+  archiveConfirmBtnCompact: {
+    height: 28,
+    paddingHorizontal: 8,
+    borderRadius: 7,
+  },
+  archiveConfirmText: {
+    fontSize: 10.5,
+    fontWeight: "600",
+    lineHeight: 13,
   },
   asideCardWrap: {
     width: "100%",

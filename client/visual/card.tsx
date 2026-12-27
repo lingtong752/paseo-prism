@@ -1,14 +1,38 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { HtmlFrame, Icon, Modal, type HtmlFrameHandle } from "@getpaseo/plugin/client/ui";
+import { usePaseo, useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { HtmlFrame, Icon, Modal, ScrollView, useToast, type HtmlFrameHandle } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { visualMessages } from "./messages";
 import { buildThemeVars, wrapThemedVisualHtml } from "./theme-doc";
 import { companionIcons } from "../icons";
+import { isDarkTheme } from "../status/comet-border";
 import { CompactButton, captionStyle, headingStyle } from "../ui-kit";
+import { copyWebText, downloadWebHtmlFile } from "../host-compat/env";
+import { signalUserScrollUp } from "../host-compat/scroll-signal";
 import type { VisualReplyPayload } from "../../shared/contracts";
 
 export { createVisualDemo } from "./demo";
+
+type VisualTranslate = ReturnType<typeof useTranslation<typeof visualMessages.resources.en>>["t"];
+
+export function buildVisualRepairPrompt(params: {
+  title: string;
+  errorMessage: string;
+  cardId?: string | null;
+  t: VisualTranslate;
+}): string {
+  const cleanTitle = params.title.trim() || "Visual card";
+  const cleanError = params.errorMessage.replace(/\s+/g, " ").trim().slice(0, 320) || "Unknown error";
+  const cleanCardId = typeof params.cardId === "string" ? params.cardId.trim() : "";
+  if (cleanCardId) {
+    return params.t("card.repairPromptWithId", {
+      id: cleanCardId,
+      title: cleanTitle,
+      error: cleanError,
+    });
+  }
+  return params.t("card.repairPrompt", { title: cleanTitle, error: cleanError });
+}
 
 type VisualProps = PluginTimelineItemProps<VisualReplyPayload>;
 
@@ -25,13 +49,28 @@ function rememberLayout(key: string, patch: InlineLayout) {
 
 // Keyed by the payload HTML at both call sites. Each independent document gets
 // fresh diagnostics on replacement, never on load (scripts may fail before it).
-function VisualFrame({ data, theme, compact, layoutKey, onExpand, onScrollUp }: {
+function VisualFrame({
+  data,
+  theme,
+  compact,
+  layoutKey,
+  onExpand,
+  onScrollUp,
+  onViewSource,
+  onRepair,
+  repairing,
+  onErrorStateChange,
+}: {
   data: VisualReplyPayload;
   theme: VisualProps["theme"];
   compact: boolean;
   layoutKey: string;
   onExpand?: () => void;
   onScrollUp?: () => void;
+  onViewSource?: () => void;
+  onRepair?: (errorMessage: string) => void;
+  repairing?: boolean;
+  onErrorStateChange?: (message: string | null) => void;
 }) {
   const { t } = useTranslation(visualMessages);
   const frameRef = useRef<HtmlFrameHandle>(null);
@@ -91,6 +130,7 @@ function VisualFrame({ data, theme, compact, layoutKey, onExpand, onScrollUp }: 
           }
           if (event.type === "load" || event.type === "script" || event.type === "csp") {
             setFrameError(event.message);
+            onErrorStateChange?.(event.message);
           }
         }}
         testID={originalSize ? "paseo-visual-modal-frame" : "paseo-visual-html-frame"}
@@ -108,9 +148,44 @@ function VisualFrame({ data, theme, compact, layoutKey, onExpand, onScrollUp }: 
         </Pressable>
       ) : null}
       {frameError ? (
-        <Text accessibilityLiveRegion="polite" style={[styles.errorText, { color: theme.colors.statusWarning }]}>
-          {t("card.frameError", { message: frameError })}
-        </Text>
+        <View
+          style={[
+            styles.errorBar,
+            { borderTopColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+          ]}
+          testID="paseo-visual-error-bar"
+        >
+          <Text
+            accessibilityLiveRegion="polite"
+            style={[styles.errorText, { color: theme.colors.statusWarning }]}
+          >
+            {t("card.frameError", { message: frameError })}
+          </Text>
+          <View style={styles.errorActions}>
+            {onViewSource ? (
+              <CompactButton
+                label={t("card.viewSource")}
+                icon={companionIcons.note}
+                theme={theme}
+                compact={compact}
+                onPress={onViewSource}
+                testID="paseo-visual-view-source-btn"
+              />
+            ) : null}
+            {onRepair ? (
+              <CompactButton
+                label={t(repairing ? "card.repairing" : "card.repair")}
+                icon={companionIcons.send}
+                primary
+                disabled={Boolean(repairing)}
+                theme={theme}
+                compact={compact}
+                onPress={() => onRepair(frameError)}
+                testID="paseo-visual-repair-btn"
+              />
+            ) : null}
+          </View>
+        </View>
       ) : null}
     </>
   );
@@ -118,30 +193,66 @@ function VisualFrame({ data, theme, compact, layoutKey, onExpand, onScrollUp }: 
 
 export function VisualReplyCard({ item, theme, layout, host, agentId, timestamp }: VisualProps) {
   const { t } = useTranslation(visualMessages);
+  const paseo = usePaseo();
+  const toast = useToast();
   const layoutKey = JSON.stringify([host.id, agentId, timestamp, layout.compact, item.data.html.length]);
   const [collapsed, setCollapsed] = useState(() => recentLayouts.get(layoutKey)?.collapsed ?? false);
   const [expandedOpen, setExpandedOpen] = useState(false);
+  const [sourceOpen, setSourceOpen] = useState(false);
+  const [lastFrameError, setLastFrameError] = useState<string | null>(null);
+  const [repairing, setRepairing] = useState(false);
+  const [hoveredBtn, setHoveredBtn] = useState<"expand" | "copy" | "export" | "source" | "collapse" | null>(null);
   const frameProps = { data: item.data, theme, compact: layout.compact, layoutKey };
   const inlineFrame = useRef<View>(null);
   const lastUpwardHint = useRef(0);
+  const canWebExport = layout.platform === "web";
+  const isDark = isDarkTheme(theme);
+  const hoverBg = isDark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.06)";
 
   function signalUpwardGesture() {
-    // An inert direction hint for Paseo's follow-bottom listener. The user
-    // actually scrolls via native scroll chaining. Do not scroll or focus here.
-    const node = inlineFrame.current as unknown as HTMLElement | null;
-    const win = node?.ownerDocument?.defaultView;
-    if (expandedOpen || !node?.isConnected || !win?.WheelEvent) return;
-    const now = Date.now();
-    if (now - lastUpwardHint.current < 30) return;
-    const rect = node.getBoundingClientRect();
-    if (!rect.width || !rect.height || rect.bottom <= 0 || rect.top >= win.innerHeight) return;
-    lastUpwardHint.current = now;
-    node.dispatchEvent(new win.WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+    signalUserScrollUp(inlineFrame.current, {
+      blocked: expandedOpen,
+      lastTimestampRef: lastUpwardHint,
+    });
   }
 
   function toggleCollapsed() {
     rememberLayout(layoutKey, { collapsed: !collapsed });
     setCollapsed(!collapsed);
+  }
+
+  async function handleCopyHtml() {
+    const standaloneHtml = wrapThemedVisualHtml(item.data.html, theme, true);
+    const ok = await copyWebText(standaloneHtml);
+    if (ok) toast.show(t("card.copiedHtml"), { variant: "info" });
+    else toast.error(t("card.copyHtmlFailed"));
+  }
+
+  function handleExportHtml() {
+    const standaloneHtml = wrapThemedVisualHtml(item.data.html, theme, true);
+    const ok = downloadWebHtmlFile(item.data.title || "prism-visual", standaloneHtml);
+    if (ok) toast.show(t("card.exportedHtml"), { variant: "info" });
+    else toast.error(t("card.exportHtmlFailed"));
+  }
+
+  async function handleRepairVisual(errorMessage: string) {
+    if (repairing) return;
+    setRepairing(true);
+    try {
+      const cardId = item.data.id?.trim() || (item as { id?: string }).id?.trim() || null;
+      const prompt = buildVisualRepairPrompt({
+        title: item.data.title,
+        errorMessage,
+        cardId,
+        t,
+      });
+      await paseo.agents.ref(agentId).send(prompt);
+      toast.show(t("card.repairSent"), { variant: "info" });
+    } catch {
+      toast.error(t("card.repairFailed"));
+    } finally {
+      setRepairing(false);
+    }
   }
 
   // HtmlFrame is exported via React.forwardRef (typeof === "object"), so check truthiness.
@@ -158,7 +269,7 @@ export function VisualReplyCard({ item, theme, layout, host, agentId, timestamp 
       ]}
       testID="paseo-visual-reply-card"
     >
-      <View style={[styles.header, { borderBottomColor: collapsed ? "transparent" : theme.colors.border }]}>
+      <View style={[styles.header, layout.compact && styles.headerCompact, { borderBottomColor: collapsed ? "transparent" : theme.colors.border }]}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t(collapsed ? "card.expandNamed" : "card.collapseNamed", { title: item.data.title })}
@@ -172,46 +283,161 @@ export function VisualReplyCard({ item, theme, layout, host, agentId, timestamp 
               {item.data.title}
             </Text>
             {item.data.subtitle ? (
-              <Text numberOfLines={1} style={captionStyle(theme)}>
+              <Text numberOfLines={1} style={[captionStyle(theme), layout.compact && styles.subtitleCompact]}>
                 {item.data.subtitle}
               </Text>
             ) : null}
           </View>
         </Pressable>
-        {canRenderFrame ? (
-          <CompactButton
-            icon={companionIcons.expand}
-            accessibilityLabel={t("card.fullscreen")}
-            theme={theme}
-            compact={layout.compact}
-            onPress={() => setExpandedOpen(true)}
-            testID="paseo-visual-expand-btn"
-          />
-        ) : null}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ expanded: !collapsed }}
-          onPress={toggleCollapsed}
-          style={styles.collapseBtn}
-        >
-          <Text style={captionStyle(theme)}>{t(collapsed ? "card.expand" : "card.collapse")}</Text>
-          <Icon
-            icon={collapsed ? companionIcons.chevronDown : companionIcons.chevronUp}
-            size={14}
-            color={theme.colors.foregroundMuted}
-          />
-        </Pressable>
+        <View style={styles.hdrRight}>
+          <View style={styles.hdrIconGroup}>
+                {canRenderFrame ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("card.fullscreen")}
+                    onPress={() => setExpandedOpen(true)}
+                    hitSlop={layout.compact ? 5 : undefined}
+                    onHoverIn={() => setHoveredBtn("expand")}
+                    onHoverOut={() => setHoveredBtn((curr) => (curr === "expand" ? null : curr))}
+                    style={({ pressed }) => [
+                      styles.hdrIconBtn,
+                      layout.compact && styles.hdrIconBtnCompact,
+                      hoveredBtn === "expand" && { backgroundColor: hoverBg },
+                      pressed && styles.pressed,
+                    ]}
+                    testID="paseo-visual-expand-btn"
+                  >
+                    <Icon
+                      icon={companionIcons.expand}
+                      size={13}
+                      color={hoveredBtn === "expand" ? theme.colors.foreground : theme.colors.foregroundMuted}
+                    />
+                  </Pressable>
+                ) : null}
+                {canWebExport ? (
+                  <>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t("card.copyHtml")}
+                      onPress={() => void handleCopyHtml()}
+                      hitSlop={layout.compact ? 5 : undefined}
+                      onHoverIn={() => setHoveredBtn("copy")}
+                      onHoverOut={() => setHoveredBtn((curr) => (curr === "copy" ? null : curr))}
+                      style={({ pressed }) => [
+                        styles.hdrIconBtn,
+                        layout.compact && styles.hdrIconBtnCompact,
+                        hoveredBtn === "copy" && { backgroundColor: hoverBg },
+                        pressed && styles.pressed,
+                      ]}
+                      testID="paseo-visual-copy-btn"
+                    >
+                      <Icon
+                        icon={companionIcons.copy}
+                        size={13}
+                        color={hoveredBtn === "copy" ? theme.colors.foreground : theme.colors.foregroundMuted}
+                      />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t("card.exportHtml")}
+                      onPress={handleExportHtml}
+                      hitSlop={layout.compact ? 5 : undefined}
+                      onHoverIn={() => setHoveredBtn("export")}
+                      onHoverOut={() => setHoveredBtn((curr) => (curr === "export" ? null : curr))}
+                      style={({ pressed }) => [
+                        styles.hdrIconBtn,
+                        layout.compact && styles.hdrIconBtnCompact,
+                        hoveredBtn === "export" && { backgroundColor: hoverBg },
+                        pressed && styles.pressed,
+                      ]}
+                      testID="paseo-visual-export-btn"
+                    >
+                      <Icon
+                        icon={companionIcons.download}
+                        size={13}
+                        color={hoveredBtn === "export" ? theme.colors.foreground : theme.colors.foregroundMuted}
+                      />
+                    </Pressable>
+                  </>
+                ) : (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("card.viewSource")}
+                    onPress={() => setSourceOpen(true)}
+                    hitSlop={layout.compact ? 5 : undefined}
+                    onHoverIn={() => setHoveredBtn("source")}
+                    onHoverOut={() => setHoveredBtn((curr) => (curr === "source" ? null : curr))}
+                    style={({ pressed }) => [
+                      styles.hdrIconBtn,
+                      layout.compact && styles.hdrIconBtnCompact,
+                      hoveredBtn === "source" && { backgroundColor: hoverBg },
+                      pressed && styles.pressed,
+                    ]}
+                    testID="paseo-visual-source-btn"
+                  >
+                    <Icon
+                      icon={companionIcons.note}
+                      size={13}
+                      color={hoveredBtn === "source" ? theme.colors.foreground : theme.colors.foregroundMuted}
+                    />
+                  </Pressable>
+                )}
+          </View>
+          <View pointerEvents="none" style={[styles.hdrSep, { backgroundColor: theme.colors.border }]} />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: !collapsed }}
+            onPress={toggleCollapsed}
+            hitSlop={layout.compact ? 5 : undefined}
+            onHoverIn={() => setHoveredBtn("collapse")}
+            onHoverOut={() => setHoveredBtn((curr) => (curr === "collapse" ? null : curr))}
+            style={({ pressed }) => [
+              styles.collapseBtn,
+              layout.compact && styles.collapseBtnCompact,
+              hoveredBtn === "collapse" && { backgroundColor: hoverBg },
+              pressed && styles.pressed,
+            ]}
+            testID="paseo-visual-toggle-btn"
+          >
+            <Text style={[styles.collapseText, { color: hoveredBtn === "collapse" ? theme.colors.foreground : theme.colors.foregroundMuted }]}>
+              {t(collapsed ? "card.expand" : "card.collapse")}
+            </Text>
+            <Icon
+              icon={collapsed ? companionIcons.chevronDown : companionIcons.chevronUp}
+              size={12}
+              color={hoveredBtn === "collapse" ? theme.colors.foreground : theme.colors.foregroundMuted}
+            />
+          </Pressable>
+        </View>
       </View>
 
       {!collapsed ? (
         canRenderFrame ? (
           <View ref={inlineFrame} style={[styles.frameWrap, { backgroundColor: theme.colors.surface0 }]}>
-            <VisualFrame key={item.data.html} {...frameProps} onExpand={() => setExpandedOpen(true)}
-              onScrollUp={layout.platform === "web" ? signalUpwardGesture : undefined} />
+            <VisualFrame
+              key={item.data.html}
+              {...frameProps}
+              onExpand={() => setExpandedOpen(true)}
+              onScrollUp={layout.platform === "web" ? signalUpwardGesture : undefined}
+              onViewSource={() => setSourceOpen(true)}
+              onRepair={(message) => void handleRepairVisual(message)}
+              repairing={repairing}
+              onErrorStateChange={setLastFrameError}
+            />
           </View>
         ) : (
           <View style={styles.fallback}>
             <Text style={captionStyle(theme)}>{t("card.unavailable")}</Text>
+            <View style={styles.fallbackActions}>
+              <CompactButton
+                label={t("card.viewSource")}
+                icon={companionIcons.note}
+                theme={theme}
+                compact={layout.compact}
+                onPress={() => setSourceOpen(true)}
+                testID="paseo-visual-fallback-source-btn"
+              />
+            </View>
           </View>
         )
       ) : null}
@@ -223,10 +449,87 @@ export function VisualReplyCard({ item, theme, layout, host, agentId, timestamp 
             style={styles.modalContent}
             contentContainerStyle={layout.compact ? styles.compactModalContent : styles.desktopModalContent}
           >
-            {expandedOpen ? <VisualFrame key={item.data.html} {...frameProps} /> : null}
+            {expandedOpen ? (
+              <View style={styles.modalFrameWrap} testID="paseo-visual-modal-body">
+                <VisualFrame
+                  key={item.data.html}
+                  {...frameProps}
+                  onViewSource={() => {
+                    setExpandedOpen(false);
+                    setSourceOpen(true);
+                  }}
+                  onRepair={(message) => void handleRepairVisual(message)}
+                  repairing={repairing}
+                  onErrorStateChange={setLastFrameError}
+                />
+              </View>
+            ) : null}
           </Modal.Content>
         </Modal>
       ) : null}
+
+      <Modal
+        title={t("card.sourceTitle", { title: item.data.title })}
+        open={sourceOpen}
+        onOpenChange={setSourceOpen}
+      >
+        <Modal.Content
+          scrollable={false}
+          style={styles.modalContent}
+          contentContainerStyle={layout.compact ? styles.compactModalContent : styles.desktopModalContent}
+        >
+          {sourceOpen ? (
+            <View style={styles.sourceModalBody} testID="paseo-visual-source-modal">
+              <View style={styles.sourceModalHead}>
+                <Text style={[captionStyle(theme), { flex: 1 }]}>{t("card.sourceHint")}</Text>
+                <View style={styles.errorActions}>
+                  {canWebExport ? (
+                    <CompactButton
+                      label={t("card.copyHtml")}
+                      icon={companionIcons.copy}
+                      theme={theme}
+                      compact={layout.compact}
+                      onPress={() => void handleCopyHtml()}
+                      testID="paseo-visual-source-copy-btn"
+                    />
+                  ) : null}
+                  {lastFrameError ? (
+                    <CompactButton
+                      label={t(repairing ? "card.repairing" : "card.repair")}
+                      icon={companionIcons.send}
+                      primary
+                      disabled={repairing}
+                      theme={theme}
+                      compact={layout.compact}
+                      onPress={() => void handleRepairVisual(lastFrameError)}
+                      testID="paseo-visual-source-repair-btn"
+                    />
+                  ) : null}
+                </View>
+              </View>
+              {lastFrameError ? (
+                <Text style={[styles.sourceErrorNotice, { color: theme.colors.statusWarning }]}>
+                  {t("card.frameError", { message: lastFrameError })}
+                </Text>
+              ) : null}
+              <ScrollView
+                style={[
+                  styles.sourceCodeScroll,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+                contentContainerStyle={styles.sourceCodeContent}
+              >
+                <Text selectable style={[styles.sourceCodeText, { color: theme.colors.foreground }]}>
+                  {item.data.html}
+                </Text>
+              </ScrollView>
+            </View>
+          ) : null}
+        </Modal.Content>
+      </Modal>
     </View>
   );
 }
@@ -248,19 +551,70 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
+  headerCompact: {
+    gap: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
   headerMain: {
     flex: 1,
     minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 7,
+  },
+  subtitleCompact: {
+    fontSize: 10.5,
+    lineHeight: 14,
+  },
+  hdrRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    flexShrink: 0,
+  },
+  hdrIconGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+  },
+  hdrSep: {
+    width: 1,
+    height: 12,
+    opacity: 0.85,
+    flexShrink: 0,
+  },
+  hdrIconBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  hdrIconBtnCompact: {
+    width: 28,
+    height: 28,
   },
   collapseBtn: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
-    paddingVertical: 4,
-    paddingHorizontal: 4,
+    gap: 3,
+    height: 24,
+    paddingLeft: 6,
+    paddingRight: 5,
+    borderRadius: 6,
+  },
+  collapseBtnCompact: {
+    height: 28,
+    paddingLeft: 6,
+    paddingRight: 4,
+  },
+  collapseText: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  pressed: {
+    opacity: 0.65,
   },
   titleBox: { flex: 1, minWidth: 0, gap: 1 },
   frameWrap: { width: "100%", overflow: "hidden" },
@@ -277,6 +631,35 @@ const styles = StyleSheet.create({
   compactModalContent: { padding: 8 },
   desktopModalContent: { padding: 12 },
   modalContent: { flex: 1, minHeight: 0 },
-  fallback: { padding: 12 },
-  errorText: { fontSize: 11, paddingHorizontal: 10, paddingVertical: 6 },
+  modalFrameWrap: { flex: 1, minHeight: 0, width: "100%" },
+  fallback: { padding: 12, gap: 8 },
+  fallbackActions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  errorBar: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  errorText: { fontSize: 11.5, lineHeight: 16 },
+  errorActions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
+  sourceModalBody: { flex: 1, minHeight: 0, gap: 10 },
+  sourceModalHead: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+  },
+  sourceErrorNotice: { fontSize: 11.5, lineHeight: 16 },
+  sourceCodeScroll: {
+    flex: 1,
+    minHeight: 180,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 8,
+  },
+  sourceCodeContent: { padding: 10 },
+  sourceCodeText: {
+    fontFamily: "monospace",
+    fontSize: 11.5,
+    lineHeight: 17,
+  },
 });

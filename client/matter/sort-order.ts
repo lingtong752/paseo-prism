@@ -240,8 +240,8 @@ export function sortMatterCards(
     }
 
     sorted.sort((a, b) => {
-      const ia = orderIndex.get(a.agentId);
-      const ib = orderIndex.get(b.agentId);
+      const ia = orderIndex.get(a.matterId) ?? orderIndex.get(a.agentId);
+      const ib = orderIndex.get(b.matterId) ?? orderIndex.get(b.agentId);
       if (ia !== undefined && ib !== undefined) {
         return ia - ib;
       }

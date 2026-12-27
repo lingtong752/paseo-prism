@@ -6,8 +6,11 @@ import {
   sideChatSourceKey,
 } from "../../shared/contracts.ts";
 import type {
+  AgentExecution,
   AgentRuntimeStatus,
   BoardSummary,
+  DeliveryResult,
+  ExecutionBatch,
   MatterAttentionItem,
   MatterCard,
   MatterCardStatus,
@@ -17,14 +20,24 @@ import type {
   RootCandidate,
   WorkspaceBoardSnapshot,
 } from "../../shared/matter-contracts";
+import {
+  MATTER_ID_LABEL,
+  MATTER_PARENT_LEAD_ID_LABEL,
+  MATTER_ROLE_LABEL,
+  MATTER_ROOT_AGENT_ID_LABEL,
+  MATTER_TITLE_LABEL,
+  buildMatterAcceptanceSummary,
+} from "../../shared/matter-domain.ts";
+import {
+  deriveMatterAttentionKind,
+  deriveMatterExecutionState,
+  deriveSubagentExecutionState,
+  summarizeBoardMatters,
+} from "../../shared/matter-state.ts";
 import type { LiveActivity } from "./activity-probe";
 import type { MatterBoardStore, PersistedAgentRuntimeRecord, PersistedMatterRecord } from "./store";
 
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
-const MATTER_ROLE_LABEL = "matter.role";
-const MATTER_TITLE_LABEL = "matter.title";
-const MATTER_ROOT_AGENT_ID_LABEL = "matter.root_agent_id";
-const MATTER_PARENT_LEAD_ID_LABEL = "matter.parent_lead_id";
 
 interface AgentNode {
   agent: PaseoAgent;
@@ -34,6 +47,7 @@ interface AgentNode {
   effectiveParentId: string | null;
   rootHintId: string | null;
   role: string | null;
+  explicitMatterId: string | null;
   labelTitle: string | null;
   title: string;
   titleMessage?: MatterGeneratedMessage;
@@ -94,13 +108,11 @@ export function extractParentId(agent: PaseoAgent): string | null {
 
 function buildAgentTitle(
   agent: PaseoAgent,
-  persisted?: PersistedMatterRecord,
 ): Pick<AgentNode, "title" | "titleMessage"> {
   const labels = agent.labels ?? {};
   const title =
-    nonEmptyString(persisted?.title) ??
-    nonEmptyString(labels[MATTER_TITLE_LABEL]) ??
-    nonEmptyString(agent.title);
+    nonEmptyString(agent.title) ??
+    nonEmptyString(labels[MATTER_TITLE_LABEL]);
   if (title) return { title };
   const id = agent.id.slice(0, 8);
   return { title: `会话 ${id}`, titleMessage: { key: "sessionTitle", values: { id } } };
@@ -255,20 +267,234 @@ function runtimeStatus(agent: PaseoAgent): AgentRuntimeStatus {
   return isAgentRunning(agent) && agent.status !== "initializing" ? "running" : normalizeStatus(agent.status);
 }
 
-export function assertMatterTarget(agent: PaseoAgent | null | undefined, workspaceId: string | null,
-  agentId: string): asserts agent is PaseoAgent {
-  if (!workspaceId?.trim() || !agentId.trim() || !agent || agent.id !== agentId ||
-      agent.workspaceId !== workspaceId || isCompanionHelperAgent(agent)) {
+export interface MatterTargetScopeContext {
+  readonly agents?: readonly PaseoAgent[];
+  readonly hostCache?: { getAgent?(id: string): PaseoAgent | undefined };
+  readonly store?: MatterBoardStore;
+}
+
+function extractParentFromLabels(labels: Readonly<Record<string, string>> | undefined): string | null {
+  if (!labels) return null;
+  return (
+    nonEmptyString(labels["paseo.parent-agent-id"]) ??
+    nonEmptyString(labels[MATTER_PARENT_LEAD_ID_LABEL]) ??
+    nonEmptyString(labels[MATTER_ROOT_AGENT_ID_LABEL])
+  );
+}
+
+export function isTargetWithinWorkspaceScope(
+  agent: PaseoAgent,
+  workspaceId: string,
+  context?: MatterTargetScopeContext,
+): boolean {
+  if (agent.workspaceId === workspaceId) return true;
+  if (!context) return false;
+  let agentsById: Map<string, PaseoAgent> | null = null;
+  if (context.agents && context.agents.length > 0) {
+    agentsById = new Map();
+    for (const candidate of context.agents) {
+      agentsById.set(candidate.id, candidate);
+    }
+  }
+  let cursor = extractParentId(agent);
+  const visited = new Set<string>([agent.id]);
+  while (cursor && !visited.has(cursor)) {
+    visited.add(cursor);
+    const ancestor = agentsById?.get(cursor) ?? context.hostCache?.getAgent?.(cursor);
+    if (ancestor) {
+      if (isCompanionHelperAgent(ancestor)) return false;
+      if (ancestor.workspaceId === workspaceId) return true;
+      cursor = extractParentId(ancestor);
+      continue;
+    }
+    const meta = context.store?.getAgentSessionMeta?.(cursor);
+    if (meta) {
+      if (meta.workspaceId === workspaceId) return true;
+      cursor = extractParentFromLabels(meta.labels);
+      continue;
+    }
+    const rt = context.store?.getRuntime?.(cursor);
+    if (rt?.workspaceId === workspaceId) return true;
+    break;
+  }
+  return false;
+}
+
+export function assertMatterTarget(
+  agent: PaseoAgent | null | undefined,
+  workspaceId: string | null,
+  agentId: string,
+  context?: MatterTargetScopeContext,
+): asserts agent is PaseoAgent {
+  if (
+    !workspaceId?.trim() ||
+    !agentId.trim() ||
+    !agent ||
+    agent.id !== agentId ||
+    isCompanionHelperAgent(agent) ||
+    !isTargetWithinWorkspaceScope(agent, workspaceId, context)
+  ) {
     throw new MatterActionError({ issue: "sessionMissing" });
   }
 }
 
-export async function requireMatterTarget(paseo: PaseoApi, workspaceId: string | null, agentId: string) {
+export async function requireMatterTarget(
+  paseo: PaseoApi,
+  workspaceId: string | null,
+  agentId: string,
+  context?: MatterTargetScopeContext,
+) {
   if (!workspaceId?.trim() || !agentId.trim()) throw new MatterActionError({ issue: "sessionMissing" });
   const refreshed = await paseo.agents.ref(agentId).refresh().catch(() => null);
   const agent = refreshed?.agent;
-  assertMatterTarget(agent, workspaceId, agentId);
-  return agent;
+  if (!agent || agent.id !== agentId || isCompanionHelperAgent(agent)) {
+    throw new MatterActionError({ issue: "sessionMissing" });
+  }
+  if (isTargetWithinWorkspaceScope(agent, workspaceId, context)) {
+    return agent;
+  }
+  // Live ancestor walk via paseo.agents.ref for cross-workspace descendants not yet in cache
+  let cursor = extractParentId(agent);
+  const visited = new Set<string>([agent.id]);
+  let depth = 0;
+  while (cursor && !visited.has(cursor) && depth < 12) {
+    visited.add(cursor);
+    depth += 1;
+    const ancestorRef = await paseo.agents.ref(cursor).refresh().catch(() => null);
+    const ancestor = ancestorRef?.agent;
+    if (!ancestor || isCompanionHelperAgent(ancestor)) break;
+    if (ancestor.workspaceId === workspaceId) {
+      return agent;
+    }
+    cursor = extractParentId(ancestor);
+  }
+  throw new MatterActionError({ issue: "sessionMissing" });
+}
+
+export async function requireRelatedMatterTarget(
+  paseo: PaseoApi,
+  caller: { readonly id: string; readonly workspaceId: string | null },
+  targetAgentId: string,
+  options?: {
+    readonly store?: MatterBoardStore;
+    readonly explicitMatterId?: string | null;
+    readonly hostCache?: { getAgent?(id: string): PaseoAgent | undefined };
+  },
+): Promise<PaseoAgent> {
+  if (!targetAgentId.trim()) throw new MatterActionError({ issue: "sessionMissing" });
+  const refreshed = await paseo.agents.ref(targetAgentId).refresh().catch(() => null);
+  const target = refreshed?.agent;
+  if (!target || target.id !== targetAgentId || isCompanionHelperAgent(target)) {
+    throw new MatterActionError({ issue: "sessionMissing" });
+  }
+  if (caller.workspaceId?.trim() && target.workspaceId === caller.workspaceId) {
+    return target;
+  }
+  const labels = target.labels ?? {};
+  if (
+    extractParentId(target) === caller.id ||
+    nonEmptyString(labels[MATTER_ROOT_AGENT_ID_LABEL]) === caller.id ||
+    nonEmptyString(labels[MATTER_PARENT_LEAD_ID_LABEL]) === caller.id
+  ) {
+    return target;
+  }
+  if (options?.hostCache?.getAgent) {
+    let cursor = extractParentId(target);
+    const visited = new Set<string>([target.id]);
+    while (cursor && !visited.has(cursor)) {
+      if (cursor === caller.id) return target;
+      visited.add(cursor);
+      const ancestor = options.hostCache.getAgent(cursor);
+      cursor = ancestor ? extractParentId(ancestor) : null;
+    }
+  }
+  const matterId =
+    nonEmptyString(options?.explicitMatterId) ??
+    nonEmptyString(labels[MATTER_ID_LABEL]) ??
+    options?.store?.resolveMatterIdForAgent(target.id) ??
+    null;
+  if (matterId && options?.store) {
+    const persisted = options.store.getMatterById(matterId);
+    const targetInMatter =
+      nonEmptyString(labels[MATTER_ID_LABEL]) === matterId ||
+      persisted?.agentId === target.id ||
+      persisted?.leadAgentId === target.id ||
+      Boolean(persisted?.executorIds?.includes(target.id));
+    const callerInMatter =
+      options.store.resolveMatterIdForAgent(caller.id) === matterId ||
+      persisted?.agentId === caller.id ||
+      persisted?.leadAgentId === caller.id ||
+      Boolean(persisted?.executorIds?.includes(caller.id));
+    if (targetInMatter && callerInMatter) {
+      return target;
+    }
+  }
+  throw new MatterActionError({ issue: "sessionMissing" });
+}
+
+export function collectMatterPeerAndDescendantNodes(input: {
+  readonly matterId?: string | null;
+  readonly agentId: string;
+  readonly nodesById: Map<string, AgentNode>;
+  readonly childrenByParent: Map<string, AgentNode[]>;
+  readonly store: MatterBoardStore;
+}): {
+  readonly effectiveMatterId: string;
+  readonly peers: AgentNode[];
+  readonly descendants: Array<{ node: AgentNode; depth: number }>;
+} {
+  const { agentId, nodesById, childrenByParent, store } = input;
+  const primaryNode = nodesById.get(agentId);
+  const resolvedMatterId =
+    nonEmptyString(input.matterId) ??
+    primaryNode?.explicitMatterId ??
+    store.resolveMatterIdForAgent(agentId) ??
+    agentId;
+  const persisted = store.getMatterById(resolvedMatterId) ?? store.getMatter(agentId);
+  const peerMap = new Map<string, AgentNode>();
+  if (primaryNode) peerMap.set(primaryNode.id, primaryNode);
+
+  const isExplicitMatter =
+    resolvedMatterId !== agentId ||
+    (persisted?.executorIds && persisted.executorIds.length > 1) ||
+    Boolean(primaryNode?.explicitMatterId);
+
+  if (isExplicitMatter) {
+    for (const candidate of nodesById.values()) {
+      if (candidate.explicitMatterId === resolvedMatterId) {
+        if (
+          !primaryNode ||
+          candidate.id === primaryNode.id ||
+          candidate.effectiveParentId === primaryNode.effectiveParentId
+        ) {
+          peerMap.set(candidate.id, candidate);
+        }
+      }
+    }
+    for (const execId of persisted?.executorIds ?? []) {
+      const candidate = nodesById.get(execId);
+      if (!candidate) continue;
+      if (
+        !primaryNode ||
+        candidate.id === primaryNode.id ||
+        candidate.effectiveParentId === primaryNode.effectiveParentId
+      ) {
+        peerMap.set(candidate.id, candidate);
+      }
+    }
+  }
+
+  const peers = [...peerMap.values()];
+  const seenDescendantIds = new Set<string>(peerMap.keys());
+  const descendants: Array<{ node: AgentNode; depth: number }> = [];
+  for (const peer of peers) {
+    for (const desc of collectDescendants(peer.id, childrenByParent)) {
+      if (seenDescendantIds.has(desc.node.id)) continue;
+      seenDescendantIds.add(desc.node.id);
+      descendants.push(desc);
+    }
+  }
+  return { effectiveMatterId: resolvedMatterId, peers, descendants };
 }
 
 // A Paseo API instance is scoped to one host. Never expose the raw host list to clients.
@@ -422,13 +648,17 @@ function hasPostCompletionWork(
   node: AgentNode,
   descendants: Array<{ node: AgentNode; depth: number }>,
   completedAtIso: string | null | undefined,
+  groupNodes?: readonly AgentNode[],
 ): boolean {
   const completedMs = parseIsoMs(completedAtIso);
+  const primaryNodes = groupNodes && groupNodes.length > 0 ? groupNodes : [node];
   const runningDescendants = descendants.filter(
     ({ node: sub }) => !sub.archived && isAgentRunning(sub.agent),
   );
-  const selfRunning = isAgentRunning(node.agent);
-  if (!selfRunning && runningDescendants.length === 0) {
+  const runningPrimaries = primaryNodes.filter(
+    (candidate) => !candidate.archived && isAgentRunning(candidate.agent),
+  );
+  if (runningPrimaries.length === 0 && runningDescendants.length === 0) {
     return false;
   }
 
@@ -437,8 +667,10 @@ function hasPostCompletionWork(
     return true;
   }
 
-  if (selfRunning && hasNodeActivityAfter(node, completedMs)) {
-    return true;
+  for (const primary of runningPrimaries) {
+    if (hasNodeActivityAfter(primary, completedMs)) {
+      return true;
+    }
   }
 
   for (const { node: sub } of runningDescendants) {
@@ -452,12 +684,30 @@ function hasPostCompletionWork(
 
 function deriveCardStatus(input: {
   node: AgentNode;
+  groupNodes?: readonly AgentNode[];
+  isPeerWorkerGroup?: boolean;
   descendants: Array<{ node: AgentNode; depth: number }>;
   persisted?: PersistedMatterRecord;
   attentions: MatterAttentionItem[];
   hasRunningDescendant: boolean;
 }): MatterCardStatus {
-  const { node, descendants, persisted, attentions, hasRunningDescendant } = input;
+  const { node, groupNodes, isPeerWorkerGroup, descendants, persisted, attentions, hasRunningDescendant } = input;
+  const primaryNodes = isPeerWorkerGroup && groupNodes && groupNodes.length > 0 ? groupNodes : [node];
+  const anyPrimaryRunning = primaryNodes.some(
+    (candidate) => !candidate.archived && isAgentRunning(candidate.agent),
+  );
+  const allPrimaryArchivedOrClosed = primaryNodes.every(
+    (candidate) => candidate.archived || candidate.agent.status === "closed",
+  );
+  const anyPrimaryWaitingOn = primaryNodes.some(
+    (candidate) => !candidate.archived && (candidate.agent.waitingOn ?? 0) > 0,
+  );
+  const anyPrimaryFinished = primaryNodes.some(
+    (candidate) =>
+      !candidate.archived &&
+      (candidate.agent.attentionReason === "finished" ||
+        candidate.runtime?.lastTurnOutcome === "completed"),
+  );
 
   const hasPermissionOrReportedAttention = attentions.some(
     (item) =>
@@ -483,7 +733,7 @@ function deriveCardStatus(input: {
         return "waiting_user";
       case "review":
         if (
-          isAgentRunning(node.agent) ||
+          anyPrimaryRunning ||
           hasRunningDescendant
         ) {
           return "working";
@@ -492,32 +742,38 @@ function deriveCardStatus(input: {
       case "done":
         // Only reopen a completed matter if a new turn or subagent started AFTER completedAt.
         // Clicking 「完结」 while the current closing turn is still finishing must stay "done".
-        if (hasPostCompletionWork(node, descendants, persisted.completedAt ?? persisted.updatedAt)) {
+        if (
+          hasPostCompletionWork(
+            node,
+            descendants,
+            persisted.completedAt ?? persisted.updatedAt,
+            primaryNodes,
+          )
+        ) {
           return "working";
         }
         return "done";
       case "working":
-        if (node.archived || node.agent.status === "closed") {
+        if (allPrimaryArchivedOrClosed && !hasRunningDescendant) {
           return "done";
         }
         return "working";
     }
   }
 
-  if (node.archived || node.agent.status === "closed") {
+  if (allPrimaryArchivedOrClosed && !hasRunningDescendant) {
     return "done";
   }
 
   if (
-    isAgentRunning(node.agent) ||
+    anyPrimaryRunning ||
     hasRunningDescendant ||
-    (node.agent.waitingOn ?? 0) > 0
+    anyPrimaryWaitingOn
   ) {
     return "working";
   }
 
-  if (persisted?.attentionAckAt || node.agent.attentionReason === "finished" ||
-      node.runtime?.lastTurnOutcome === "completed") {
+  if (persisted?.attentionAckAt || anyPrimaryFinished) {
     return "review";
   }
 
@@ -647,8 +903,8 @@ export function sortMatterCards(
     }
 
     sorted.sort((a, b) => {
-      const ia = orderIndex.get(a.agentId);
-      const ib = orderIndex.get(b.agentId);
+      const ia = orderIndex.get(a.matterId) ?? orderIndex.get(a.agentId);
+      const ib = orderIndex.get(b.matterId) ?? orderIndex.get(b.agentId);
       if (ia !== undefined && ib !== undefined) {
         return ia - ib;
       }
@@ -693,24 +949,193 @@ function resolveNodeArchiveState(
   return { paseoArchived, revivedFromNativeUnarchive, cardArchived };
 }
 
-function turnFields({ agent, runtime }: AgentNode) {
+function turnFields({ agent, runtime }: AgentNode, latestResult?: DeliveryResult | null) {
   // buildAgentTree has already excluded a saved runtime for a different active turn.
   // Keep the hook timestamp throughout the turn so settlement uses the same origin.
+  const turnStartedAt = runtime?.turnStartedAt ?? agent.activeTurn?.startedAt ?? null;
+  let turnEndedAt = agent.activeTurn ? null : runtime?.turnEndedAt ?? null;
+  const turnOutcome = agent.activeTurn ? null : runtime?.lastTurnOutcome ?? null;
+  if (!agent.activeTurn && !isAgentRunning(agent) && !turnOutcome) {
+    if (latestResult && latestResult.durationMs != null && latestResult.finishedAt) {
+      const resultEndMs = parseIsoMs(latestResult.finishedAt);
+      const startMs = parseIsoMs(turnStartedAt);
+      if (resultEndMs > 0 && (startMs === 0 || resultEndMs >= startMs)) {
+        return {
+          turnId: runtime?.turnId ?? null,
+          turnStartedAt:
+            turnStartedAt ?? new Date(resultEndMs - latestResult.durationMs).toISOString(),
+          turnEndedAt: latestResult.finishedAt,
+          turnOutcome: latestResult.outcome,
+          turnBatchId: runtime?.batchId ?? null,
+        };
+      }
+    }
+    if (runtime?.endedByCloseFallback) {
+      const startMs = parseIsoMs(turnStartedAt);
+      const activeAt =
+        runtime.lastActiveAt && runtime.lastActiveAt !== turnStartedAt
+          ? runtime.lastActiveAt
+          : null;
+      const activeMs = parseIsoMs(activeAt);
+      const attentionAt = nonEmptyString(agent.attentionTimestamp);
+      const attentionMs = parseIsoMs(attentionAt);
+      const endMs = parseIsoMs(turnEndedAt);
+      if (
+        turnEndedAt &&
+        endMs > 0 &&
+        (startMs === 0 || endMs >= startMs) &&
+        (!activeMs || endMs <= activeMs)
+      ) {
+        // Keep trusted pre-close endedAtHint; ignore later bumped agent.updatedAt
+      } else if (activeAt && activeMs > startMs) {
+        turnEndedAt = activeAt;
+      } else if (attentionAt && attentionMs >= startMs && (endMs === 0 || attentionMs <= endMs)) {
+        turnEndedAt = attentionAt;
+      } else {
+        turnEndedAt = null;
+      }
+    } else if (turnStartedAt && turnEndedAt) {
+      const startMs = parseIsoMs(turnStartedAt);
+      const endMs = parseIsoMs(turnEndedAt);
+      const activeAt =
+        runtime?.lastActiveAt && runtime.lastActiveAt !== turnStartedAt
+          ? runtime.lastActiveAt
+          : null;
+      const attentionAt = nonEmptyString(agent.attentionTimestamp);
+      const updatedAt = nonEmptyString(agent.updatedAt);
+      let clamped = false;
+      for (const candidate of [activeAt, attentionAt, updatedAt]) {
+        if (!candidate) continue;
+        const hintMs = parseIsoMs(candidate);
+        if (hintMs >= startMs && hintMs < endMs) {
+          turnEndedAt = candidate;
+          clamped = true;
+          break;
+        }
+      }
+      if (
+        !clamped &&
+        agent.status === "closed" &&
+        startMs > 0 &&
+        endMs - startMs >= 55 * 60_000
+      ) {
+        const updatedMs = parseIsoMs(updatedAt);
+        if (updatedMs >= endMs || !updatedAt) {
+          turnEndedAt = null;
+        }
+      }
+    }
+  }
   return {
     turnId: agent.activeTurn?.turnId ?? runtime?.turnId ?? null,
-    turnStartedAt: runtime?.turnStartedAt ?? agent.activeTurn?.startedAt ?? null,
-    turnEndedAt: agent.activeTurn ? null : runtime?.turnEndedAt ?? null,
-    turnOutcome: agent.activeTurn ? null : runtime?.lastTurnOutcome ?? null,
+    turnStartedAt,
+    turnEndedAt,
+    turnOutcome,
     turnBatchId: runtime?.batchId ?? null,
   };
 }
 
-export function buildAgentTree(agents: readonly PaseoAgent[], store: MatterBoardStore) {
+export interface BuildAgentTreeOptions {
+  readonly allAgents?: readonly PaseoAgent[];
+  readonly hostCache?: { getAgent?(id: string): PaseoAgent | undefined };
+}
+
+export function pickPrimaryMatterNode(
+  group: readonly AgentNode[],
+  persisted?: PersistedMatterRecord,
+): AgentNode {
+  if (group.length === 1) return group[0];
+  const sorted = [...group].sort((left, right) => {
+    const createdDiff = parseIsoMs(left.agent.createdAt) - parseIsoMs(right.agent.createdAt);
+    return createdDiff !== 0 ? createdDiff : left.id.localeCompare(right.id);
+  });
+  const unarchived = sorted.filter((candidate) => !candidate.archived);
+  const openUnarchived = unarchived.filter((candidate) => candidate.agent.status !== "closed");
+  const pool =
+    openUnarchived.length > 0
+      ? openUnarchived
+      : unarchived.length > 0
+        ? unarchived
+        : sorted;
+  if (persisted?.leadAgentId) {
+    const matchedLead = pool.find((candidate) => candidate.id === persisted.leadAgentId);
+    if (matchedLead && matchedLead.role?.toLowerCase() !== "worker") return matchedLead;
+  }
+  const taggedLead = pool.find((candidate) => candidate.role?.toLowerCase() === "lead");
+  if (taggedLead) return taggedLead;
+  if (persisted?.agentId) {
+    const matchedPrimary = pool.find((candidate) => candidate.id === persisted.agentId);
+    if (matchedPrimary) return matchedPrimary;
+  }
+  return pool[0];
+}
+
+export function resolveMatterGroupPeerMode(
+  groupNodes: readonly AgentNode[],
+  childrenByParent: ReadonlyMap<string, AgentNode[]>,
+  persisted?: PersistedMatterRecord,
+  nodesById?: ReadonlyMap<string, AgentNode>,
+): { readonly isPeerWorkerGroup: boolean; readonly resolvedLeadAgentId: string | null } {
+  const isMultiPeerGroup = groupNodes.length > 1;
+  if (!isMultiPeerGroup) {
+    const sole = groupNodes[0];
+    const soleRole = sole?.role?.toLowerCase();
+    const persistedLead =
+      persisted?.leadAgentId && persisted.leadAgentId === sole?.id && soleRole !== "worker"
+        ? persisted.leadAgentId
+        : null;
+    const resolvedLeadAgentId =
+      persistedLead ?? (soleRole === "worker" ? null : sole?.id ?? null);
+    return { isPeerWorkerGroup: false, resolvedLeadAgentId };
+  }
+
+  const allGroupWorkers = groupNodes.every((candidate) => candidate.role?.toLowerCase() === "worker");
+  const firstParentId = groupNodes[0]?.effectiveParentId ?? groupNodes[0]?.parentId ?? null;
+  const allSameParent =
+    Boolean(firstParentId) &&
+    groupNodes.every(
+      (candidate) => (candidate.effectiveParentId ?? candidate.parentId ?? null) === firstParentId,
+    );
+  const allGroupLeads = groupNodes.every((candidate) => candidate.role?.toLowerCase() === "lead");
+  const noneHasL2Children = groupNodes.every(
+    (candidate) => (childrenByParent.get(candidate.id)?.length ?? 0) === 0,
+  );
+  if (allGroupWorkers || (allSameParent && allGroupLeads && noneHasL2Children)) {
+    return { isPeerWorkerGroup: true, resolvedLeadAgentId: null };
+  }
+
+  const persistedLeadNode = persisted?.leadAgentId
+    ? groupNodes.find((candidate) => candidate.id === persisted.leadAgentId)
+    : undefined;
+  const taggedLeadNode = groupNodes.find((candidate) => candidate.role?.toLowerCase() === "lead");
+  const resolvedLeadAgentId =
+    persistedLeadNode && persistedLeadNode.role?.toLowerCase() !== "worker"
+      ? persistedLeadNode.id
+      : taggedLeadNode
+        ? taggedLeadNode.id
+        : persisted?.leadAgentId &&
+            nodesById?.has(persisted.leadAgentId) &&
+            nodesById.get(persisted.leadAgentId)?.role?.toLowerCase() !== "worker"
+          ? persisted.leadAgentId
+          : null;
+  return {
+    isPeerWorkerGroup: resolvedLeadAgentId === null,
+    resolvedLeadAgentId,
+  };
+}
+
+export function buildAgentTree(
+  agents: readonly PaseoAgent[],
+  store: MatterBoardStore,
+  options?: BuildAgentTreeOptions,
+) {
   // 1. Build base node map
   const nodesById = new Map<string, AgentNode>();
   for (const agent of agents) {
     const labels = agent.labels ?? {};
-    const persisted = store.getMatter(agent.id);
+    const labelMatterId = nonEmptyString(labels[MATTER_ID_LABEL]);
+    const explicitMatterId = labelMatterId ?? store.resolveMatterIdForAgent?.(agent.id) ?? null;
+    const persisted = (explicitMatterId ? store.getMatter(explicitMatterId) : undefined) ?? store.getMatter(agent.id);
     const parentId = extractParentId(agent);
     const parentLeadHintId = nonEmptyString(labels[MATTER_PARENT_LEAD_ID_LABEL]);
     const rootHintId = nonEmptyString(labels[MATTER_ROOT_AGENT_ID_LABEL]);
@@ -736,8 +1161,9 @@ export function buildAgentTree(agents: readonly PaseoAgent[], store: MatterBoard
       effectiveParentId: null,
       rootHintId,
       role,
+      explicitMatterId,
       labelTitle,
-      ...buildAgentTitle(agent, persisted),
+      ...buildAgentTitle(agent),
       lastActivityAt,
       archived: Boolean(agent.archivedAt),
       runtime,
@@ -773,6 +1199,20 @@ export function buildAgentTree(agents: readonly PaseoAgent[], store: MatterBoard
   }
 
   // 3. Build parent -> children adjacency list
+  let externalAgentsById: Map<string, PaseoAgent> | null = null;
+  if (options?.allAgents && options.allAgents.length > 0) {
+    externalAgentsById = new Map();
+    for (const candidate of options.allAgents) {
+      externalAgentsById.set(candidate.id, candidate);
+    }
+  }
+  const resolveKnownWorkspace = (agentId: string): string | null =>
+    nonEmptyString(nodesById.get(agentId)?.agent.workspaceId) ??
+    nonEmptyString(externalAgentsById?.get(agentId)?.workspaceId) ??
+    nonEmptyString(options?.hostCache?.getAgent?.(agentId)?.workspaceId) ??
+    nonEmptyString(store.getAgentSessionMeta?.(agentId)?.workspaceId) ??
+    nonEmptyString(store.getRuntime?.(agentId)?.workspaceId);
+
   const childrenByParent = new Map<string, AgentNode[]>();
   const topLevelNodes: AgentNode[] = [];
   for (const node of nodesById.values()) {
@@ -781,6 +1221,16 @@ export function buildAgentTree(agents: readonly PaseoAgent[], store: MatterBoard
       list.push(node);
       childrenByParent.set(node.effectiveParentId, list);
     } else {
+      const foreignParentHint =
+        node.parentId ??
+        (node.role?.toLowerCase() === "worker" ? node.parentLeadHintId : null) ??
+        (node.role?.toLowerCase() === "lead" ? node.rootHintId : null);
+      if (foreignParentHint && foreignParentHint !== node.id && !nodesById.has(foreignParentHint)) {
+        const parentWorkspaceId = resolveKnownWorkspace(foreignParentHint);
+        if (parentWorkspaceId && node.agent.workspaceId && parentWorkspaceId !== node.agent.workspaceId) {
+          continue;
+        }
+      }
       topLevelNodes.push(node);
     }
   }
@@ -794,15 +1244,43 @@ export function buildWorkspaceBoardSnapshot(input: {
   store: MatterBoardStore;
   focusedAgentId?: string | null;
   liveActivities?: ReadonlyMap<string, LiveActivity>;
+  allAgents?: readonly PaseoAgent[];
+  hostCache?: { getAgent?(id: string): PaseoAgent | undefined };
+  readOnly?: boolean;
 }): WorkspaceBoardSnapshot {
   const { workspaceId, agents, store, focusedAgentId } = input;
   const prefs = store.getWorkspacePrefs(workspaceId);
   const nowIso = new Date().toISOString();
+  if (!input.readOnly) {
+    store.reconcileObservedAgents?.(agents);
+  }
 
-  const { nodesById, childrenByParent, topLevelNodes: roots } = buildAgentTree(scopeBoardAgents(agents, workspaceId), store);
+  const { nodesById, childrenByParent, topLevelNodes: roots } = buildAgentTree(
+    scopeBoardAgents(agents, workspaceId),
+    store,
+    { allAgents: input.allAgents ?? agents, hostCache: input.hostCache },
+  );
   const topLevelNodes = roots.filter(node => node.agent.workspaceId === workspaceId);
   const eligibleRoots = new Set<string>();
-  const isArchived = (node: AgentNode) => resolveNodeArchiveState(node, store.getMatter(node.id)).cardArchived;
+  const nodesByExplicitMatter = new Map<string, AgentNode[]>();
+  for (const candidate of nodesById.values()) {
+    if (!candidate.explicitMatterId) continue;
+    const list = nodesByExplicitMatter.get(candidate.explicitMatterId) ?? [];
+    list.push(candidate);
+    nodesByExplicitMatter.set(candidate.explicitMatterId, list);
+  }
+  const isArchived = (node: AgentNode) => {
+    if (node.archived) return true;
+    const persisted = store.getMatter(node.id);
+    if (persisted?.archived !== true) return false;
+    if (node.explicitMatterId) {
+      const peers = nodesByExplicitMatter.get(node.explicitMatterId);
+      if (peers && peers.length > 1 && peers.some((peer) => peer.archived)) {
+        return false;
+      }
+    }
+    return resolveNodeArchiveState(node, persisted).cardArchived;
+  };
 
   // 4. Identify L0 root candidates
   const rootCandidateList: Array<RootCandidate & { _score: number }> = [];
@@ -922,13 +1400,119 @@ export function buildWorkspaceBoardSnapshot(input: {
 
   const effectiveRoot = effectiveRootAgentId ? nodesById.get(effectiveRootAgentId) : undefined;
 
-  // 6. Build MatterCards with recursive L2+ aggregation & upward attention bubbling
+  // 6. Group L1/top-level nodes by independent matterId and aggregate across waves
+  const matterGroups = new Map<string, AgentNode[]>();
+  for (const node of matterNodes) {
+    const key = node.explicitMatterId ?? node.id;
+    const group = matterGroups.get(key);
+    if (group) {
+      group.push(node);
+    } else {
+      matterGroups.set(key, [node]);
+    }
+  }
+
+  function normalizeExecutorRole(role: string | null): AgentExecution["role"] {
+    const lower = role?.toLowerCase();
+    if (lower === "root" || lower === "l0") return "root";
+    if (lower === "lead") return "lead";
+    if (lower === "worker") return "worker";
+    return "normal";
+  }
+
+  function buildExecutorRecord(
+    execNode: AgentNode,
+    matterId: string,
+    waveByAgent: ReadonlyMap<string, number>,
+    latestResultByAgent: ReadonlyMap<string, DeliveryResult>,
+  ): AgentExecution {
+    const pendingPerms = collectPendingPermissions(execNode, true);
+    const lastError =
+      (execNode.runtime?.lastTurnOutcome === "failed" ? nonEmptyString(execNode.runtime.lastError) : null) ??
+      nonEmptyString(execNode.agent.lastError);
+    const liveStatus =
+      execNode.runtime?.lastTurnOutcome === "failed" ? "error" : runtimeStatus(execNode.agent);
+    const fields = turnFields(execNode, latestResultByAgent.get(execNode.id));
+    const executionState = deriveSubagentExecutionState({
+      status: liveStatus,
+      pendingPermissionCount: pendingPerms.length,
+      archived: execNode.archived,
+      turnOutcome: fields.turnOutcome,
+      lastError,
+    });
+    const startMs = parseIsoMs(fields.turnStartedAt);
+    const endMs = parseIsoMs(fields.turnEndedAt);
+    const durationMs =
+      startMs > 0 && endMs >= startMs ? Math.round(endMs - startMs) : null;
+    const currentTurn =
+      fields.turnId || fields.turnStartedAt || fields.turnEndedAt || fields.turnOutcome
+        ? {
+            turnId: fields.turnId ?? null,
+            agentId: execNode.id,
+            matterId,
+            batchId: fields.turnBatchId ?? null,
+            startedAt: fields.turnStartedAt ?? null,
+            endedAt: fields.turnEndedAt ?? null,
+            outcome: fields.turnOutcome ?? null,
+            durationMs,
+          }
+        : null;
+    const attentionKind =
+      pendingPerms.length > 0
+        ? "approval"
+        : !execNode.archived && execNode.agent.attentionReason === "finished"
+          ? "unread"
+          : "none";
+    const waveIndex = waveByAgent.get(execNode.id);
+    return {
+      agentId: execNode.id,
+      matterId,
+      workspaceId: execNode.agent.workspaceId ?? null,
+      parentAgentId: execNode.effectiveParentId,
+      role: normalizeExecutorRole(execNode.role),
+      title: execNode.title,
+      ...(execNode.titleMessage ? { titleMessage: execNode.titleMessage } : {}),
+      provider: execNode.agent.provider,
+      model: execNode.agent.model ?? null,
+      modeId: execNode.agent.currentModeId ?? null,
+      executionState,
+      runtimeStatus: liveStatus,
+      attentionKind,
+      pendingPermissionCount: pendingPerms.length,
+      lastError,
+      archived: execNode.archived,
+      currentTurn,
+      ...(waveIndex !== undefined ? { waveIndex } : {}),
+    };
+  }
+
   const matters: MatterCard[] = [];
 
-  for (const node of matterNodes) {
-    const persisted = store.getMatter(node.id);
+  for (const [matterId, groupNodes] of matterGroups) {
+    const persisted = store.getMatter(matterId) ?? store.getMatter(groupNodes[0].id);
+    const node = pickPrimaryMatterNode(groupNodes, persisted);
     const ackAt = persisted?.attentionAckAt ?? null;
-    const descendants = collectDescendants(node.id, childrenByParent);
+    const isMultiPeerGroup = groupNodes.length > 1;
+    const { isPeerWorkerGroup, resolvedLeadAgentId } = resolveMatterGroupPeerMode(
+      groupNodes,
+      childrenByParent,
+      persisted,
+      nodesById,
+    );
+    const seenMemberIds = new Set<string>([node.id]);
+    const descendants: Array<{ node: AgentNode; depth: number }> = [];
+    for (const rootNode of groupNodes) {
+      if (rootNode.id !== node.id && !seenMemberIds.has(rootNode.id)) {
+        seenMemberIds.add(rootNode.id);
+        descendants.push({ node: rootNode, depth: 1 });
+      }
+      const depthOffset = rootNode.id === node.id ? 0 : 1;
+      for (const desc of collectDescendants(rootNode.id, childrenByParent)) {
+        if (seenMemberIds.has(desc.node.id)) continue;
+        seenMemberIds.add(desc.node.id);
+        descendants.push({ node: desc.node, depth: desc.depth + depthOffset });
+      }
+    }
 
     // Resolve archive state (Wave 6 Paseo native archive linkage):
     // 1) If the underlying Paseo agent is natively archived (`node.archived === true`), the card MUST
@@ -939,10 +1523,26 @@ export function buildWorkspaceBoardSnapshot(input: {
     //    unarchive immediately restores visibility & attentions.
     // 3) Legacy board-only archived records (`persisted.archived === true` while `!node.archived`) remain
     //    archived for backward compatibility and are tagged with `paseoArchived: false`.
-    const { paseoArchived, cardArchived } = resolveNodeArchiveState(node, persisted);
+    const primaryArchive = resolveNodeArchiveState(node, persisted);
+    const allGroupArchived = groupNodes.every((candidate) => candidate.archived);
+    const someGroupArchived = groupNodes.some((candidate) => candidate.archived);
+    const anyGroupActive = groupNodes.some(
+      (candidate) => !candidate.archived && (isAgentRunning(candidate.agent) || parseIsoMs(candidate.lastActivityAt) > parseIsoMs(persisted?.archivedAt)),
+    );
+    const paseoArchived = isMultiPeerGroup ? allGroupArchived : primaryArchive.paseoArchived;
+    const cardArchived = isMultiPeerGroup
+      ? allGroupArchived || (!someGroupArchived && persisted?.archived === true && !anyGroupActive)
+      : primaryArchive.cardArchived;
     let cardArchivedAt: string | null = null;
     if (paseoArchived) {
+      const latestPeerArchivedAt = isMultiPeerGroup
+        ? groupNodes
+            .map((candidate) => nonEmptyString(candidate.agent.archivedAt))
+            .filter((value): value is string => Boolean(value))
+            .sort((left, right) => parseIsoMs(right) - parseIsoMs(left))[0] ?? null
+        : null;
       cardArchivedAt =
+        latestPeerArchivedAt ??
         nonEmptyString(node.agent.archivedAt) ??
         nonEmptyString(persisted?.archivedAt) ??
         nonEmptyString(persisted?.completedAt) ??
@@ -961,7 +1561,7 @@ export function buildWorkspaceBoardSnapshot(input: {
     const attentions: MatterAttentionItem[] = [];
 
     // 6a. Own pending permissions (never suppressed by ack)
-    attentions.push(...collectPendingPermissions(node, false));
+    attentions.push(...collectPendingPermissions(node, isPeerWorkerGroup));
 
     // 6b. Descendant L2+ pending permissions bubble up!
     for (const { node: sub } of descendants) {
@@ -993,7 +1593,7 @@ export function buildWorkspaceBoardSnapshot(input: {
     }
 
     // 6d. Own error
-    const ownError = collectNodeError(node, false, ackAt);
+    const ownError = collectNodeError(node, isPeerWorkerGroup, ackAt);
     if (ownError) attentions.push(ownError);
 
     // 6e. Descendant L2+ errors bubble up!
@@ -1032,6 +1632,8 @@ export function buildWorkspaceBoardSnapshot(input: {
       ? "done"
       : deriveCardStatus({
           node,
+          groupNodes,
+          isPeerWorkerGroup,
           descendants,
           persisted,
           attentions,
@@ -1063,9 +1665,9 @@ export function buildWorkspaceBoardSnapshot(input: {
         : node.agent.createdAt;
 
     const cardWorkspace = node.agent.workspaceId ?? workspaceId;
-    const observedTiming = cardWorkspace !== workspaceId
+    const observedTiming = input.readOnly || cardWorkspace !== workspaceId
       ? { statusChangedAt: persisted?.statusChangedAt ?? initialChangedAt, completedAt: fallbackCompletedAt }
-      : store.syncObservedCardStatus(node.id, workspaceId, cardStatus, initialChangedAt, fallbackCompletedAt);
+      : store.syncObservedCardStatus(matterId, workspaceId, cardStatus, initialChangedAt, fallbackCompletedAt, node.id);
     const statusChangedAt = observedTiming.statusChangedAt;
     const completedAt = cardArchived
       ? nonEmptyString(persisted?.completedAt) ??
@@ -1076,7 +1678,20 @@ export function buildWorkspaceBoardSnapshot(input: {
         ? observedTiming.completedAt
         : null;
 
-    const members = descendants
+    const allMatterAgentIds = new Set<string>([node.id, ...descendants.map(({ node: sub }) => sub.id)]);
+    const matterResults = store.getResultsForMatter?.(matterId, allMatterAgentIds) ?? [];
+    const latestResultByAgent = new Map<string, DeliveryResult>();
+    for (const result of matterResults) {
+      const prev = latestResultByAgent.get(result.agentId);
+      if (!prev || parseIsoMs(result.finishedAt) >= parseIsoMs(prev.finishedAt)) {
+        latestResultByAgent.set(result.agentId, result);
+      }
+    }
+
+    const memberEntries = isPeerWorkerGroup
+      ? [{ node, depth: 1 }, ...descendants]
+      : descendants;
+    const members = memberEntries
       .map(({ node: sub, depth }) => {
         const subPerms = collectPendingPermissions(sub, true);
         const subErr =
@@ -1100,7 +1715,7 @@ export function buildWorkspaceBoardSnapshot(input: {
             provider: sub.agent.provider,
             model: sub.agent.model ?? null,
             modeId: sub.agent.currentModeId ?? null,
-            ...turnFields(sub),
+            ...turnFields(sub, latestResultByAgent.get(sub.id)),
           } satisfies MatterSubagentItem,
         };
       })
@@ -1136,8 +1751,102 @@ export function buildWorkspaceBoardSnapshot(input: {
       .sort((a, b) => parseIsoMs(b?.turnStartedAt ?? b?.turnEndedAt) -
         parseIsoMs(a?.turnStartedAt ?? a?.turnEndedAt))[0]?.batchId;
     const errorIds = new Set(attentions.filter(a => a.source === "subagent_error").map(a => a.agentId));
-    const batchMembers = members.filter((item) => activeIds.has(item.agentId) || errorIds.has(item.agentId) ||
-      (latestBatch && nodesById.get(item.agentId)?.runtime?.batchId === latestBatch));
+    const unarchivedMembers = members.filter((item) => !item.archived);
+    const batchMembers = isMultiPeerGroup
+      ? (unarchivedMembers.length > 0 ? unarchivedMembers : members)
+      : members.filter((item) => activeIds.has(item.agentId) || errorIds.has(item.agentId) ||
+          (latestBatch && nodesById.get(item.agentId)?.runtime?.batchId === latestBatch));
+
+    const persistedBatches = store.getBatchesForMatter?.(matterId, allMatterAgentIds) ?? [];
+    const batchesById = new Map<string, ExecutionBatch>(
+      persistedBatches.map((batch) => {
+        if (batch.status !== "running") return [batch.batchId, batch];
+        const batchNodes = batch.agentIds
+          .map((memberId) => nodesById.get(memberId))
+          .filter((candidate): candidate is AgentNode => Boolean(candidate));
+        if (batchNodes.length === 0) return [batch.batchId, batch];
+        const anyRunning = batchNodes.some((candidate) => !candidate.archived && isAgentRunning(candidate.agent));
+        if (anyRunning) return [batch.batchId, batch];
+        const reconciledEnds = batchNodes
+          .map((candidate) => turnFields(candidate, latestResultByAgent.get(candidate.id)).turnEndedAt)
+          .filter((value): value is string => Boolean(value));
+        const failedCount = batchNodes.filter(
+          (candidate) => candidate.runtime?.lastTurnOutcome === "failed" || runtimeStatus(candidate.agent) === "error",
+        ).length;
+        const canceledCount = batchNodes.filter(
+          (candidate) => candidate.runtime?.lastTurnOutcome === "canceled",
+        ).length;
+        const completedCount = Math.max(0, batchNodes.length - failedCount - canceledCount);
+        return [
+          batch.batchId,
+          {
+            ...batch,
+            status: "settled",
+            endedAt: batch.endedAt ?? reconciledEnds.sort((a, b) => parseIsoMs(b) - parseIsoMs(a))[0] ?? null,
+            completedCount: Math.max(batch.completedCount, completedCount),
+            failedCount: Math.max(batch.failedCount, failedCount),
+            canceledCount: Math.max(batch.canceledCount, canceledCount),
+          },
+        ];
+      }),
+    );
+    const liveBatchMembers = new Map<string, AgentNode[]>();
+    for (const candidate of [node, ...descendants.map(({ node: sub }) => sub)]) {
+      const batchId = candidate.runtime?.batchId;
+      if (!batchId || batchesById.has(batchId)) continue;
+      const list = liveBatchMembers.get(batchId) ?? [];
+      list.push(candidate);
+      liveBatchMembers.set(batchId, list);
+    }
+    for (const [batchId, batchNodes] of liveBatchMembers) {
+      const starts = batchNodes.map((candidate) => candidate.runtime?.turnStartedAt).filter((value): value is string => Boolean(value));
+      const ends = batchNodes.map((candidate) => candidate.runtime?.turnEndedAt).filter((value): value is string => Boolean(value));
+      const anyRunning = batchNodes.some((candidate) => !candidate.archived && isAgentRunning(candidate.agent));
+      batchesById.set(batchId, {
+        batchId,
+        matterId,
+        parentAgentId: batchNodes[0].effectiveParentId ?? node.id,
+        waveIndex: batchesById.size + 1,
+        agentIds: batchNodes.map((candidate) => candidate.id),
+        status: anyRunning ? "running" : "settled",
+        startedAt: starts.sort((a, b) => parseIsoMs(a) - parseIsoMs(b))[0] ?? null,
+        endedAt: !anyRunning && ends.length === batchNodes.length ? ends.sort((a, b) => parseIsoMs(b) - parseIsoMs(a))[0] ?? null : null,
+        wallDurationMs: null,
+        completedCount: batchNodes.filter((candidate) => candidate.runtime?.lastTurnOutcome === "completed").length,
+        failedCount: batchNodes.filter((candidate) => candidate.runtime?.lastTurnOutcome === "failed").length,
+        canceledCount: batchNodes.filter((candidate) => candidate.runtime?.lastTurnOutcome === "canceled").length,
+      });
+    }
+    const matterBatches: ExecutionBatch[] = [...batchesById.values()]
+      .sort((left, right) => {
+        const timeLeft = parseIsoMs(left.startedAt ?? left.endedAt);
+        const timeRight = parseIsoMs(right.startedAt ?? right.endedAt);
+        if (timeLeft !== timeRight) return timeLeft - timeRight;
+        return left.batchId.localeCompare(right.batchId);
+      })
+      .map((batch, index) => ({ ...batch, waveIndex: index + 1 }));
+
+    const waveByAgent = new Map<string, number>();
+    for (const batch of matterBatches) {
+      for (const memberId of batch.agentIds) {
+        waveByAgent.set(memberId, batch.waveIndex);
+      }
+    }
+
+    const executorNodes =
+      !isMultiPeerGroup && descendants.length > 0 && node.role?.toLowerCase() !== "worker"
+        ? descendants.map(({ node: sub }) => sub)
+        : [node, ...descendants.map(({ node: sub }) => sub)];
+    const executors = executorNodes.map((execNode) =>
+      buildExecutorRecord(execNode, matterId, waveByAgent, latestResultByAgent),
+    );
+    const acceptance = buildMatterAcceptanceSummary({
+      executors,
+      batches: matterBatches,
+      results: matterResults,
+      hasBlockingAttention: cardStatus === "waiting_user" || cardStatus === "error",
+      archived: cardArchived,
+    });
 
     const primaryAttention = attentions[0] ?? null;
     const priorAutoSummary = persisted?.autoSummary && node.agent.activeTurn && !node.runtime;
@@ -1146,23 +1855,69 @@ export function buildWorkspaceBoardSnapshot(input: {
       : priorAutoSummary ? null : nonEmptyString(persisted?.summary);
     const summary = reportedSummary
       ? { text: reportedSummary }
-      : input.liveActivities?.get(node.id) ?? defaultSummaryForCard(node, cardStatus, attentions, cardArchived);
+      : input.liveActivities?.get(node.id) ??
+        (isPeerWorkerGroup
+          ? groupNodes.map((candidate) => input.liveActivities?.get(candidate.id)).find(Boolean)
+          : undefined) ?? defaultSummaryForCard(node, cardStatus, attentions, cardArchived);
+    const sharedLabelTitle =
+      nonEmptyString(node.labelTitle) ??
+      groupNodes.map((candidate) => nonEmptyString(candidate.labelTitle)).find(Boolean) ??
+      null;
+    const cardTitle = nonEmptyString(persisted?.title) ?? sharedLabelTitle ?? node.title;
+    const cardTitleMessage =
+      nonEmptyString(persisted?.title) || sharedLabelTitle ? undefined : node.titleMessage;
+    const hasLiveError =
+      groupNodes.some((candidate) => !candidate.archived && runtimeStatus(candidate.agent) === "error") ||
+      descendants.some(({ node: sub }) => !sub.archived && runtimeStatus(sub.agent) === "error");
+    const hasUnread =
+      !cardArchived &&
+      cardStatus === "done" &&
+      [...groupNodes, ...descendants.map(({ node: sub }) => sub)].some(
+        (candidate) => !candidate.archived && candidate.agent.attentionReason === "finished",
+      );
+    const ownTurn = turnFields(node, latestResultByAgent.get(node.id));
+    const visibleAttentions = cardArchived ? [] : attentions;
+    const needsUserFlag = cardArchived ? false : cardStatus === "waiting_user" || cardStatus === "error";
+    const attentionKind = deriveMatterAttentionKind({
+      status: cardStatus,
+      archived: cardArchived,
+      needsUser: needsUserFlag,
+      reportedStatus: persisted?.reportedStatus ?? null,
+      attentions: visibleAttentions,
+      hasUnread,
+    });
+    const executionState = deriveMatterExecutionState({
+      status: cardStatus,
+      archived: cardArchived,
+      needsUser: needsUserFlag,
+      reportedStatus: persisted?.reportedStatus ?? null,
+      agentStatus: runtimeStatus(node.agent),
+      hasRunningDescendant,
+      hasLiveError,
+      hasUnread,
+      turnOutcome: ownTurn.turnOutcome,
+      attentions: visibleAttentions,
+    });
 
     matters.push({
-      matterId: node.id,
+      matterId,
       agentId: node.id,
+      leadAgentId: resolvedLeadAgentId,
+      ...(isPeerWorkerGroup ? { isPeerWorkerGroup: true } : {}),
       parentAgentId: node.effectiveParentId,
       rootAgentId: effectiveRootAgentId ?? node.rootHintId,
       workspaceId: cardWorkspace,
-      title: node.title,
-      titleMessage: node.titleMessage,
+      title: cardTitle,
+      titleMessage: cardTitleMessage,
       status: cardStatus,
+      attentionKind,
+      executionState,
       reportedStatus: persisted?.reportedStatus ?? null,
       stage: nonEmptyString(persisted?.stage),
       summary: summary.text,
       summaryMessage: summary.message,
       progress: persisted?.progress ?? null,
-      needsUser: cardArchived ? false : cardStatus === "waiting_user" || cardStatus === "error",
+      needsUser: needsUserFlag,
       needsUserReason: cardArchived
         ? null
         : primaryAttention?.summary ?? nonEmptyString(persisted?.needsUserReason),
@@ -1171,11 +1926,16 @@ export function buildWorkspaceBoardSnapshot(input: {
         ? null
         : primaryAttention?.recommendation ?? nonEmptyString(persisted?.recommendation),
       recommendationMessage: cardArchived ? undefined : primaryAttention?.recommendationMessage,
-      attentions: cardArchived ? [] : attentions,
+      attentions: visibleAttentions,
       lastActivityAt,
       lastTurnStartedAt: node.agent.activeTurn?.startedAt ?? node.runtime?.turnStartedAt ?? null,
-      ...turnFields(node),
+      ...ownTurn,
       batchMembers,
+      executorIds: executors.map((executor) => executor.agentId),
+      executors,
+      batches: matterBatches,
+      results: matterResults,
+      acceptance,
       createdAt: node.agent.createdAt,
       statusChangedAt,
       completedAt,
@@ -1184,8 +1944,8 @@ export function buildWorkspaceBoardSnapshot(input: {
       archived: cardArchived,
       paseoArchived,
       hidden: persisted?.hidden === true,
-      hasLiveError: runtimeStatus(node.agent) === "error" ||
-        descendants.some(({ node: sub }) => !sub.archived && runtimeStatus(sub.agent) === "error"),
+      hasLiveError,
+      hasUnread,
       hasRunningDescendant,
       subagents,
     });
@@ -1193,63 +1953,8 @@ export function buildWorkspaceBoardSnapshot(input: {
 
   const sortedMatters = sortMatterCards(matters, prefs.sortMode, prefs.manualOrder);
 
-  // 7. Compute summary counts
-  let waitingUserCount = 0;
-  let errorCount = 0;
-  let workingCount = 0;
-  let reviewCount = 0;
-  let doneCount = 0;
-  let archivedCount = 0;
-  let hiddenDoneCount = 0;
-  let visibleCount = 0;
-
-  for (const card of sortedMatters) {
-    if (card.archived) {
-      archivedCount += 1;
-      continue;
-    }
-
-    const isHiddenCard = card.hidden || (prefs.hideDone && card.status === "done");
-    if (card.status === "done" && isHiddenCard) {
-      hiddenDoneCount += 1;
-    }
-    if (card.hidden && card.status !== "done") {
-      hiddenDoneCount += 1;
-    }
-    if (!isHiddenCard) {
-      visibleCount += 1;
-      switch (card.status) {
-        case "waiting_user":
-          waitingUserCount += 1;
-          break;
-        case "error":
-          errorCount += 1;
-          break;
-        case "working":
-          workingCount += 1;
-          break;
-        case "review":
-          reviewCount += 1;
-          break;
-        case "done":
-          doneCount += 1;
-          break;
-      }
-    }
-  }
-
-  const summary: BoardSummary = {
-    totalCount: sortedMatters.length,
-    visibleCount,
-    waitingUserCount,
-    errorCount,
-    workingCount,
-    reviewCount,
-    doneCount,
-    archivedCount,
-    hiddenDoneCount,
-    attentionCount: waitingUserCount + errorCount,
-  };
+  // 7. Compute unified summary counts via shared/matter-state.ts
+  const summary: BoardSummary = summarizeBoardMatters(sortedMatters, prefs.hideDone);
 
   return {
     workspaceId,

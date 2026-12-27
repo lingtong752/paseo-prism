@@ -223,6 +223,13 @@ export const companionIcons = {
       `<path ${S} d="M3.75 10.5H3.5A1.25 1.25 0 0 1 2.25 9.25v-5.75A1.25 1.25 0 0 1 3.5 2.25h5.75A1.25 1.25 0 0 1 10.5 3.5v.25"/>`,
   ),
 
+  /** Download / export file */
+  download: svgIcon(
+    `<path ${S} d="M8 2.5v7.25"/>` +
+      `<path ${S} d="m5.25 7.25 2.75 2.75 2.75-2.75"/>` +
+      `<path ${S} d="M2.5 11.75v1a1.25 1.25 0 0 0 1.25 1.25h8.5a1.25 1.25 0 0 0 1.25-1.25v-1"/>`,
+  ),
+
   /** Switch view arrows */
   switchView: svgIcon(
     `<path ${S} d="M3 5.25h10M10.5 2.75 13 5.25l-2.5 2.5"/>` +

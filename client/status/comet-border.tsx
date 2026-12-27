@@ -11,6 +11,7 @@ import {
   type ViewStyle,
 } from "react-native";
 import type { Theme } from "../ui-kit";
+import { subscribePrefersReducedMotion } from "../host-compat/env";
 import {
   blendOverSurface,
   buildNativeTrailTracks,
@@ -22,11 +23,17 @@ import {
 } from "./comet-math";
 import type { RunningEffectMode } from "./display-prefs";
 import type { LiveStatusKey } from "./model";
-import { acquireWebCometVisibilityPause, attachWebOverlay, COMET_PAUSED_ATTR } from "./web-motion";
+import {
+  COMET_PAUSED_ATTR,
+  createCometSvgNode,
+  mountWebCometOverlay,
+  resolveWebDocument,
+} from "./web-motion";
 import { createWebStyleOwner } from "./web-style-owner";
 
 const COMET_STYLE_ID = "paseo-companion-comet-keyframes";
 const COMET_SVG_ATTR = "data-paseo-comet-overlay";
+const COMET_OFFSCREEN_ATTR = "data-paseo-comet-offscreen";
 
 
 interface CometLayerSpec {
@@ -283,7 +290,7 @@ export function statusSurfaceColors(
       };
     }
     default: {
-      // Clean symmetric elevated focus (zero gray disabled look, zero left bar, zero padding jitter):
+      // Clean elevated focus paired with the 2.5px left selectedBar accent (zero gray disabled look, zero padding jitter):
       // Selected idle card lifts into pure white (light) / elevated slate (dark) with a crisp soft indigo focus border.
       const bg = selected
         ? dark
@@ -330,12 +337,15 @@ const COMET_KEYFRAMES_CSS = [
   "@keyframes paseoCompanionBreatheDark { 0%, 100% { border-color: rgba(96, 165, 250, 0.22); } 50% { border-color: rgba(125, 211, 252, 0.78); } }",
   `[${COMET_SVG_ATTR}] .pc-comet-seg { fill: none; stroke-linecap: round; animation: paseoCompanionComet var(--pc-dur, 2.8s) linear infinite; }`,
   `html[${COMET_PAUSED_ATTR}="true"] [${COMET_SVG_ATTR}] .pc-comet-seg { animation-play-state: paused !important; }`,
+  `[${COMET_OFFSCREEN_ATTR}="true"] [${COMET_SVG_ATTR}] .pc-comet-seg { animation-play-state: paused !important; }`,
   // Older hosts in the same window still render bloom rectangles.
   `[${COMET_SVG_ATTR}] .pc-comet-bloom { fill: none; stroke-linecap: round; animation: paseoCompanionComet var(--pc-dur, 2.8s) linear infinite; }`,
   `html[${COMET_PAUSED_ATTR}="true"] [${COMET_SVG_ATTR}] .pc-comet-bloom { animation-play-state: paused !important; }`,
+  `[${COMET_OFFSCREEN_ATTR}="true"] [${COMET_SVG_ATTR}] .pc-comet-bloom { animation-play-state: paused !important; }`,
   `[data-pc-breathe] { animation: paseoCompanionBreathe 2.1s ease-in-out infinite; }`,
   `[data-pc-breathe="dark"] { animation-name: paseoCompanionBreatheDark; }`,
   `html[${COMET_PAUSED_ATTR}="true"] [data-pc-breathe] { animation-play-state: paused !important; }`,
+  `[${COMET_OFFSCREEN_ATTR}="true"] [data-pc-breathe] { animation-play-state: paused !important; }`,
   `@media (prefers-reduced-motion: reduce) {
     [${COMET_SVG_ATTR}] .pc-comet-seg, [${COMET_SVG_ATTR}] .pc-comet-bloom { animation: none !important; display: none; }
     [${COMET_SVG_ATTR}] > rect:first-child { stroke: #3b82f6; stroke-opacity: 0.65; }
@@ -345,8 +355,8 @@ const COMET_KEYFRAMES_CSS = [
 
 const cometStyles = createWebStyleOwner(COMET_STYLE_ID, COMET_KEYFRAMES_CSS);
 
-export function ensureCometKeyframesOnWeb(doc: Document = globalThis.document): boolean {
-  return cometStyles.ensure(doc);
+export function ensureCometKeyframesOnWeb(doc?: Document): boolean {
+  return cometStyles.ensure(resolveWebDocument(doc, globalThis));
 }
 
 export const cleanupCometStylesOnWeb = cometStyles.cleanup;
@@ -366,103 +376,28 @@ export function buildCometSvgElement(
   doc: any,
   options: { rx: number; lenPct: number; durSec: number; dark: boolean; subtle?: boolean; insetPx?: number },
 ) {
-  const NS = "http://www.w3.org/2000/svg";
-  const effectiveDur = options.subtle ? +(options.durSec * 1.45).toFixed(2) : options.durSec;
-  const opacityScale = options.subtle ? 0.62 : 1;
-  const inset = options.insetPx ?? -0.75;
-  const radius = String(centerlineRadius(options.rx, inset));
-  const span = inset === 0 ? "100%" : `calc(100% ${inset < 0 ? "+" : "-"} ${2 * Math.abs(inset)}px)`;
-  const primaryLen = Math.max(30, Math.min(40, Math.round(options.lenPct * 0.70)));
-  const echoLen = Math.max(22, Math.round(primaryLen * 0.72));
-
-  const svg = doc.createElementNS(NS, "svg");
-  svg.setAttribute(COMET_SVG_ATTR, options.subtle ? "subtle" : "1");
-  svg.setAttribute("aria-hidden", "true");
-  svg.style.position = "absolute";
-  svg.style.inset = `${inset}px`;
-  svg.style.width = span;
-  svg.style.height = span;
-  svg.style.pointerEvents = "none";
-  svg.style.overflow = "visible";
-  svg.style.setProperty("--pc-dur", `${effectiveDur}s`);
-
-  const track = doc.createElementNS(NS, "rect");
-  track.setAttribute("x", "0");
-  track.setAttribute("y", "0");
-  track.setAttribute("width", "100%");
-  track.setAttribute("height", "100%");
-  track.setAttribute("rx", radius);
-  track.setAttribute("ry", radius);
-  track.setAttribute("fill", "none");
-  track.setAttribute("stroke", options.dark ? "rgba(125, 211, 252, 0.11)" : "rgba(99, 102, 241, 0.10)");
-  track.setAttribute("stroke-width", "0.85");
-  svg.appendChild(track);
-
-  const appendSilkArc = (
-    layers: readonly CometLayerSpec[],
-    arcLen: number,
-    phaseOffsetPct: number,
-    arcOpacityMul: number,
-  ) => {
-    for (const layer of layers) {
-      const segLen = +(arcLen * layer.ratio).toFixed(2);
-      const gap = +(100 - segLen).toFixed(2);
-      const leadShift = arcLen - segLen + phaseOffsetPct;
-      const delaySec = -((leadShift / 100) * effectiveDur);
-
-      const rect = doc.createElementNS(NS, "rect");
-      rect.setAttribute("class", "pc-comet-seg");
-      rect.setAttribute("fill", "none");
-      rect.setAttribute("stroke-linecap", "round");
-      rect.setAttribute("x", "0");
-      rect.setAttribute("y", "0");
-      rect.setAttribute("width", "100%");
-      rect.setAttribute("height", "100%");
-      rect.setAttribute("rx", radius);
-      rect.setAttribute("ry", radius);
-      rect.setAttribute("pathLength", "100");
-      rect.setAttribute("stroke", options.dark ? layer.darkColor : layer.lightColor);
-      rect.setAttribute(
-        "stroke-opacity",
-        String(+(layer.opacity * arcOpacityMul * opacityScale).toFixed(3)),
-      );
-      rect.setAttribute("stroke-width", String(layer.width));
-      rect.setAttribute("stroke-dasharray", `${segLen} ${gap}`);
-      rect.style.animationDelay = `${delaySec.toFixed(5)}s`;
-      svg.appendChild(rect);
-    }
-  };
-
-  // Primary 0° Aurora Hairline arc (36%)
-  appendSilkArc(COMET_LAYERS, primaryLen, 0, 1);
-  // Counter-orbiting 180° Aurora-Indigo echo arc (26%)
-  appendSilkArc(DUAL_ECHO_LAYERS, echoLen, 50 + primaryLen - echoLen, 0.72);
-
-  return svg;
+  return createCometSvgNode(doc, options, COMET_LAYERS, DUAL_ECHO_LAYERS);
 }
 
-// Share a single native preference subscription. Stay still until the first read.
+// Share a single native preference subscription via host-compat/env. Stay still until the first read.
 const motionListeners = new Set<() => void>();
 let reduceMotion = true;
 let stopMotion: (() => void) | undefined;
 function subscribeMotion(listener: () => void) {
   motionListeners.add(listener);
   if (!stopMotion) {
-    let stale = false;
-    const update = (value: boolean) => {
-      reduceMotion = value;
-      for (const notify of motionListeners) notify();
-    };
-    const subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", (value) => {
-      stale = true;
-      update(value);
-    });
-    void AccessibilityInfo.isReduceMotionEnabled().then((value) => {
-      if (!stale) update(value);
-    }).catch(() => {});
+    const unsubscribe = subscribePrefersReducedMotion(
+      (value) => {
+        reduceMotion = value;
+        for (const notify of motionListeners) notify();
+      },
+      {
+        platform: Platform.OS,
+        accessibilityInfo: AccessibilityInfo,
+      },
+    );
     stopMotion = () => {
-      stale = true;
-      subscription.remove();
+      unsubscribe();
       reduceMotion = true;
       stopMotion = undefined;
     };
@@ -790,28 +725,18 @@ export function RunningCometOverlay({
 
   useEffect(() => {
     if (!active || !useWebComet) return;
-    const doc = globalThis.document;
-    const host = doc?.getElementById(anchorId)?.parentElement;
-    if (!host || !ensureCometKeyframesOnWeb(doc)) return;
-    let overlay: Element;
-    if (effectMode === "breathe") {
-      const ring = doc.createElement("div");
-      ring.setAttribute("aria-hidden", "true");
-      ring.setAttribute("data-pc-breathe", dark ? "dark" : "light");
-      Object.assign(ring.style, {
-        position: "absolute", inset: `${insetPx}px`, pointerEvents: "none",
-        borderRadius: `${rx}px`, border: `1.5px solid ${dark ? "#60a5fa" : "#2563eb"}`,
-      });
-      overlay = ring;
-    } else {
-      overlay = buildCometSvgElement(doc, { rx, lenPct, durSec, dark, subtle: effectMode === "subtle", insetPx });
-    }
-    const detach = attachWebOverlay(host, overlay);
-    const release = acquireWebCometVisibilityPause(doc);
-    return () => {
-      detach();
-      release();
-    };
+    return mountWebCometOverlay({
+      anchorId,
+      effectMode,
+      dark,
+      rx,
+      lenPct,
+      durSec,
+      insetPx,
+      ensureStyles: ensureCometKeyframesOnWeb,
+      buildSvg: buildCometSvgElement,
+      scope: globalThis,
+    });
   }, [active, anchorId, dark, durSec, effectMode, insetPx, lenPct, rx, useWebComet]);
 
   if (!active) return null;

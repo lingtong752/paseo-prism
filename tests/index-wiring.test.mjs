@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { z } from "zod";
@@ -59,6 +61,9 @@ function fixture(t) {
   sideRef.address = { agentId: child.id, serverId: "local" };
   sideRef.refresh = async () => ({ agent: snapshot });
   const paseo = { agents: { ref: id => id === child.id ? sideRef : ref } };
+  const prevPaseoHome = process.env.PASEO_HOME;
+  const isolatedHome = mkdtempSync(join(tmpdir(), "paseo-prism-index-wiring-"));
+  process.env.PASEO_HOME = isolatedHome;
   const cleanup = contribute({
     addHook(name, fn) {
       hooks.set(name, fn);
@@ -66,7 +71,12 @@ function fixture(t) {
     },
     handle(contract, handler) { handlers.set(contract.name, handler); },
   });
-  t.after(cleanup);
+  t.after(async () => {
+    await cleanup();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    rmSync(isolatedHome, { recursive: true, force: true });
+  });
   const hook = (name, payload) => hooks.get("agent." + name)(payload, { paseo });
   const open = (agent = main, extra = {}) => hook("open.before", {
     request: {

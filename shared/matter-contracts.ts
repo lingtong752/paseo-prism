@@ -1,5 +1,54 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import {
+  acceptanceDecisionSchema,
+  agentExecutionSchema,
+  deliverableEvidenceSchema,
+  deliveryResultSchema,
+  executionBatchSchema,
+  matterAcceptanceSummarySchema,
+  turnOutcomeSchema,
+  turnRecordSchema,
+  verificationStatusSchema,
+  type AcceptanceDecision,
+  type AgentExecution,
+  type DeliverableEvidence,
+  type DeliveryResult,
+  type ExecutionBatch,
+  type MatterAcceptanceSummary,
+  type TurnOutcome,
+  type TurnRecord,
+  type VerificationStatus,
+} from "./matter-domain.ts";
+import {
+  EXECUTION_STATES,
+  MATTER_ATTENTION_KINDS,
+  executionStateSchema,
+  matterAttentionKindSchema,
+  type ExecutionState,
+  type MatterAttentionKind,
+} from "./matter-state.ts";
+
+export {
+  EXECUTION_STATES,
+  MATTER_ATTENTION_KINDS,
+  agentExecutionSchema,
+  deliveryResultSchema,
+  executionBatchSchema,
+  executionStateSchema,
+  matterAcceptanceSummarySchema,
+  matterAttentionKindSchema,
+  turnOutcomeSchema,
+  turnRecordSchema,
+  type AgentExecution,
+  type DeliveryResult,
+  type ExecutionBatch,
+  type ExecutionState,
+  type MatterAcceptanceSummary,
+  type MatterAttentionKind,
+  type TurnOutcome,
+  type TurnRecord,
+};
 
 export const MATTER_PANEL_ID = "matter-board";
 
@@ -106,6 +155,8 @@ export const matterCardSchema = z.object({
   title: z.string(),
   titleMessage: generatedMessage,
   status: matterCardStatusSchema,
+  attentionKind: matterAttentionKindSchema.optional(),
+  executionState: executionStateSchema.optional(),
   reportedStatus: matterReportStatusSchema.nullable(),
   // Opaque version of the turn, report and visible alerts, independent of board ordering.
   resolutionToken: z.string().optional(),
@@ -130,12 +181,22 @@ export const matterCardSchema = z.object({
   paseoArchived: z.boolean().default(false),
   hidden: z.boolean(),
   hasLiveError: z.boolean().optional(),
+  hasUnread: z.boolean().optional(),
   hasRunningDescendant: z.boolean(),
   subagents: z.array(matterSubagentItemSchema),
   batchMembers: z.array(matterSubagentItemSchema).optional(),
+  leadAgentId: z.string().nullable().optional(),
+  isPeerWorkerGroup: z.boolean().optional(),
+  executorIds: z.array(z.string()).optional(),
+  executors: z.array(agentExecutionSchema).optional(),
+  batches: z.array(executionBatchSchema).optional(),
+  results: z.array(deliveryResultSchema).optional(),
+  acceptance: matterAcceptanceSummarySchema.optional(),
   ...turnFields,
 });
-export type MatterCard = z.infer<typeof matterCardSchema>;
+export type MatterCard = Omit<z.infer<typeof matterCardSchema>, "isPeerWorkerGroup"> & {
+  readonly isPeerWorkerGroup?: boolean;
+};
 
 export const rootCandidateSchema = z.object({
   agentId: z.string(),
@@ -160,9 +221,12 @@ export const boardSummarySchema = z.object({
   totalCount: z.number().int().min(0),
   visibleCount: z.number().int().min(0),
   waitingUserCount: z.number().int().min(0),
+  approvalCount: z.number().int().min(0).optional(),
+  decisionCount: z.number().int().min(0).optional(),
   errorCount: z.number().int().min(0),
   workingCount: z.number().int().min(0),
   reviewCount: z.number().int().min(0),
+  unreadCount: z.number().int().min(0).optional(),
   doneCount: z.number().int().min(0),
   archivedCount: z.number().int().min(0),
   hiddenDoneCount: z.number().int().min(0),
@@ -173,6 +237,8 @@ export type BoardSummary = z.infer<typeof boardSummarySchema>;
 export const workspaceBoardSnapshotSchema = z.object({
   workspaceId: z.string(),
   updatedAt: z.string(),
+  revision: z.number().int().nonnegative().optional(),
+  digest: z.string().optional(),
   viewMode: boardViewModeSchema,
   selectedRootAgentId: z.string().nullable(),
   effectiveRootAgentId: z.string().nullable(),
@@ -215,6 +281,10 @@ export const boardAttentionRpc = defineRpc({
     workspaceId: z.string(),
     attentionCount: z.number().int().min(0),
     waitingUserCount: z.number().int().min(0),
+    approvalCount: z.number().int().min(0).optional(),
+    decisionCount: z.number().int().min(0).optional(),
+    reviewCount: z.number().int().min(0).optional(),
+    unreadCount: z.number().int().min(0).optional(),
     errorCount: z.number().int().min(0),
     topReason: z.string().nullable(),
     topMatterTitle: z.string().nullable(),
@@ -248,6 +318,7 @@ export const boardSetSortOrderRpc = defineRpc({
   input: z.object({
     workspaceId: z.string().min(1),
     orderedAgentIds: z.array(z.string().min(1)),
+    orderedMatterIds: z.array(z.string().min(1)).optional(),
   }),
   output: workspaceBoardSnapshotSchema,
 });
@@ -269,7 +340,9 @@ export const boardSendMessageRpc = defineRpc({
 const boardResolutionInputSchema = z.object({
   workspaceId: z.string().min(1),
   agentId: z.string().min(1),
+  matterId: z.string().min(1).optional(),
   expectedResolutionToken: z.string().min(1).optional(),
+  focusedAgentId: z.string().nullable().optional(),
 });
 export type BoardResolutionInput = z.infer<typeof boardResolutionInputSchema>;
 const boardResolutionResultSchema = z.union([
@@ -288,6 +361,7 @@ export const boardToggleMatterHiddenRpc = defineRpc({
   input: z.object({
     workspaceId: z.string().min(1),
     agentId: z.string().min(1),
+    matterId: z.string().min(1).optional(),
     hidden: z.boolean(),
   }),
   output: workspaceBoardSnapshotSchema,
@@ -308,7 +382,7 @@ export const boardCompleteMatterRpc = defineRpc({
 });
 
 const matterActionFailureSchema = z.object({
-  issue: z.enum(["sessionMissing", "pendingApproval", "stillRunning", "restoreNotConfirmed", "actionFailed", "skillMissing"]),
+  issue: z.enum(["sessionMissing", "pendingApproval", "stillRunning", "restoreNotConfirmed", "actionFailed"]),
   title: z.string().optional(),
   details: z.array(z.string()).optional(),
 });
@@ -319,6 +393,7 @@ export const boardArchiveMatterRpc = defineRpc({
   input: z.object({
     workspaceId: z.string().min(1),
     agentId: z.string().min(1),
+    matterId: z.string().min(1).optional(),
   }),
   output: z.union([workspaceBoardSnapshotSchema, matterActionFailureSchema]),
 });
@@ -328,15 +403,136 @@ export const boardUnarchiveMatterRpc = defineRpc({
   input: z.object({
     workspaceId: z.string().min(1),
     agentId: z.string().min(1),
+    matterId: z.string().min(1).optional(),
   }),
   output: z.union([workspaceBoardSnapshotSchema, matterActionFailureSchema]),
 });
+
+export const boardStopMatterRpc = defineRpc({
+  name: "matter.board.stop-matter",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    agentId: z.string().min(1),
+    matterId: z.string().min(1).optional(),
+    expectedTurns: z.record(z.string(), z.string()).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    stoppedCount: z.number().int().min(0),
+    failedCount: z.number().int().min(0),
+    skippedCount: z.number().int().min(0).optional(),
+    stoppedAgentIds: z.array(z.string()),
+    failedAgentIds: z.array(z.string()).optional(),
+    snapshot: workspaceBoardSnapshotSchema.optional(),
+  }),
+});
+
+export const globalWorkspaceSignalSchema = z.object({
+  workspaceId: z.string(),
+  attentionCount: z.number().int().min(0),
+  approvalCount: z.number().int().min(0),
+  decisionCount: z.number().int().min(0),
+  errorCount: z.number().int().min(0),
+  workingCount: z.number().int().min(0),
+  reviewCount: z.number().int().min(0),
+  unreadCount: z.number().int().min(0),
+  topReason: z.string().nullable(),
+  topMatterTitle: z.string().nullable(),
+  updatedAt: z.string(),
+});
+export type GlobalWorkspaceSignal = z.infer<typeof globalWorkspaceSignalSchema>;
+
+export const globalInboxItemSchema = z.object({
+  itemId: z.string(),
+  kind: z.enum(["approval", "decision", "error"]),
+  workspaceId: z.string(),
+  targetWorkspaceId: z.string(),
+  agentId: z.string(),
+  matterId: z.string().nullable(),
+  matterTitle: z.string(),
+  agentTitle: z.string(),
+  summary: z.string(),
+  detail: z.string().nullable().optional(),
+  recommendation: z.string().nullable().optional(),
+  permissionId: z.string().nullable().optional(),
+  permissionLabel: z.string().nullable().optional(),
+  updatedAt: z.string(),
+});
+export type GlobalInboxItem = z.infer<typeof globalInboxItemSchema>;
+
+export const globalInboxSnapshotSchema = z.object({
+  updatedAt: z.string(),
+  revision: z.number().int().nonnegative(),
+  workspaces: z.array(globalWorkspaceSignalSchema),
+  items: z.array(globalInboxItemSchema),
+});
+export type GlobalInboxSnapshot = z.infer<typeof globalInboxSnapshotSchema>;
+
+export const boardGlobalInboxRpc = defineRpc({
+  name: "matter.board.global-inbox",
+  input: z.object({}).optional(),
+  output: globalInboxSnapshotSchema,
+});
+
+export const boardGlobalInboxSubscribeContract = defineSubscription({
+  name: "matter.board.global-inbox.subscribe",
+  input: z.object({}).optional(),
+  event: globalInboxSnapshotSchema,
+});
+
+export const boardRespondPermissionRpc = defineRpc({
+  name: "matter.board.respond-permission",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    agentId: z.string().min(1),
+    requestId: z.string().min(1),
+    behavior: z.enum(["allow", "deny"]),
+    expectedLabel: z.string().optional(),
+    expectedDescription: z.string().optional(),
+    message: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    issue: z.enum(["stale", "sessionMissing", "actionFailed"]).optional(),
+    error: z.string().nullable().optional(),
+  }),
+});
+
+export const boardAcceptDeliverableRpc = defineRpc({
+  name: "matter.board.accept-deliverable",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    agentId: z.string().min(1),
+    matterId: z.string().min(1).optional(),
+    resultId: z.string().min(1).optional(),
+    decision: acceptanceDecisionSchema,
+    note: z.string().max(1000).optional(),
+    completeMatter: z.boolean().optional(),
+    expectedResolutionToken: z.string().min(1).optional(),
+    focusedAgentId: z.string().nullable().optional(),
+  }),
+  output: z.union([
+    workspaceBoardSnapshotSchema,
+    z.object({ issue: z.literal("stale") }),
+    z.object({ issue: z.literal("actionFailed"), error: z.string().nullable().optional() }),
+  ]),
+});
+
+export {
+  acceptanceDecisionSchema,
+  deliverableEvidenceSchema,
+  verificationStatusSchema,
+  type AcceptanceDecision,
+  type DeliverableEvidence,
+  type VerificationStatus,
+};
 
 export const boardUpdateMatterRpc = defineRpc({
   name: "matter.board.update-matter",
   input: z.object({
     workspaceId: z.string().min(1),
     agentId: z.string().min(1),
+    matterId: z.string().min(1).optional(),
     title: z.string().nullable().optional(),
     stage: z.string().nullable().optional(),
     summary: z.string().nullable().optional(),
@@ -429,63 +625,19 @@ export const boardListProviderOptionsRpc = defineRpc({
   }),
 });
 
-export const skillTargetStateSchema = z.enum(["missing", "current", "outdated", "foreign"]);
-export type SkillTargetState = z.infer<typeof skillTargetStateSchema>;
-
-export const skillTargetStatusSchema = z.object({
-  id: z.string(),
-  label: z.string(),
-  path: z.string(),
-  state: skillTargetStateSchema,
-});
-export type SkillTargetStatus = z.infer<typeof skillTargetStatusSchema>;
-
-export const boardSkillStatusRpc = defineRpc({
-  name: "matter.board.skill.status",
-  input: z.object({}),
-  output: z.object({
-    skillName: z.string(),
-    sourceVersion: z.string(),
-    targets: z.array(skillTargetStatusSchema),
-  }),
-});
-
-export const boardSkillInstallRpc = defineRpc({
-  name: "matter.board.skill.install",
-  input: z.object({
-    mode: z.enum(["install", "update"]).default("install"),
-  }),
-  output: z.union([z.object({
-    skillName: z.string(),
-    sourceVersion: z.string(),
-    installedCount: z.number().int().min(0),
-    updatedCount: z.number().int().min(0),
-    skippedForeignCount: z.number().int().min(0),
-    targets: z.array(skillTargetStatusSchema),
-  }), matterActionFailureSchema]),
-});
-
-export const boardSkillReadRpc = defineRpc({
-  name: "matter.board.skill.read",
-  input: z.object({}),
-  output: z.object({
-    skillName: z.string(),
-    sourceVersion: z.string(),
-    markdown: z.string(),
-  }),
-});
-
 export const subagentResultKind = "matter-subagent-result";
 export const subagentResultVersion = 1;
 
 export const subagentBatchEntrySchema = z.object({
   agentId: z.string(),
   workspaceId: z.string(),
+  matterId: z.string().nullable().optional(),
   title: z.string(),
   titleMessage: generatedMessage,
   provider: z.string(),
   model: z.string().nullable(),
   outcome: z.enum(["completed", "failed"]),
+  turnOutcome: turnOutcomeSchema.optional(),
   headline: z.string(),
   headlineMessage: generatedMessage,
   excerpt: z.string(),

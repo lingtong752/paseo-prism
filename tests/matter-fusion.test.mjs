@@ -1,9 +1,8 @@
-import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CompletionBatches } from "../server/matter/completion-batches.ts";
 import { MatterBoardStore, matterBoardDataDir } from "../server/matter/store.ts";
-import { installOrUpdateSkill } from "../server/matter/skill-installer.ts";
 import { registerMatterBoardServer } from "../server/matter/register.ts";
 import { archiveMatterWithPaseo, unarchiveMatterWithPaseo } from "../server/matter/archive-linkage.ts";
 import {
@@ -29,6 +28,7 @@ import {
 } from "../client/matter/model.ts";
 import {
   installExplorerLinkRedirector,
+  openMatterAgentFromClient,
   openMatterAgentInMainPane,
 } from "../client/matter/open-agent.ts";
 import {
@@ -124,12 +124,20 @@ function makeSnapshot(matters) {
   };
 }
 
-test("formatMatterPillPresentation 严格按 待审批 > 出错 > 运行中 > 新回复 > 空闲 输出「任务看板」胶囊五态", () => {
+test("formatMatterPillPresentation 严格按 待审批 > 待决策 > 出错 > 运行中 > 待验收 > 新回复 > 空闲 输出「任务看板」胶囊态", () => {
   assert.equal(formatChinesePill(null).label, "任务看板");
   assert.equal(formatChinesePill(makeSnapshot([makeCard()])).label, "任务看板 · 1");
   assert.equal(
     formatChinesePill(makeSnapshot([makeCard({ status: "review" })])).tone,
     "unread",
+  );
+  assert.equal(
+    formatChinesePill(makeSnapshot([makeCard({ status: "review" })])).label,
+    "任务看板 · 1 待验收",
+  );
+  assert.equal(
+    formatChinesePill(makeSnapshot([makeCard({ status: "done", hasUnread: true })])).label,
+    "任务看板 · 1 新回复",
   );
   assert.equal(
     formatChinesePill(
@@ -148,7 +156,18 @@ test("formatMatterPillPresentation 严格按 待审批 > 出错 > 运行中 > �
       makeSnapshot([
         makeCard({ status: "working" }),
         makeCard({ agentId: "a2", status: "error" }),
-        makeCard({ agentId: "a3", status: "waiting_user" }),
+        makeCard({ agentId: "a3", status: "waiting_user", attentions: [{ source: "reported" }] }),
+      ]),
+    ).label,
+    "任务看板 · 1 待决策",
+  );
+  assert.equal(
+    formatChinesePill(
+      makeSnapshot([
+        makeCard({ status: "working" }),
+        makeCard({ agentId: "a2", status: "error" }),
+        makeCard({ agentId: "a3", status: "waiting_user", attentions: [{ source: "reported" }] }),
+        makeCard({ agentId: "a4", status: "waiting_user", attentions: [{ source: "permission" }] }),
       ]),
     ).label,
     "任务看板 · 1 待审批",
@@ -390,6 +409,115 @@ test("openMatterAgentInMainPane 在主区域打开任务并将旧版 Explorer �
   ]);
 });
 
+test("openMatterAgentInMainPane 在 hideExplorer=true（移动端 compact）时打开/移回主区域后收起 Explorer 覆盖层", () => {
+  const openCalls = [];
+  const compactLayout = {
+    get: () => ({
+      panes: [
+        { id: "pane_main", kind: "main", tabIds: ["tab_root"], activeTabId: "tab_root" },
+      ],
+      tabs: [
+        { id: "tab_root", paneId: "pane_main", panelId: "paseo/agent", params: { agentId: "root" } },
+      ],
+      explorer: { visible: true },
+    }),
+    open: (target, options) => openCalls.push(["open", target, options]),
+    move: (tabId, placement) => openCalls.push(["move", tabId, placement]),
+    focus: (tabId) => openCalls.push(["focus", tabId]),
+    explorer: {
+      show: () => openCalls.push(["explorer.show"]),
+      hide: () => openCalls.push(["explorer.hide"]),
+      toggle: () => openCalls.push(["explorer.toggle"]),
+    },
+  };
+
+  openMatterAgentInMainPane(compactLayout, "child_1");
+  assert.deepEqual(openCalls, [
+    [
+      "open",
+      { panelId: "paseo/agent", params: { agentId: "child_1" } },
+      { placement: { type: "focused" }, intent: "reveal" },
+    ],
+  ]);
+
+  openCalls.length = 0;
+  openMatterAgentInMainPane(compactLayout, "child_1", { hideExplorer: true });
+  assert.deepEqual(openCalls, [
+    [
+      "open",
+      { panelId: "paseo/agent", params: { agentId: "child_1" } },
+      { placement: { type: "focused" }, intent: "reveal" },
+    ],
+    ["explorer.hide"],
+  ]);
+
+  const moveCalls = [];
+  const compactExplorerLayout = {
+    get: () => ({
+      panes: [
+        { id: "pane_main", kind: "main", tabIds: ["tab_root"], activeTabId: "tab_root" },
+        { id: "pane_exp", kind: "explorer", tabIds: ["tab_old"], activeTabId: "tab_old" },
+      ],
+      tabs: [
+        { id: "tab_old", paneId: "pane_exp", panelId: "paseo/agent", params: { agentId: "child_2" } },
+      ],
+      explorer: { visible: true },
+    }),
+    open: (...args) => moveCalls.push(["open", ...args]),
+    move: (tabId, placement) => moveCalls.push(["move", tabId, placement]),
+    focus: (tabId) => moveCalls.push(["focus", tabId]),
+    explorer: {
+      show: () => moveCalls.push(["explorer.show"]),
+      hide: () => moveCalls.push(["explorer.hide"]),
+      toggle: () => moveCalls.push(["explorer.toggle"]),
+    },
+  };
+
+  openMatterAgentInMainPane(compactExplorerLayout, "child_2", { hideExplorer: true });
+  assert.deepEqual(moveCalls, [
+    ["move", "tab_old", { type: "focused" }],
+    ["focus", "tab_old"],
+    ["explorer.hide"],
+  ]);
+
+  // Explorer 隐藏时 panes 不含 kind="explorer"，仍应通过 !mainPaneIds.has(tab.paneId) 识别并移回主区域
+  const hiddenMoveCalls = [];
+  const hiddenExplorerLayout = {
+    get: () => ({
+      panes: [
+        { id: "pane_main", kind: "main", tabIds: ["tab_root"], activeTabId: "tab_root" },
+      ],
+      tabs: [
+        { id: "tab_hidden", paneId: "pane_exp_hidden", panelId: "paseo/agent", params: { agentId: "child_3" } },
+      ],
+      explorer: { visible: false },
+    }),
+    open: (...args) => hiddenMoveCalls.push(["open", ...args]),
+    move: (tabId, placement) => hiddenMoveCalls.push(["move", tabId, placement]),
+    focus: (tabId) => hiddenMoveCalls.push(["focus", tabId]),
+    explorer: { hide: () => hiddenMoveCalls.push(["explorer.hide"]) },
+  };
+  openMatterAgentInMainPane(hiddenExplorerLayout, "child_3", { hideExplorer: true });
+  assert.deepEqual(hiddenMoveCalls, [
+    ["move", "tab_hidden", { type: "focused" }],
+    ["focus", "tab_hidden"],
+    ["explorer.hide"],
+  ]);
+
+  const focused = [];
+  const crossResult = openMatterAgentFromClient(
+    {
+      workspaceLayout: () => {
+        throw new Error("unhydrated");
+      },
+      composers: ({ agentId }) => [{ focus: async () => focused.push(agentId) }],
+    },
+    { targetAgentId: "child_remote", targetWorkspaceId: "ws_other", currentWorkspaceId: "ws_here" },
+  );
+  assert.deepEqual(crossResult, { ok: true, fallbackUsed: true });
+  assert.deepEqual(focused, ["child_remote"]);
+});
+
 test("installExplorerLinkRedirector 自动将侧聊中新打开在 Explorer 的代码/Diff 链接挪回主区域且不抢手动拖拽", () => {
   let listener = null;
   let tabs = [
@@ -583,11 +711,19 @@ test("formatMatterPillPresentation 移动端 compact 模式输出紧凑短态以
   );
   assert.equal(
     formatChinesePill(
-      makeSnapshot([makeCard({ status: "waiting_user" })]),
+      makeSnapshot([makeCard({ status: "waiting_user", attentions: [{ source: "permission" }] })]),
       null,
       { compact: true },
     ).label,
     "看板 · 1 待审批",
+  );
+  assert.equal(
+    formatChinesePill(
+      makeSnapshot([makeCard({ status: "waiting_user", attentions: [{ source: "reported" }] })]),
+      null,
+      { compact: true },
+    ).label,
+    "看板 · 1 待决策",
   );
   assert.equal(
     formatChinesePill(
@@ -948,7 +1084,7 @@ function fixture(t, agents, overrides = {}, settings = {}) {
       read: settings.read ?? (async () => state),
       subscribe(cb) { emit = cb; return () => {}; },
     }),
-  }, store, settings.refreshSkill ?? (async () => {}));
+  }, store);
   t.after(dispose);
   return {
     emit, store, paseo, dispose,
@@ -1049,7 +1185,11 @@ test("matter_spawn_agent 按实时角色选 L2，显式参数优先于 custom，
   assert.equal(creations[2].config.provider, "source/live");
   assert.equal(creations[2].config.modeId, "auto");
   assert.equal(creations[2].config.thinkingOptionId, "high");
-  assert.equal((await run({ role: "lead" })).structuredContent.model, "lead");
+  const blockedLeadFromLead = await run({ role: "lead" });
+  assert.equal(blockedLeadFromLead.isError, true);
+  assert.equal(blockedLeadFromLead.structuredContent.code, "lead_spawn_lead_forbidden");
+  const rootFixture = spawnFixture({}, settings);
+  assert.equal((await rootFixture.run({ role: "lead" })).structuredContent.model, "lead");
 });
 
 test("matter_spawn_agent 跨 provider 同名继承，custom 切换后只取目标默认模型", async () => {
@@ -1218,7 +1358,12 @@ test("matter_spawn_agent 跨工作区分页统计直属活跃子会话，达到�
   paseo.agents.list = async () => ({ entries: [], pageInfo: { hasMore: true } });
   assert.equal((await run()).structuredContent.code, "concurrency_check_failed");
   assert.equal(creations.length, 1);
-  assert.equal((await run({ role: "lead" })).structuredContent.role, "lead");
+  const blockedLeadFromLead = await run({ role: "lead" });
+  assert.equal(blockedLeadFromLead.isError, true);
+  assert.equal(blockedLeadFromLead.structuredContent.code, "lead_spawn_lead_forbidden");
+  const rootFixture = spawnFixture({}, { maxL2Concurrency: 3 });
+  rootFixture.paseo.agents.list = async () => ({ entries: [], pageInfo: { hasMore: true } });
+  assert.equal((await rootFixture.run({ role: "lead" })).structuredContent.role, "lead");
 });
 
 test("matter_spawn_agent 同一调用方同时派发时复查余量，创建失败会释放检查", async () => {
@@ -1629,19 +1774,19 @@ test("初始配置迟到不覆盖订阅，读取失败时关闭自动注入", as
   }
 });
 
-test("销毁等待 Skill 和批次追加收尾后再落盘", async t => {
-  const skill = Promise.withResolvers(), append = Promise.withResolvers(), started = Promise.withResolvers();
+test("销毁等待启动读取和批次追加收尾后再落盘", async t => {
+  const settingsRead = Promise.withResolvers(), append = Promise.withResolvers(), started = Promise.withResolvers();
   const a = child("a");
   const { hook, store, dispose } = fixture(t, [a], { timeline: {
     append: async () => { started.resolve(); await append.promise; },
-  } }, { refreshSkill: () => skill.promise });
+  } }, { read: () => settingsRead.promise });
   let flushed = false;
   store.flushSave = async () => { flushed = true; };
   await hook("turn.before", { agent: a, turnId: "a" });
   const work = hook("turn.after", { agent: a, turnId: "a", outcome: { kind: "canceled", reason: "stop" } });
   await started.promise;
   const done = dispose();
-  skill.resolve();
+  settingsRead.resolve({ status: "ready", values: { enableOrchestration: true } });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(flushed, false);
   append.resolve();
@@ -1691,31 +1836,6 @@ test("损坏状态阻断迁移和写盘，修复后可恢复，首次查看不�
   store.completeMatter("x", "w");
   await store.flushSave();
   assert.equal(await readFile(file, "utf8"), "broken");
-});
-
-test("Skill 更新校验实际目录，跳过手改内容和父级或内部软链接", async t => {
-  const dir = await scratch(t);
-  const sourceDir = join(dir, "source");
-  await mkdir(sourceDir);
-  await writeFile(join(sourceDir, "SKILL.md"), "v1");
-  const target = join(dir, "skills", "matter-board");
-  const opts = { sourceDir, targets: [{ id: "a", label: "a", path: target }] };
-  assert.equal((await installOrUpdateSkill("update", opts)).targets[0].state, "missing");
-  assert.equal((await installOrUpdateSkill("install", opts)).installedCount, 1);
-  await writeFile(join(sourceDir, "SKILL.md"), "v2");
-  assert.equal((await installOrUpdateSkill("update", opts)).updatedCount, 1);
-  await writeFile(join(target, "SKILL.md"), "manual");
-  await writeFile(join(sourceDir, "SKILL.md"), "v3");
-  assert.equal((await installOrUpdateSkill("update", opts)).skippedForeignCount, 1);
-  assert.equal(await readFile(join(target, "SKILL.md"), "utf8"), "manual");
-  await symlink(join(dir, "skills"), join(dir, "alias"));
-  await writeFile(join(target, "SKILL.md"), "v2");
-  opts.targets[0].path = join(dir, "alias", "matter-board");
-  assert.equal((await installOrUpdateSkill("update", opts)).skippedForeignCount, 1);
-  opts.targets[0].path = target;
-  await symlink(sourceDir, join(target, "nested"));
-  assert.equal((await installOrUpdateSkill("update", opts)).skippedForeignCount, 1);
-  assert.equal(await readFile(join(target, "SKILL.md"), "utf8"), "v2");
 });
 
 test("旧轮读取晚到只结算原批，不覆盖新轮错误摘要", async t => {
@@ -1886,12 +2006,17 @@ test("host snapshots include only linked descendants across pages and preserve w
   assert.deepEqual(await rpc(contracts.boardCompleteMatterRpc, {
     agentId: "lead", expectedResolutionToken: card.resolutionToken,
   }), { issue: "stale" });
-  await assert.rejects(rpc(contracts.boardUpdateMatterRpc, { agentId: "b", summary: "no" }), /sessionMissing/);
+  const updatedDescendant = await rpc(contracts.boardUpdateMatterRpc, { agentId: "b", summary: "descendant ok" });
+  assert.equal(updatedDescendant.matters[0].agentId, "lead");
+  await assert.rejects(rpc(contracts.boardUpdateMatterRpc, { agentId: "unrelated", summary: "no" }), /sessionMissing/);
   lead.workspaceId = "w2";
   const foreign = (await read()).matters[0];
   assert.equal(foreign.workspaceId, "w2");
   assert.equal(foreign.hasRunningDescendant, true);
-  await assert.rejects(rpc(contracts.boardCompleteMatterRpc, { agentId: "lead" }), /sessionMissing/);
+  assert.deepEqual(await rpc(contracts.boardCompleteMatterRpc, {
+    agentId: "lead", expectedResolutionToken: foreign.resolutionToken,
+  }), { issue: "stale" });
+  await assert.rejects(rpc(contracts.boardCompleteMatterRpc, { agentId: "unrelated" }), /sessionMissing/);
 });
 
 test("cross-workspace siblings settle once after deeper work and complete pagination, ignoring helpers", async () => {

@@ -8,6 +8,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import * as composerBridge from "../host-compat/composer-bridge";
 import { companionIcons } from "../icons";
 import { statusPillPalette } from "../status/status-pill";
 import { CompactButton, captionStyle, headingStyle } from "../ui-kit";
@@ -24,46 +25,6 @@ import {
   type QuoteTarget,
 } from "./pending-quotes";
 import { singleLineQuotePreview } from "./quote-format";
-
-const TRACK = '[data-testid="composer-track-scroll"]';
-const INPUT_ROOT = '[data-testid="message-input-root"]';
-
-function findScopedComposer(anchorId: string, target: QuoteTarget) {
-  const anchor = globalThis.document?.getElementById(anchorId);
-  const track = anchor?.closest(TRACK);
-  // Paseo's ComposerDock puts the chat and pill track in its first slot,
-  // followed by the composer. Never widen the search to a split-pane ancestor.
-  const rail = track?.closest('[data-chat-rail-lane="true"]');
-  const content = rail?.parentElement?.parentElement?.parentElement;
-  const dock = content?.parentElement;
-  const slot = content?.nextElementSibling;
-  if (!dock || !slot || dock.firstElementChild !== content || dock.querySelectorAll(TRACK).length !== 1) return null;
-
-  const chats = dock.querySelectorAll('[data-testid="agent-chat-scroll"]');
-  const markers = dock.querySelectorAll('[id^="paseo-companion-sel-anchor-"]');
-  if (chats.length !== 1 || !content.contains(chats[0]) || markers.length !== 1 ||
-      !chats[0].contains(markers[0]) || !markers[0].id.startsWith(quoteMarkerPrefix(target))) return null;
-
-  const roots = dock.querySelectorAll<HTMLElement>(INPUT_ROOT);
-  const inputs = slot.querySelectorAll("textarea");
-  if (roots.length !== 1 || !slot.contains(roots[0]) || inputs.length !== 1 ||
-      !roots[0].contains(inputs[0]) || !inputs[0].hasAttribute("data-composer-input")) return null;
-  return { root: roots[0], textarea: inputs[0] };
-}
-
-function isSendActionButton(target: EventTarget | null, root: HTMLElement): boolean {
-  const node = target as Node | null;
-  const el = node?.nodeType === 1 ? node as Element : node?.parentElement;
-  const btn = el?.closest('[role="button"], button');
-  if (!btn || btn.closest(INPUT_ROOT) !== root) return false;
-  const testId = btn.getAttribute("data-testid") ?? "";
-  if (testId && /send|submit/i.test(testId)) return true;
-  const label = btn.getAttribute("aria-label") ?? "";
-  if (!label) return false;
-  // Match Paseo's localized Send / Queue / Steer labels while excluding Interrupt / Stop / Attach / Voice.
-  if (/中断|停止|打断|interrupt|stop|attach|附件|voice|语音|dictat/i.test(label)) return false;
-  return /发送|排队|队列|send|queue|steer/i.test(label);
-}
 
 function createQuotePopover(
   target: QuoteTarget,
@@ -202,15 +163,15 @@ export function createPendingQuotesPill(composers: PluginClientContext["composer
     }, [agentRef, active]);
 
     const prepare = useCallback(
-      (event?: Event): boolean => {
+      (event?: Event, prevalidatedScoped?: composerBridge.ScopedComposer | null): boolean => {
         if (!active.current || !agentRef || !getPendingQuotes(target).length) return false;
-        const scoped = layout.platform === "web" ? findScopedComposer(anchorId, target) : null;
+        const markerPrefix = quoteMarkerPrefix(target);
+        let scoped: composerBridge.ScopedComposer | null = prevalidatedScoped ?? null;
         if (event) {
-          // Revalidate at dispatch too. A retained pane may have swapped its input since binding.
-          if (event.defaultPrevented || !scoped || scoped.root !== event.currentTarget) return false;
-          const { root, textarea } = scoped;
-          if (event.type === "keydown" ? event.target !== textarea : !isSendActionButton(event.target, root)) return false;
-          if (textarea.disabled || textarea.readOnly || textarea.value.trim().startsWith("/")) return false;
+          if (!scoped) {
+            scoped = composerBridge.validateScopedComposerEvent(event, anchorId, markerPrefix);
+          }
+          if (!scoped) return false;
         }
 
         try {
@@ -238,29 +199,14 @@ export function createPendingQuotesPill(composers: PluginClientContext["composer
 
     useEffect(() => {
       if (layout.platform !== "web" || !agentRef || quotes.length === 0) return;
-      const onKeyDown = (event: KeyboardEvent) => {
-        if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229) return;
-        void prepare(event);
-      };
-      const onClick = (event: MouseEvent) => { void prepare(event); };
-      let bound: HTMLElement | undefined;
-      let retryTimer: ReturnType<typeof setTimeout> | undefined;
-      let retries = 0;
-      function bind() {
-        bound = findScopedComposer(anchorId, target)?.root;
-        if (!bound) {
-          if (retries++ < 25) retryTimer = setTimeout(bind, 120);
-          return;
-        }
-        bound.addEventListener("keydown", onKeyDown, true);
-        bound.addEventListener("click", onClick, true);
-      }
-      bind();
-      return () => {
-        clearTimeout(retryTimer);
-        bound?.removeEventListener("keydown", onKeyDown, true);
-        bound?.removeEventListener("click", onClick, true);
-      };
+      const markerPrefix = quoteMarkerPrefix(target);
+      return composerBridge.bindScopedComposerSendInterceptor({
+        anchorId,
+        markerPrefix,
+        onIntercept: (event, scoped) => {
+          void prepare(event, scoped);
+        },
+      });
     }, [target, anchorId, agentRef, layout.platform, quotes.length, prepare]);
 
     if (!agentRef || quotes.length === 0) return null;
@@ -371,9 +317,9 @@ const styles = StyleSheet.create({
     paddingBottom: 16,
   },
   popoverHead: {
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    gap: 3,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 2,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   popoverTitleRow: {
@@ -385,8 +331,8 @@ const styles = StyleSheet.create({
     maxHeight: 280,
   },
   popoverListContent: {
-    padding: 10,
-    gap: 8,
+    padding: 8,
+    gap: 6,
   },
   popoverCard: {
     borderWidth: StyleSheet.hairlineWidth,
@@ -394,9 +340,9 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     borderTopLeftRadius: 3,
     borderBottomLeftRadius: 3,
-    paddingHorizontal: 9,
-    paddingVertical: 7,
-    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    gap: 3,
   },
   popoverCardTop: {
     flexDirection: "row",
@@ -426,8 +372,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   popoverFooterRight: {

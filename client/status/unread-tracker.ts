@@ -1,14 +1,58 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import type { AgentRef, PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
+import { readWebStorageItem, writeWebStorageItem } from "../host-compat/env.ts";
 
 // Tracks unread completion for background side chats (which Paseo excludes from native attention).
+export const SIDE_CHAT_UNREAD_STORAGE_KEY = "paseo.prism.sideChatUnread.v1";
+const MAX_PERSISTED_UNREAD_KEYS = 128;
+
 const prevStatusMap = new Map<string, string>();
 const unreadSet = new Set<string>();
 const listeners = new Set<() => void>();
 let version = 0;
+let hydrated = false;
 
-function emit() {
+function persistUnread(scope?: unknown) {
+  if (typeof writeWebStorageItem !== "function") return;
+  const items = Array.from(unreadSet).slice(-MAX_PERSISTED_UNREAD_KEYS);
+  writeWebStorageItem(
+    SIDE_CHAT_UNREAD_STORAGE_KEY,
+    items.length > 0 ? JSON.stringify(items) : null,
+    scope,
+  );
+}
+
+export function hydrateSideChatUnreadFromStorage(
+  scope?: unknown,
+  options?: { readonly notify?: boolean },
+): void {
+  hydrated = true;
+  if (typeof readWebStorageItem !== "function") return;
+  const raw = readWebStorageItem(SIDE_CHAT_UNREAD_STORAGE_KEY, scope);
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    let changed = false;
+    for (const item of parsed.slice(-MAX_PERSISTED_UNREAD_KEYS)) {
+      if (typeof item === "string" && item.startsWith("[") && !unreadSet.has(item)) {
+        unreadSet.add(item);
+        changed = true;
+      }
+    }
+    if (changed && options?.notify !== false) emit(false);
+  } catch {
+    // Ignore corrupt localStorage entries.
+  }
+}
+
+function ensureHydrated() {
+  if (!hydrated) hydrateSideChatUnreadFromStorage(undefined, { notify: false });
+}
+
+function emit(shouldPersist = true) {
   version += 1;
+  if (shouldPersist) persistUnread();
   for (const listener of listeners) listener();
 }
 
@@ -17,6 +61,7 @@ function keyOf(hostId: string, agentId: string) {
 }
 
 export function observeSideChatStatus(hostId: string, agentId: string, status: string, visible: boolean) {
+  ensureHydrated();
   if (status === "closed" || status === "removed") {
     forgetSideChat(hostId, agentId);
     return;
@@ -28,25 +73,33 @@ export function observeSideChatStatus(hostId: string, agentId: string, status: s
     if (unreadSet.delete(key)) emit();
   } else if ((prev === "running" || prev === "initializing") && status === "idle" && !unreadSet.has(key)) {
     unreadSet.add(key);
+    if (unreadSet.size > MAX_PERSISTED_UNREAD_KEYS) {
+      const oldest = unreadSet.values().next().value;
+      if (oldest !== undefined) unreadSet.delete(oldest);
+    }
     emit();
   }
 }
 
 export function markSideChatViewed(hostId: string, agentId: string) {
+  ensureHydrated();
   if (unreadSet.delete(keyOf(hostId, agentId))) emit();
 }
 
 export function forgetSideChat(hostId: string, agentId: string) {
+  ensureHydrated();
   const key = keyOf(hostId, agentId);
   prevStatusMap.delete(key);
   if (unreadSet.delete(key)) emit();
 }
 
 export function isSideChatUnread(hostId: string, agentId: string): boolean {
+  ensureHydrated();
   return unreadSet.has(keyOf(hostId, agentId));
 }
 
 export function useSideChatUnreadVersion(): number {
+  ensureHydrated();
   return useSyncExternalStore(
     (listener) => {
       listeners.add(listener);

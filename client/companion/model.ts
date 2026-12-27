@@ -7,6 +7,8 @@ import {
 } from "../../shared/aside-title.ts";
 
 import {
+  forkQuoteKey,
+  forkSeqKey,
   legacySideChatSourceKey as legacySourceKey,
   reviewSourceKey,
   sideChatSourceKey as sourceKey,
@@ -17,6 +19,8 @@ export {
   asideTitleKey,
   deriveAdaptiveAsideTitle,
   isGenericAsideTitle,
+  forkQuoteKey,
+  forkSeqKey,
   legacySourceKey,
   reviewSourceKey,
   sourceKey,
@@ -33,6 +37,7 @@ export type RelatedAgentLike = WorkerLike & {
   parentAgent: { hostId: string; id: string } | null;
   background: boolean;
   metadata: Readonly<Record<string, unknown>>;
+  archivedAt?: string | null;
 };
 
 export const progressGroups = [
@@ -84,18 +89,207 @@ export function isNativeSubagent(agent: {
   return true;
 }
 
+export function isMatterLeadAgent(agent: {
+  labels?: Readonly<Record<string, string>>;
+  metadata?: Readonly<Record<string, unknown>>;
+} | null | undefined): boolean {
+  if (!agent) return false;
+  const labelRole = agent.labels?.["matter.role"];
+  if (typeof labelRole === "string" && labelRole.trim().toLowerCase() === "lead") return true;
+  const metaRole = agent.metadata?.["matter.role"];
+  if (typeof metaRole === "string" && metaRole.trim().toLowerCase() === "lead") return true;
+  return false;
+}
+
+export function isMatterWorkerAgent(agent: {
+  labels?: Readonly<Record<string, string>>;
+  metadata?: Readonly<Record<string, unknown>> | null;
+} | null | undefined): boolean {
+  if (!agent) return false;
+  const labelRole = agent.labels?.["matter.role"];
+  if (typeof labelRole === "string" && labelRole.trim().toLowerCase() === "worker") return true;
+  const metaRole = agent.metadata?.["matter.role"];
+  if (typeof metaRole === "string" && metaRole.trim().toLowerCase() === "worker") return true;
+  return false;
+}
+
+export function isCompanionHelperAgent(agent: {
+  background?: boolean;
+  internal?: boolean;
+  metadata?: Readonly<Record<string, unknown>> | null;
+} | null | undefined): boolean {
+  if (!agent) return false;
+  if (agent.background || agent.internal) return true;
+  const metadata = agent.metadata ?? {};
+  return Boolean(sideChatSource({ metadata }) || isReviewAgent({ metadata }));
+}
+
+export function canDispatchFromAgent(agent: {
+  background?: boolean;
+  internal?: boolean;
+  labels?: Readonly<Record<string, string>>;
+  metadata?: Readonly<Record<string, unknown>> | null;
+} | null | undefined): boolean {
+  if (!agent) return false;
+  return !isMatterWorkerAgent(agent) && !isCompanionHelperAgent(agent);
+}
+
 export function canLaunchSideChat(agent: {
+  labels?: Readonly<Record<string, string>>;
   metadata?: Readonly<Record<string, unknown>>;
   parentAgent?: unknown;
   parentAgentId?: string | null;
   status?: string;
   archivedAt?: string | null;
 } | null | undefined): boolean {
-  if (!agent || agent.archivedAt || agent.status === "closed" || agent.parentAgent || agent.parentAgentId) {
+  if (!agent || agent.archivedAt || agent.status === "closed") {
     return false;
   }
   const snapshot = { metadata: agent.metadata ?? {} };
-  return !sideChatSource(snapshot) && !isReviewAgent(snapshot);
+  if (sideChatSource(snapshot) || isReviewAgent(snapshot)) return false;
+  if (agent.parentAgent || agent.parentAgentId) {
+    return isMatterLeadAgent(agent);
+  }
+  return true;
+}
+
+export const SIDE_CHAT_ARCHIVE_CONFIRM_MS = 3500;
+
+export type SideChatArchiveGuardInput =
+  | string
+  | null
+  | undefined
+  | {
+      readonly liveStatus?: string | null;
+      readonly status?: WorkerLike["status"] | string | null;
+      readonly attentionReason?: WorkerLike["attentionReason"] | string | null;
+      readonly backgroundWork?: { readonly count: number } | null;
+    };
+
+export function isSideChatArchiveGuarded(state: SideChatArchiveGuardInput): boolean {
+  if (!state) return false;
+  if (typeof state === "string") {
+    return state === "running" || state === "permission" || state === "initializing";
+  }
+  if (typeof state.liveStatus === "string") {
+    return isSideChatArchiveGuarded(state.liveStatus);
+  }
+  if (state.attentionReason === "permission") return true;
+  if (state.status === "running" || state.status === "initializing") return true;
+  if ((state.backgroundWork?.count ?? 0) > 0) return true;
+  return false;
+}
+
+export interface ReusableSideChatCandidate {
+  readonly id: string;
+  readonly status?: WorkerLike["status"] | string;
+  readonly archivedAt?: string | null;
+  readonly parentAgent?: { readonly hostId?: string; readonly id: string } | null;
+  readonly parentAgentId?: string | null;
+  readonly backgroundWork?: { readonly count: number } | null;
+  readonly lastUserMessageAt?: string | null;
+  readonly activeTurn?: unknown;
+  readonly nextTurnPending?: unknown;
+  readonly attentionReason?: WorkerLike["attentionReason"] | null;
+  readonly requiresAttention?: boolean;
+  readonly updatedAt?: string | number | null;
+  readonly lastActivityAt?: string | number | null;
+  readonly createdAt?: string | number | null;
+  readonly title?: string | null;
+  readonly metadata?: Readonly<Record<string, unknown>> | null;
+  readonly timelineEmpty?: boolean | null;
+}
+
+export interface FindReusableEmptySideChatOptions {
+  readonly parentAgentId: string;
+  readonly parentLatestSeq?: number | null;
+  readonly quote?: string | null;
+  readonly initialQuestion?: string | null;
+  readonly requireTimelineVerified?: boolean;
+}
+
+function parseValidForkSeq(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function parseTimestampMs(value: string | number | null | undefined): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+export function extractLatestTimelineSeq(
+  entries: readonly { readonly seqEnd?: number; readonly seq?: number; readonly seqStart?: number }[],
+  hasOlder = false,
+): number | null {
+  let latest: number | null = null;
+  for (const entry of entries) {
+    const seq = entry.seqEnd ?? entry.seq ?? entry.seqStart;
+    if (typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0) {
+      if (latest === null || seq > latest) latest = seq;
+    }
+  }
+  if (latest !== null) return latest;
+  return entries.length === 0 && !hasOlder ? 0 : null;
+}
+
+export function findReusableEmptySideChat<T extends ReusableSideChatCandidate>(
+  candidates: readonly T[],
+  options: FindReusableEmptySideChatOptions,
+): T | null {
+  const parentId = options.parentAgentId?.trim();
+  if (!parentId) return null;
+  if (typeof options.quote === "string" && options.quote.trim().length > 0) return null;
+  if (typeof options.initialQuestion === "string" && options.initialQuestion.trim().length > 0) return null;
+
+  const parentLatestSeq = parseValidForkSeq(options.parentLatestSeq);
+  let best: { candidate: T; forkSeq: number; recency: number; index: number } | null = null;
+
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
+    if (!candidate?.id || candidate.archivedAt) continue;
+    const metadata = candidate.metadata ?? {};
+    if (sideChatSource({ metadata }) !== parentId) continue;
+    if (candidate.parentAgent?.id && candidate.parentAgent.id !== parentId) continue;
+    if (candidate.parentAgentId && candidate.parentAgentId !== parentId) continue;
+
+    if (candidate.status !== undefined && candidate.status !== "idle") continue;
+    if (candidate.backgroundWork?.count) continue;
+    if (candidate.activeTurn || candidate.nextTurnPending) continue;
+    if (candidate.attentionReason === "permission" || candidate.attentionReason === "error") continue;
+
+    if (candidate.lastUserMessageAt) continue;
+    if (metadata[asideHasMessagesKey] === true) continue;
+    if (candidate.timelineEmpty === false) continue;
+    if (options.requireTimelineVerified && candidate.timelineEmpty !== true) continue;
+
+    const rawQuote = metadata[forkQuoteKey];
+    if (typeof rawQuote === "string" && rawQuote.trim().length > 0) continue;
+
+    const forkSeq = parseValidForkSeq(metadata[forkSeqKey]);
+    if (parentLatestSeq !== null && parentLatestSeq > 0) {
+      if (forkSeq === null || forkSeq < parentLatestSeq) continue;
+    }
+
+    const forkRank = forkSeq ?? -1;
+    const recency = Math.max(
+      parseTimestampMs(candidate.updatedAt),
+      parseTimestampMs(candidate.lastActivityAt),
+      parseTimestampMs(candidate.createdAt),
+    );
+    if (
+      !best ||
+      forkRank > best.forkSeq ||
+      (forkRank === best.forkSeq && recency > best.recency)
+    ) {
+      best = { candidate, forkSeq: forkRank, recency, index };
+    }
+  }
+
+  return best?.candidate ?? null;
 }
 
 /** The list's cached empty state is only a hint. Check each target just before archiving. */
@@ -119,7 +313,7 @@ export async function archiveEmptySideChats(
       const metadata = agent.metadata ?? {};
       if (
         sideChatSource({ metadata }) !== parentId ||
-        agent.archivedAt || agent.status !== "idle" || agent.backgroundWork?.count ||
+        agent.archivedAt || (agent.status !== "idle" && agent.status !== "closed") || agent.backgroundWork?.count ||
         agent.lastUserMessageAt || agent.activeTurn || agent.nextTurnPending || metadata[asideHasMessagesKey]
       ) {
         skipped.push(id);
@@ -169,7 +363,6 @@ export function asideDisplayTitle(agent: {
 }
 
 export function relatedGroup(agent: RelatedAgentLike, hostId: string, parentId: string) {
-  if (agent.status === "closed") return null;
   if (agent.parentAgent?.hostId !== hostId || agent.parentAgent.id !== parentId) return null;
   if (typeof agent.metadata[reviewSourceKey] === "string" && agent.metadata[reviewSourceKey]) {
     // Keep legacy background reviewer sessions excluded from side chats and subagent progress.
@@ -177,8 +370,10 @@ export function relatedGroup(agent: RelatedAgentLike, hostId: string, parentId: 
   }
   if (sideChatSource(agent) === parentId) {
     // Side chats are created with background: true so they do not pollute native subagent counts.
+    if (agent.archivedAt) return null;
     return "aside" as const;
   }
+  if (agent.status === "closed") return null;
   if (agent.background) return null;
   return workerState(agent).group;
 }
@@ -423,6 +618,8 @@ export interface SideChatClosePlan {
   readonly tabIdsToClose: readonly string[];
   readonly hideExplorer: boolean;
   readonly parentTabId: string | null;
+  readonly parentTabInExplorerId: string | null;
+  readonly parentTabIsSheet: boolean;
 }
 
 export function planSideChatCloseAndReturn(
@@ -433,6 +630,11 @@ export function planSideChatCloseAndReturn(
   const explorerPaneIds = new Set(
     snapshot.panes.filter((pane) => pane.kind === "explorer").map((pane) => pane.id),
   );
+  const mainPaneIds = new Set(
+    snapshot.panes.filter((pane) => pane.kind === "main").map((pane) => pane.id),
+  );
+  const isInExplorerPane = (paneId: string | null): boolean =>
+    paneId !== null && (explorerPaneIds.has(paneId) || (mainPaneIds.size > 0 && !mainPaneIds.has(paneId)));
   const sideChatTabs = snapshot.tabs.filter(
     (tab) => tab.panelId === "paseo/agent" && tab.params.agentId === sideChatAgentId,
   );
@@ -440,22 +642,45 @@ export function planSideChatCloseAndReturn(
   const hideExplorer =
     snapshot.explorer.visible &&
     (sideChatTabs.length === 0 ||
-      sideChatTabs.some((tab) => tab.paneId === null || explorerPaneIds.has(tab.paneId)));
-  const parentTab =
-    snapshot.tabs.find(
-      (tab) =>
-        tab.panelId === "paseo/agent" &&
-        tab.params.agentId === parentAgentId &&
-        tab.paneId !== null &&
-        !explorerPaneIds.has(tab.paneId),
-    ) ??
-    snapshot.tabs.find(
-      (tab) => tab.panelId === "paseo/agent" && tab.params.agentId === parentAgentId,
-    );
+      sideChatTabs.some((tab) => tab.paneId === null || isInExplorerPane(tab.paneId)));
+  const parentTabs = snapshot.tabs.filter(
+    (tab) => tab.panelId === "paseo/agent" && tab.params.agentId === parentAgentId,
+  );
+  const parentInMain = parentTabs.find(
+    (tab) => tab.paneId !== null && !isInExplorerPane(tab.paneId),
+  );
+  const parentInSheet = parentInMain
+    ? undefined
+    : parentTabs.find((tab) => tab.paneId === null);
+  const parentInExplorer =
+    parentInMain || parentInSheet
+      ? undefined
+      : parentTabs.find((tab) => isInExplorerPane(tab.paneId));
+
+  if (parentInMain) {
+    return {
+      tabIdsToClose,
+      hideExplorer,
+      parentTabId: parentInMain.id,
+      parentTabInExplorerId: null,
+      parentTabIsSheet: false,
+    };
+  }
+  if (parentInSheet) {
+    return {
+      tabIdsToClose,
+      hideExplorer,
+      parentTabId: parentInSheet.id,
+      parentTabInExplorerId: null,
+      parentTabIsSheet: true,
+    };
+  }
 
   return {
     tabIdsToClose,
     hideExplorer,
-    parentTabId: parentTab?.id ?? null,
+    parentTabId: null,
+    parentTabInExplorerId: parentInExplorer?.id ?? null,
+    parentTabIsSheet: false,
   };
 }
