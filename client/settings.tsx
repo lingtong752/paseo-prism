@@ -4,7 +4,16 @@ import { useSettings, useTranslation, type PluginSurfaceProps } from "@getpaseo/
 import { Icon, ScrollView, SettingsCard, SettingsSection, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { z } from "zod";
+import {
+  CHAT_TYPOGRAPHY_FINE_TUNE_KEYS,
+  chatTypographySettings,
+  defaultChatTypographyPrefs,
+  summarizeChatTypographyCustomizations,
+  type ChatDensityMode,
+  type ChatTypographyPrefs,
+} from "../shared/chat-typography-settings";
 import { matterOrchestrationSettings } from "../shared/matter-settings";
+import { useSyncChatTypography } from "./chat-typography-bridge";
 import { companionIcons } from "./icons";
 import { MatterOrchestrationSettingsSection } from "./matter/settings-section";
 import { prismMessages } from "./messages";
@@ -35,6 +44,13 @@ export const SIDEBAR_ADVANCED_DETAIL_KEYS = [
   "diffStat",
   "showBackgroundWorkspaces",
 ] as const satisfies readonly (keyof SidebarDisplayPrefs)[];
+
+const CHAT_TYPOGRAPHY_SUB_SWITCHES = [
+  ["quietProcessRails", "chatTypographyQuietProcess", "chatTypographyQuietProcessHint"],
+  ["distinctLinks", "chatTypographyDistinctLinks", "chatTypographyDistinctLinksHint"],
+  ["compactUserBubble", "chatTypographyCompactBubble", "chatTypographyCompactBubbleHint"],
+  ["compactTablesAndCode", "chatTypographyCompactTablesCode", "chatTypographyCompactTablesCodeHint"],
+] as const;
 
 export type SidebarAdvancedDetailKey = (typeof SIDEBAR_ADVANCED_DETAIL_KEYS)[number];
 
@@ -113,6 +129,10 @@ export function preferenceMessageKey(disabled: "sideDisabled" | "visualDisabled"
   return preferenceIssue ?? disabled;
 }
 
+export function areCompanionPreferencesReady(): boolean {
+  return preferenceIssue === null;
+}
+
 export function getLatestCompanionPreferences(): CompanionPreferences {
   return latestCompanionPreferences;
 }
@@ -121,6 +141,228 @@ export function useCompanionPreferences(): CompanionPreferences {
   const state = useSettings(preferencesSettings);
   observePreferences(state);
   return latestCompanionPreferences;
+}
+
+export function ChatTypographySettingsSection({
+  theme,
+  compact,
+  platform,
+  defaultAdvancedExpanded = false,
+}: {
+  theme: Theme;
+  compact: boolean;
+  platform?: string;
+  defaultAdvancedExpanded?: boolean;
+}) {
+  const settings = useSettings(chatTypographySettings);
+  const toast = useToast();
+  const { t } = useTranslation(prismMessages);
+  const [expanded, setExpanded] = useState(defaultAdvancedExpanded);
+  const [queue, setQueue] = useState<Partial<ChatTypographyPrefs>[]>([]);
+  const inFlight = useRef(false);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [saved, setSaved] = useState<{ revision: string; count: number } | null>(null);
+
+  const disabled = settings.status !== "ready";
+  const current = settings.status === "ready" ? settings.values : defaultChatTypographyPrefs;
+  const values = queue.reduce<ChatTypographyPrefs>((base, edit) => ({ ...base, ...edit }), current);
+  useSyncChatTypography(values, platform);
+
+  const summary = summarizeChatTypographyCustomizations(values);
+  const summaryText =
+    summary.customizedCount > 0
+      ? t("sidebarAdvancedSummaryCustom", { count: summary.customizedCount })
+      : t("sidebarAdvancedSummaryDefault");
+
+  function patchTypography(next: Partial<ChatTypographyPrefs>) {
+    if (!disabled) setQueue((items) => [...items, next]);
+  }
+
+  function handleResetFineTune() {
+    if (disabled) return;
+    const resetPatch: Partial<ChatTypographyPrefs> = {};
+    for (const key of CHAT_TYPOGRAPHY_FINE_TUNE_KEYS) {
+      (resetPatch as Record<string, unknown>)[key] = defaultChatTypographyPrefs[key];
+    }
+    patchTypography(resetPatch);
+  }
+
+  useEffect(() => {
+    if (saveFailed) {
+      toast.error(
+        (settings.status === "ready" && settings.saveError) || t("saveSettingsFailed"),
+      );
+      setSaveFailed(false);
+      return;
+    }
+    if (settings.status !== "ready") return;
+    if (settings.saving || inFlight.current) return;
+    if (saved) {
+      if (saved.revision === settings.revision) return;
+      setQueue((items) => items.slice(saved.count));
+      setSaved(null);
+      return;
+    }
+    if (!queue.length) return;
+    const drain = () => setQueue((items) => items.slice(queue.length));
+    const keys = Object.keys(values) as (keyof ChatTypographyPrefs)[];
+    if (keys.every((key) => values[key] === current[key])) {
+      drain();
+      return;
+    }
+    inFlight.current = true;
+    const revision = settings.revision;
+    void settings
+      .save(values, revision)
+      .catch(() => false)
+      .then((ok) => {
+        inFlight.current = false;
+        if (ok) {
+          setSaved({ revision, count: queue.length });
+        } else {
+          drain();
+          setSaveFailed(true);
+        }
+      });
+  }, [settings, current, queue, saved, saveFailed, values, t, toast]);
+
+  return (
+    <SettingsSection
+      title={t("chatTypographyTitle")}
+      info={
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {t("chatTypographyHint")}
+        </Text>
+      }
+    >
+      <SettingsCard>
+        <SettingsSwitch
+          label={t("chatTypographyEnable")}
+          hint={t("chatTypographyEnableHint")}
+          value={values.enabled}
+          disabled={disabled}
+          onValueChange={(value) => patchTypography({ enabled: value })}
+        />
+
+        <View
+          style={[
+            styles.subGroupBlock,
+            compact && styles.subGroupBlockCompact,
+            { borderBottomColor: theme.colors.border },
+          ]}
+        >
+          <Text style={captionStyle(theme)}>{t("chatTypographyDensity")}</Text>
+          <View style={styles.optionBtns}>
+            {(
+              [
+                ["tight", t("chatTypographyDensityTight")],
+                ["efficient", t("chatTypographyDensityEfficient")],
+                ["balanced", t("chatTypographyDensityBalanced")],
+              ] as const satisfies readonly (readonly [ChatDensityMode, string])[]
+            ).map(([mode, label]) => (
+              <CompactButton
+                key={mode}
+                label={label}
+                active={values.density === mode}
+                disabled={disabled || !values.enabled}
+                theme={theme}
+                compact={compact}
+                testID={`settings-chat-density-${mode}`}
+                onPress={() => patchTypography({ density: mode })}
+              />
+            ))}
+          </View>
+        </View>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded }}
+          onPress={() => setExpanded((open) => !open)}
+          testID="settings-chat-typography-advanced-toggle"
+          style={[
+            styles.collapseHeader,
+            compact && styles.collapseHeaderCompact,
+            expanded && {
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: theme.colors.border,
+            },
+          ]}
+        >
+          <View style={styles.collapseHeaderMain}>
+            <Text style={headingStyle(theme)}>{t("chatTypographyFineTune")}</Text>
+            <View
+              style={[
+                styles.summaryBadge,
+                {
+                  borderColor:
+                    summary.customizedCount > 0 ? theme.colors.accent : theme.colors.border,
+                  backgroundColor:
+                    summary.customizedCount > 0 ? theme.colors.surface2 : theme.colors.surface1,
+                },
+              ]}
+            >
+              <Text
+                testID="settings-chat-typography-advanced-summary"
+                style={[
+                  styles.summaryBadgeText,
+                  {
+                    color:
+                      summary.customizedCount > 0
+                        ? theme.colors.accent
+                        : theme.colors.foregroundMuted,
+                  },
+                ]}
+              >
+                {summaryText}
+              </Text>
+            </View>
+          </View>
+          <View style={styles.collapseHeaderAction}>
+            <Text style={[styles.collapseActionText, { color: theme.colors.foregroundMuted }]}>
+              {t(expanded ? "collapseSection" : "expandSection")}
+            </Text>
+            {Icon ? (
+              <Icon
+                icon={expanded ? companionIcons.chevronUp : companionIcons.chevronDown}
+                size={13}
+                color={theme.colors.foregroundMuted}
+              />
+            ) : null}
+          </View>
+        </Pressable>
+
+        {expanded ? (
+          <View style={styles.advancedBody} testID="settings-chat-typography-advanced-body">
+            {summary.customizedCount > 0 ? (
+              <View style={[styles.fieldsGroupHeader, compact && styles.fieldsGroupHeaderCompact]}>
+                <Text style={[styles.subGroupLabel, { color: theme.colors.foregroundMuted }]}>
+                  {t("chatTypographyFineTune")}
+                </Text>
+                <CompactButton
+                  label={t("sidebarAdvancedReset")}
+                  disabled={disabled}
+                  theme={theme}
+                  compact={compact}
+                  testID="settings-chat-typography-reset"
+                  onPress={handleResetFineTune}
+                />
+              </View>
+            ) : null}
+            {CHAT_TYPOGRAPHY_SUB_SWITCHES.map(([key, labelKey, hintKey]) => (
+              <SettingsSwitch
+                key={key}
+                label={t(labelKey)}
+                hint={t(hintKey)}
+                value={Boolean(values[key])}
+                disabled={disabled || !values.enabled}
+                onValueChange={(nextValue) => patchTypography({ [key]: nextValue })}
+              />
+            ))}
+          </View>
+        ) : null}
+      </SettingsCard>
+    </SettingsSection>
+  );
 }
 
 export function SidebarDisplayAdvancedSection({
@@ -559,6 +801,7 @@ export function CompanionSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           <CompactButton theme={theme} label={t("retry")} onPress={() => void settings.reload()} />
         </View>
       )}
+      <ChatTypographySettingsSection theme={theme} compact={layout.compact} platform={layout.platform} />
       <SidebarDisplayAdvancedSection theme={theme} compact={layout.compact} />
       {!values.enableMatterBoard && (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{t("orchestrationScope")}</Text>

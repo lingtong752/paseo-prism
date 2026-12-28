@@ -86,7 +86,7 @@ const makeCandidate = (overrides = {}) => ({
   ...overrides,
 });
 
-test("findReusableEmptySideChat 命中同父会话对齐的空旁聊，并在父会话推进后拒绝旧空壳", () => {
+test("findReusableEmptySideChat 始终优先命中同父会话已有空旁聊（含父会话推进、无游标及 initializing/closed 空壳）", () => {
   const aligned = makeCandidate({ id: "aside-aligned", metadata: { [sourceKey]: "parent-1", [forkSeqKey]: 12 } });
   const stale = makeCandidate({
     id: "aside-stale",
@@ -94,6 +94,16 @@ test("findReusableEmptySideChat 命中同父会话对齐的空旁聊，并在父
     metadata: { [sourceKey]: "parent-1", [forkSeqKey]: 10 },
   });
   const unpinned = makeCandidate({ id: "aside-unpinned", metadata: { [sourceKey]: "parent-1" } });
+  const closedEmpty = makeCandidate({
+    id: "aside-closed",
+    status: "closed",
+    metadata: { [sourceKey]: "parent-1", [forkSeqKey]: 15 },
+  });
+  const initializingEmpty = makeCandidate({
+    id: "aside-init",
+    status: "initializing",
+    metadata: { [sourceKey]: "parent-1", [forkSeqKey]: 14 },
+  });
 
   assert.equal(
     findReusableEmptySideChat([stale, aligned, unpinned], {
@@ -104,24 +114,50 @@ test("findReusableEmptySideChat 命中同父会话对齐的空旁聊，并在父
     "aside-aligned",
   );
 
-  // 父会话推进到 13 后，旧空壳（forkSeq=12）与无游标空壳都不再复用
+  // 父会话推进到 13 后，仍应复用已有空旁聊（优先最高 forkSeq 的 idle 空壳），不重复新建
   assert.equal(
     findReusableEmptySideChat([stale, aligned, unpinned], {
       parentAgentId: "parent-1",
       parentLatestSeq: 13,
       requireTimelineVerified: true,
-    }),
-    null,
+    })?.id,
+    "aside-aligned",
   );
 
-  // 父会话尚无消息（parentLatestSeq=0）时，无 forkSeq 的空壳允许复用
+  // 历史无 forkSeq 的空壳在父会话已有消息时同样允许复用
   assert.equal(
     findReusableEmptySideChat([unpinned], {
       parentAgentId: "parent-1",
-      parentLatestSeq: 0,
+      parentLatestSeq: 13,
       requireTimelineVerified: true,
     })?.id,
     "aside-unpinned",
+  );
+
+  // 排序优先级：idle > initializing > closed，同状态优先更高 forkSeq
+  assert.equal(
+    findReusableEmptySideChat([closedEmpty, initializingEmpty, stale], {
+      parentAgentId: "parent-1",
+      parentLatestSeq: 20,
+      requireTimelineVerified: true,
+    })?.id,
+    "aside-stale",
+  );
+  assert.equal(
+    findReusableEmptySideChat([closedEmpty, initializingEmpty], {
+      parentAgentId: "parent-1",
+      parentLatestSeq: 20,
+      requireTimelineVerified: true,
+    })?.id,
+    "aside-init",
+  );
+  assert.equal(
+    findReusableEmptySideChat([closedEmpty], {
+      parentAgentId: "parent-1",
+      parentLatestSeq: 20,
+      requireTimelineVerified: true,
+    })?.id,
+    "aside-closed",
   );
 
   // 无法读取父会话最新 seq（null）时，仍可复用干净空旁聊
@@ -135,17 +171,17 @@ test("findReusableEmptySideChat 命中同父会话对齐的空旁聊，并在父
   );
 });
 
-test("findReusableEmptySideChat 对带 forkQuote、带初始提问、已有消息、非 idle 或跨父会话的候选一律不复用", () => {
+test("findReusableEmptySideChat 允许带初始提问复用干净空壳，但对带 forkQuote、已有消息、运行/报错态或跨父会话一律不复用", () => {
   const clean = makeCandidate();
 
-  // 调用方传入划词引用或初始问题时不复用
+  // 调用方传入划词引用时不复用；传入初始提问时允许复用干净空壳
   assert.equal(
     findReusableEmptySideChat([clean], { parentAgentId: "parent-1", parentLatestSeq: 12, quote: "选中段落" }),
     null,
   );
   assert.equal(
-    findReusableEmptySideChat([clean], { parentAgentId: "parent-1", parentLatestSeq: 12, initialQuestion: "解释一下" }),
-    null,
+    findReusableEmptySideChat([clean], { parentAgentId: "parent-1", parentLatestSeq: 12, initialQuestion: "解释一下" })?.id,
+    "aside-1",
   );
 
   // 候选本身不符合空旁聊条件时不复用
@@ -157,7 +193,7 @@ test("findReusableEmptySideChat 对带 forkQuote、带初始提问、已有消�
     makeCandidate({ id: "timeline-unverified", timelineEmpty: undefined }),
     makeCandidate({ id: "archived", archivedAt: "2026-12-26T00:02:00.000Z" }),
     makeCandidate({ id: "running", status: "running" }),
-    makeCandidate({ id: "closed", status: "closed" }),
+    makeCandidate({ id: "error", status: "error" }),
     makeCandidate({ id: "permission", attentionReason: "permission" }),
     makeCandidate({ id: "bg-work", backgroundWork: { count: 1 } }),
     makeCandidate({ id: "active-turn", activeTurn: { turnId: "t1" } }),
@@ -206,7 +242,7 @@ test("isSideChatArchiveGuarded 仅对 running / permission（含 initializing �
   assert.equal(isSideChatArchiveGuarded({ status: "idle", attentionReason: "finished", backgroundWork: { count: 0 } }), false);
 });
 
-test("resolveOrCreateSideChat 与 launchSideChat：无引用无提问复用空壳，父推进或带提问新建", async () => {
+test("resolveOrCreateSideChat 与 launchSideChat：已有空壳始终定位复用并在父推进时同步上下文，支持分页与并发去重", async () => {
   const pillMod = transpileAndRun("client/companion/pill.tsx", {
     react: {
       useCallback: (fn) => fn,
@@ -241,19 +277,34 @@ test("resolveOrCreateSideChat 与 launchSideChat：无引用无提问复用空�
   let createdCount = 0;
   const createdPayloads = [];
   const sentMessages = [];
+  const metadataPatches = [];
+  const reloadedIds = [];
   const existingEmpty = makeCandidate({
     id: "aside-reusable",
     parentAgent: { hostId: "local", id: "main-1" },
     metadata: { [sourceKey]: "main-1", [forkSeqKey]: 20 },
   });
   let existingTimelineEntries = [];
+  let existingStatus = "idle";
+  let listPages = null;
+  let setMetadataImpl = async (id, patch) => {
+    metadataPatches.push({ id, patch });
+    existingEmpty.metadata = { ...existingEmpty.metadata, ...patch };
+  };
+  let reloadImpl = async (id) => {
+    reloadedIds.push(id);
+    return { agent: existingEmpty };
+  };
 
   const paseo = {
     agents: {
-      list: async ({ filter }) => {
+      list: async ({ filter, page }) => {
         assert.equal(filter.includeBackground, true);
         assert.equal(filter.includeArchived, false);
-        return { entries: [{ agent: existingEmpty }] };
+        if (listPages) {
+          return listPages(page?.cursor);
+        }
+        return { entries: [{ agent: { ...existingEmpty, status: existingStatus } }], pageInfo: { hasMore: false, nextCursor: null } };
       },
       ref: (target) => {
         const id = typeof target === "string" ? target : target.id;
@@ -269,10 +320,12 @@ test("resolveOrCreateSideChat 与 launchSideChat：无引用无提问复用空�
         }
         return {
           id,
-          refresh: async () => ({ agent: existingEmpty }),
+          refresh: async () => ({ agent: { ...existingEmpty, status: existingStatus } }),
           timeline: {
             refetch: async () => ({ entries: existingTimelineEntries, hasOlder: false }),
           },
+          setMetadata: (patch) => setMetadataImpl(id, patch),
+          reload: () => reloadImpl(id),
           send: async (text) => sentMessages.push({ id, text }),
         };
       },
@@ -291,7 +344,7 @@ test("resolveOrCreateSideChat 与 launchSideChat：无引用无提问复用空�
     },
   };
 
-  // 1. 普通无引用无提问：命中并复用
+  // 1. 普通无引用无提问且游标对齐：直接命中复用，不触发多余的 setMetadata / reload
   const reused = await pillMod.resolveOrCreateSideChat({
     paseo,
     workspaceId: "ws-1",
@@ -300,6 +353,8 @@ test("resolveOrCreateSideChat 与 launchSideChat：无引用无提问复用空�
   assert.equal(reused.reused, true);
   assert.equal(reused.id, "aside-reusable");
   assert.equal(createdCount, 0);
+  assert.equal(metadataPatches.length, 0);
+  assert.equal(reloadedIds.length, 0);
 
   // 2. 实测时间线非空（即便 metadata 尚未标 asideHasMessagesKey）：拒绝复用并新建
   existingTimelineEntries = [{ item: { type: "user_message", text: "已有提问" } }];
@@ -312,7 +367,7 @@ test("resolveOrCreateSideChat 与 launchSideChat：无引用无提问复用空�
   assert.equal(createdCount, 1);
   assert.equal(createdPayloads.at(-1).metadata[forkSeqKey], 20);
 
-  // 3. 恢复时间线为空，但父会话推进到 21：旧空壳（forkSeq=20）过期，按新 seq=21 新建
+  // 3. 恢复时间线为空，且父会话推进到 21：仍复用旧空壳（不新建），同步更新 forkSeq=21 并 reload 刷新上下文
   existingTimelineEntries = [];
   parentSeq = 21;
   const afterAdvance = await pillMod.resolveOrCreateSideChat({
@@ -320,12 +375,72 @@ test("resolveOrCreateSideChat 与 launchSideChat：无引用无提问复用空�
     workspaceId: "ws-1",
     parentAgentId: "main-1",
   });
-  assert.equal(afterAdvance.reused, false);
+  assert.equal(afterAdvance.reused, true);
+  assert.equal(afterAdvance.id, "aside-reusable");
+  assert.equal(createdCount, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(metadataPatches.at(-1))), { id: "aside-reusable", patch: { [forkSeqKey]: 21 } });
+  assert.deepEqual(reloadedIds, ["aside-reusable"]);
+
+  // 3b. closed 空壳遇到父会话推进到 25：复用并仅同步 forkSeq，不调用 reload（打开时由宿主 resume 重新注入）
+  existingStatus = "closed";
+  parentSeq = 25;
+  const reusedClosed = await pillMod.resolveOrCreateSideChat({
+    paseo,
+    workspaceId: "ws-1",
+    parentAgentId: "main-1",
+  });
+  assert.equal(reusedClosed.reused, true);
+  assert.equal(reusedClosed.id, "aside-reusable");
+  assert.equal(createdCount, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(metadataPatches.at(-1))), { id: "aside-reusable", patch: { [forkSeqKey]: 25 } });
+  assert.deepEqual(reloadedIds, ["aside-reusable"]);
+  existingStatus = "idle";
+
+  // 3c. 分页查找：空旁聊位于第 2 页时仍能定位复用
+  listPages = (cursor) =>
+    !cursor
+      ? { entries: [], pageInfo: { hasMore: true, nextCursor: "page-2" } }
+      : { entries: [{ agent: { ...existingEmpty, status: "idle" } }], pageInfo: { hasMore: false, nextCursor: null } };
+  const reusedPage2 = await pillMod.resolveOrCreateSideChat({
+    paseo,
+    workspaceId: "ws-1",
+    parentAgentId: "main-1",
+  });
+  assert.equal(reusedPage2.reused, true);
+  assert.equal(reusedPage2.id, "aside-reusable");
+  listPages = null;
+
+  // 3d. setMetadata / reload 异常时降级容错，依然定位复用已有空壳且不新建
+  parentSeq = 26;
+  const origSetMetadata = setMetadataImpl;
+  const origReload = reloadImpl;
+  setMetadataImpl = async () => { throw new Error("metadata readonly"); };
+  reloadImpl = async () => { throw new Error("reload unsupported"); };
+  const reusedFallback = await pillMod.resolveOrCreateSideChat({
+    paseo,
+    workspaceId: "ws-1",
+    parentAgentId: "main-1",
+  });
+  assert.equal(reusedFallback.reused, true);
+  assert.equal(reusedFallback.id, "aside-reusable");
+  assert.equal(createdCount, 1);
+  setMetadataImpl = origSetMetadata;
+  reloadImpl = origReload;
+
+  // 3e. 并发双击新建（无空壳时）：去重为单次创建，第二个调用直接复用同一个新会话
+  existingTimelineEntries = [{ item: { type: "user_message", text: "非空" } }];
+  const [firstConcurrent, secondConcurrent] = await Promise.all([
+    pillMod.resolveOrCreateSideChat({ paseo, workspaceId: "ws-1", parentAgentId: "main-1" }),
+    pillMod.resolveOrCreateSideChat({ paseo, workspaceId: "ws-1", parentAgentId: "main-1" }),
+  ]);
   assert.equal(createdCount, 2);
-  assert.equal(createdPayloads.at(-1).metadata[forkSeqKey], 21);
+  assert.equal(firstConcurrent.id, secondConcurrent.id);
+  assert.equal(firstConcurrent.reused, false);
+  assert.equal(secondConcurrent.reused, true);
+  existingTimelineEntries = [];
 
   // 4. 通过 index.client.tsx 的 /side、/btw、Mod+Alt+A 验证 launchSideChat 行为
-  parentSeq = 20;
+  parentSeq = 25;
   const contributions = new Map();
   const toasts = [];
   const opened = [];
@@ -381,11 +496,298 @@ test("resolveOrCreateSideChat 与 launchSideChat：无引用无提问复用空�
   assert.equal(opened.at(-1).id, "aside-reusable");
   assert.equal(toasts.length, 2);
 
-  // /btw 带具体提问：不复用，新建并发送问题
+  // /btw 带具体提问：同样复用已有空旁聊并把问题发入其中（不留孤儿空壳）
+  parentSeq = 28;
   await contributions.get("btw").onSubmit({ agent: parentSnapshot, args: "帮我检查日志", workspaceLayout: wsLayout, paseo });
-  assert.equal(createdCount, 3);
-  assert.equal(opened.at(-1).id, "aside-new-3");
-  assert.deepEqual(sentMessages.at(-1), { id: "aside-new-3", text: "帮我检查日志" });
+  assert.equal(createdCount, 2);
+  assert.equal(opened.at(-1).id, "aside-reusable");
+  assert.deepEqual(JSON.parse(JSON.stringify(metadataPatches.at(-1))), { id: "aside-reusable", patch: { [forkSeqKey]: 28 } });
+  assert.deepEqual(sentMessages.at(-1), { id: "aside-reusable", text: "帮我检查日志" });
+});
+
+test("SideChatListPopover 点击「+ 新建」：行探测瞬态失败不误标非空，父会话推进时仍定位复用已有空旁聊", async () => {
+  const states = new Map();
+  const refs = new Map();
+  const ranEffects = new Set();
+  let activeComponent = "";
+  let slotCursor = 0;
+
+  function useState(initial) {
+    const key = `${activeComponent}:${slotCursor++}`;
+    if (!states.has(key)) states.set(key, typeof initial === "function" ? initial() : initial);
+    return [
+      states.get(key),
+      (next) => {
+        const prev = states.get(key);
+        states.set(key, typeof next === "function" ? next(prev) : next);
+      },
+    ];
+  }
+  function useRef(initial) {
+    const key = `${activeComponent}:ref:${slotCursor++}`;
+    if (!refs.has(key)) refs.set(key, { current: initial });
+    return refs.get(key);
+  }
+  function useEffect(effect) {
+    const key = `${activeComponent}:eff:${slotCursor++}`;
+    if (ranEffects.has(key)) return;
+    ranEffects.add(key);
+    effect();
+  }
+
+  const emptySideChat = makeCandidate({
+    id: "sc-empty",
+    title: null,
+    metadata: { [sourceKey]: "parent-1", [forkSeqKey]: 9644 },
+  });
+  const nonEmptySideChat = makeCandidate({
+    id: "sc-used",
+    title: "已对话旁聊",
+    lastUserMessageAt: "2026-12-28T03:45:00.000Z",
+    metadata: { [sourceKey]: "parent-1", [forkSeqKey]: 9626, [asideHasMessagesKey]: true },
+  });
+  const agentsById = { "sc-empty": emptySideChat, "sc-used": nonEmptySideChat };
+  const asideRefs = [
+    { kind: "agent", hostId: "local", id: "sc-empty", key: "sc-empty" },
+    { kind: "agent", hostId: "local", id: "sc-used", key: "sc-used" },
+  ];
+
+  let emptyTimelineCalls = 0;
+  let createdCount = 0;
+  let popoverClosed = false;
+  const openedTabs = [];
+  const focusedComposers = [];
+  const toastEvents = [];
+  const metadataPatches = [];
+  const reloadedIds = [];
+
+  const pillMod = transpileAndRun("client/companion/pill.tsx", {
+    react: {
+      useState,
+      useRef,
+      useCallback: (fn) => fn,
+      useMemo: (fn) => fn(),
+      useEffect,
+      useId: () => "id",
+    },
+    "react/jsx-runtime": {
+      jsx: (type, props) => ({ type, props }),
+      jsxs: (type, props) => ({ type, props }),
+      Fragment: "Fragment",
+    },
+    "react-native": { Pressable: "Pressable", StyleSheet: { create: (s) => s }, Text: "Text", View: "View" },
+    "@getpaseo/plugin/client": {
+      useAgent: (ref, select) => {
+        const id = typeof ref === "string" ? ref : ref.id;
+        return id === "parent-1" ? true : select(agentsById[id]);
+      },
+      useAgents: () => [{ key: "aside", items: asideRefs }],
+      useHosts: () => [{ serverId: "local", status: "online" }],
+      usePaseo: () => ({
+        agents: {
+          ref: (target) => {
+            const id = typeof target === "string" ? target : target.id;
+            if (id === "parent-1") {
+              return {
+                refresh: async () => ({ agent: { id: "parent-1", provider: "codex", model: "gpt-5.4", status: "running", metadata: {} } }),
+                timeline: { refetch: async () => ({ entries: [{ seqEnd: 9645 }], hasOlder: true }) },
+              };
+            }
+            return {
+              id,
+              refresh: async () => ({ agent: agentsById[id] }),
+              timeline: {
+                refetch: async () => {
+                  if (id === "sc-empty") {
+                    emptyTimelineCalls += 1;
+                    // 首次在行渲染内瞬态报错，第二次在点击「+ 新建」核验时恢复返回空时间线
+                    if (emptyTimelineCalls === 1) return { error: "transient timeout", entries: [], hasOlder: false };
+                    return { entries: [], hasOlder: false };
+                  }
+                  return { entries: [{ item: { type: "user_message", text: "hi" } }], hasOlder: false };
+                },
+              },
+              setMetadata: async (patch) => {
+                metadataPatches.push({ id, patch });
+              },
+              reload: async () => {
+                reloadedIds.push(id);
+                return { agent: agentsById[id] };
+              },
+            };
+          },
+        },
+        workspaces: {
+          ref: () => ({
+            agents: {
+              create: async () => {
+                createdCount += 1;
+                return { id: `unexpected-new-${createdCount}` };
+              },
+            },
+          }),
+        },
+      }),
+      useTranslation: () => ({
+        locale: "zh-CN",
+        t: (key) => companionMessages.resources["zh-CN"][key] ?? key,
+      }),
+      useWorkspaceLayout: () => null,
+    },
+    "@getpaseo/plugin/client/ui": {
+      Icon: "Icon",
+      ScrollView: "ScrollView",
+      useToast: () => ({
+        show: (message, options) => toastEvents.push({ message, variant: options?.variant }),
+        error: (message) => toastEvents.push({ message, variant: "error" }),
+      }),
+    },
+    "../../shared/contracts": { forkQuoteKey, forkSeqKey, sideChatLocaleKey },
+    "../icons": { companionIcons: { archive: "archive", plus: "plus", sideChat: "sideChat" } },
+    "../settings": { useCompanionPreferences: () => ({ enableCompanion: true }) },
+    "../status/comet-border": {
+      CometCardFrame: "CometCardFrame",
+      isDarkTheme: () => false,
+      statusSurfaceColors: () => ({
+        backgroundColor: "#fff",
+        solidBackgroundColor: "#fff",
+        borderColor: "#ccc",
+        barColor: "#2563eb",
+        accentColor: "#2563eb",
+      }),
+    },
+    "../status/display-prefs": { useSidebarDisplayPrefs: () => ({ runningEffect: "comet" }) },
+    "../status/messages": { statusMessages: { resources: { en: {}, "zh-CN": {} } } },
+    "../status/model": {
+      classifyAgentLiveStatus,
+      formatSideChatPillPresentation: () => ({ label: "旁聊 · 2", tone: "idle", dotColor: "foregroundMuted" }),
+    },
+    "../status/status-pill": { StatusComposerPill: "StatusComposerPill" },
+    "../status/unread-tracker": {
+      explorerAgentId: () => null,
+      isSideChatUnread: () => false,
+      markSideChatViewed() {},
+      useSideChatObservations() {},
+      useSideChatUnreadVersion() {},
+    },
+    "./messages": { companionMessages, formatRelativeTime: () => "刚刚" },
+    "./model": {
+      asideDisplayTitle: (a) => a.title || "",
+      asideHasMessagesKey,
+      asideTitleKey: "paseo-companion.aside-title",
+      canLaunchSideChat,
+      extractLatestTimelineSeq,
+      findReusableEmptySideChat,
+      isGenericAsideTitle: () => true,
+      isSideChatArchiveGuarded,
+      SIDE_CHAT_ARCHIVE_CONFIRM_MS,
+      sourceKey,
+      stripMarkdownForPreview: (s) => s,
+      truncateCodePoints: (s) => ({ text: s, truncated: false }),
+      workerState: () => ({ group: "idle", color: "foregroundMuted" }),
+    },
+  });
+
+  const client = {
+    i18n: {
+      locale: "zh-CN",
+      t: (_mod, key) => companionMessages.resources["zh-CN"][key] ?? key,
+    },
+    workspaceLayout: () => ({
+      get: () => ({ explorer: { visible: false }, panes: [{ id: "main", kind: "main" }], tabs: [] }),
+      open: (target, options) => openedTabs.push({ target, options }),
+      explorer: { show() {} },
+    }),
+    composers: ({ agentId }) => [{ focus: async () => focusedComposers.push(agentId) }],
+  };
+
+  const theme = {
+    colors: {
+      foreground: "#111",
+      foregroundMuted: "#666",
+      border: "#ddd",
+      surface0: "#fff",
+      surface1: "#f8f8f8",
+      surface2: "#eee",
+      accent: "#2563eb",
+      statusSuccess: "#15803d",
+      statusWarning: "#b45309",
+      statusDanger: "#dc2626",
+    },
+  };
+
+  const Pill = pillMod.createSideChatComposerPill(client);
+  let PopoverComponent;
+  activeComponent = "pill";
+  slotCursor = 0;
+  const pillTree = Pill({
+    agentId: "parent-1",
+    workspaceId: "ws-1",
+    host: { id: "local" },
+    theme,
+    layout: { compact: false, platform: "web" },
+    openPopover: (comp) => { PopoverComponent = comp; },
+  });
+  pillTree.props.onPress();
+
+  function findByTestId(node, testId) {
+    if (!node || typeof node !== "object") return null;
+    if (node.props?.testID === testId) return node;
+    const children = node.props?.children;
+    if (Array.isArray(children)) {
+      for (const child of children) {
+        const hit = findByTestId(child, testId);
+        if (hit) return hit;
+      }
+    } else if (children) {
+      return findByTestId(children, testId);
+    }
+    return null;
+  }
+
+  function renderPopover() {
+    activeComponent = "popover";
+    slotCursor = 0;
+    const tree = PopoverComponent({
+      agentId: "parent-1",
+      workspaceId: "ws-1",
+      host: { id: "local" },
+      theme,
+      layout: { compact: false, platform: "web" },
+      close: () => { popoverClosed = true; },
+    });
+    function walk(node) {
+      if (!node || typeof node !== "object") return;
+      if (typeof node.type === "function" && node.props?.reference?.id) {
+        activeComponent = `row:${node.props.reference.id}`;
+        slotCursor = 0;
+        node.type(node.props);
+        return;
+      }
+      const children = node.props?.children;
+      if (Array.isArray(children)) children.forEach(walk);
+      else if (children) walk(children);
+    }
+    walk(tree);
+    return tree;
+  }
+
+  // 首帧渲染：sc-empty 的行探测触发瞬态失败（应上报 null 而非 false），随后重新渲染点击「+ 新建」
+  renderPopover();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const popoverTree = renderPopover();
+  const newBtn = findByTestId(popoverTree, "sidechat-popover-new");
+  assert.ok(newBtn, "应渲染 + 新建按钮");
+  newBtn.props.onPress();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(createdCount, 0, "已有空旁聊时不得新建第二个会话");
+  assert.equal(popoverClosed, true);
+  assert.equal(openedTabs.at(-1)?.target?.params?.agentId, "sc-empty");
+  assert.deepEqual(focusedComposers, ["sc-empty"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(metadataPatches)), [{ id: "sc-empty", patch: { [forkSeqKey]: 9645 } }]);
+  assert.deepEqual(reloadedIds, ["sc-empty"]);
+  assert.equal(toastEvents.at(-1)?.message, companionMessages.resources["zh-CN"].reusedEmptySideChat);
 });
 
 test("SideChatListPopover 归档护栏：idle/unread/error 一键归档，running/permission 需 3.5 秒内二次确认", async (t) => {

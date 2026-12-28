@@ -5,7 +5,11 @@ import {
   atomicWriteTextFile,
   prismPluginDataDir,
   readTextFileIfPresent,
+  sameFileStatFingerprint,
+  statFileFingerprintIfPresent,
+  type FileStatFingerprint,
 } from "../atomic-json-store.ts";
+import { MATTER_ID_LABEL, MATTER_ROLE_LABEL } from "../../shared/matter-domain.ts";
 import type {
   AcceptanceDecision,
   BoardViewMode,
@@ -449,8 +453,8 @@ function normalizeSessionMetaRecord(key: string, raw: unknown): PersistedAgentSe
   const labels = normalizeStringRecord(raw.labels);
   const roleFromField = typeof raw.role === "string" && raw.role.trim() ? raw.role.trim() : null;
   const roleFromLabel =
-    typeof labels["matter.role"] === "string" && labels["matter.role"].trim()
-      ? labels["matter.role"].trim()
+    typeof labels[MATTER_ROLE_LABEL] === "string" && labels[MATTER_ROLE_LABEL].trim()
+      ? labels[MATTER_ROLE_LABEL].trim()
       : null;
 
   return {
@@ -744,7 +748,7 @@ function isFakeMatterIdPlaceholder(
 
 function isWorkerSessionMeta(meta: PersistedAgentSessionMeta | undefined): boolean {
   if (!meta) return false;
-  return meta.role === "worker" || meta.labels?.["matter.role"] === "worker";
+  return meta.role === "worker" || meta.labels?.[MATTER_ROLE_LABEL] === "worker";
 }
 
 function batchMemberSignature(batch: ExecutionBatch): string {
@@ -1211,7 +1215,7 @@ export class MatterBoardStore {
     sessionMeta: {},
   };
   private loaded = false;
-  private diskContent: string | null = null;
+  private diskFingerprint: FileStatFingerprint | null = null;
   private dirty = false;
   private disposed = false;
   private writeRevision = 0;
@@ -1411,7 +1415,7 @@ export class MatterBoardStore {
       const linkedMatterId = this.resolveMatterIdForAgent(agent.id);
       if (linkedMatterId) affectedMatterIds.add(linkedMatterId);
       const labelMatterId =
-        typeof agent.labels?.["matter.id"] === "string" ? agent.labels["matter.id"].trim() : "";
+        typeof agent.labels?.[MATTER_ID_LABEL] === "string" ? agent.labels[MATTER_ID_LABEL].trim() : "";
       if (labelMatterId) affectedMatterIds.add(labelMatterId);
     }
 
@@ -1806,7 +1810,10 @@ export class MatterBoardStore {
         content = await readTextFileIfPresent(source);
         if (content !== null) break;
       }
-      this.diskContent = source === this.filePath ? content : null;
+      this.diskFingerprint =
+        source === this.filePath && content !== null
+          ? await statFileFingerprintIfPresent(this.filePath)
+          : null;
       if (content === null) {
         this.data = {
           version: 2,
@@ -1851,33 +1858,38 @@ export class MatterBoardStore {
       .then(async () => {
         while (this.dirty) {
           const target = this.filePath;
-          const currentDisk = await readTextFileIfPresent(target);
-          if (currentDisk !== this.diskContent) {
-            if (currentDisk !== null) {
-              let remoteData: PersistedDataFile;
-              try {
-                remoteData = parsePersistedDataFile(currentDisk);
-              } catch (parseError) {
-                throw new Error(
-                  `Board state changed externally and is unreadable, refusing overwrite: ${target} (${
-                    parseError instanceof Error ? parseError.message : String(parseError)
-                  })`,
-                );
+          const currentFingerprint = await statFileFingerprintIfPresent(target);
+          if (!sameFileStatFingerprint(currentFingerprint, this.diskFingerprint)) {
+            if (currentFingerprint !== null) {
+              const currentDisk = await readTextFileIfPresent(target);
+              if (currentDisk !== null) {
+                let remoteData: PersistedDataFile;
+                try {
+                  remoteData = parsePersistedDataFile(currentDisk);
+                } catch (parseError) {
+                  throw new Error(
+                    `Board state changed externally and is unreadable, refusing overwrite: ${target} (${
+                      parseError instanceof Error ? parseError.message : String(parseError)
+                    })`,
+                  );
+                }
+                this.data = mergePersistedData(remoteData, this.data);
+                healPersistedData(this.data, { archivedAgentIds: this.archivedAgentIds });
+                this.resolutionTokenCache.clear();
+                this.invalidateCollectionIndexes();
+                this.diskFingerprint = currentFingerprint;
+              } else {
+                this.diskFingerprint = null;
               }
-              this.data = mergePersistedData(remoteData, this.data);
-              healPersistedData(this.data, { archivedAgentIds: this.archivedAgentIds });
-              this.resolutionTokenCache.clear();
-              this.invalidateCollectionIndexes();
-              this.diskContent = currentDisk;
             } else {
-              this.diskContent = null;
+              this.diskFingerprint = null;
             }
           }
           this.pruneData(this.now());
           const snapRevision = this.writeRevision;
           const snapshot = JSON.stringify(this.data);
           await atomicWriteTextFile(target, snapshot);
-          this.diskContent = snapshot;
+          this.diskFingerprint = await statFileFingerprintIfPresent(target);
           if (this.writeRevision === snapRevision) {
             this.dirty = false;
           }
@@ -2938,8 +2950,8 @@ export class MatterBoardStore {
           : null
         : undefined;
     const roleFromLabels =
-      typeof mergedLabels["matter.role"] === "string" && mergedLabels["matter.role"].trim()
-        ? mergedLabels["matter.role"].trim()
+      typeof mergedLabels[MATTER_ROLE_LABEL] === "string" && mergedLabels[MATTER_ROLE_LABEL].trim()
+        ? mergedLabels[MATTER_ROLE_LABEL].trim()
         : null;
 
     const next: PersistedAgentSessionMeta = {

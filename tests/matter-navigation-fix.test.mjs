@@ -7,6 +7,9 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { z } from "zod";
 import {
+  attachLegacyCompanionTabHealer,
+  healLegacyCompanionTabs,
+  installLegacyCompanionTabHealer,
   openMatterAgentFromClient,
   openMatterAgentInMainPane,
 } from "../client/matter/open-agent.ts";
@@ -874,4 +877,324 @@ test("/dispatch blocks worker, side chat, and background/review helper with frie
   assert.match(zhToast, /\/dispatch/);
   assert.match(enToast, /\/dispatch/);
   assert.notEqual(zhToast, enToast);
+});
+
+test("healLegacyCompanionTabs migrates active unavailable paseo-companion/matter-board tab to paseo-prism and closes stale tabs", () => {
+  const events = [];
+  const tabs = [
+    { id: "files", paneId: "explorer", panelId: "paseo/files", params: {}, title: "文件" },
+    { id: "changes_tree", paneId: "explorer", panelId: "paseo/changes", params: {}, title: "更改" },
+    {
+      id: "plugin_workspace_15_paseo-companion_12_matter-board",
+      paneId: "explorer",
+      panelId: "paseo-companion/matter-board",
+      params: {},
+      title: "Plugin unavailable",
+    },
+  ];
+  const layout = {
+    workspaceId: "wks_legacy_active",
+    get: () => ({
+      panes: [
+        { id: "main", kind: "main", tabIds: ["agent_1"], activeTabId: "agent_1" },
+        {
+          id: "explorer",
+          kind: "explorer",
+          tabIds: tabs.map((tab) => tab.id),
+          activeTabId: "plugin_workspace_15_paseo-companion_12_matter-board",
+        },
+      ],
+      tabs,
+      focusedPaneId: "main",
+      focusedTabId: "agent_1",
+      explorer: { visible: true },
+    }),
+    open: (panel, options) => events.push(["open", panel, options]),
+    focus: (tabId) => events.push(["focus", tabId]),
+    close: (tabId) => events.push(["close", tabId]),
+    move: () => {},
+    explorer: { show: () => {}, hide: () => {}, toggle: () => {} },
+    subscribe: () => () => {},
+  };
+
+  const result = healLegacyCompanionTabs(layout, {
+    enableMatterBoard: true,
+    matterPanelId: MATTER_PANEL_ID,
+  });
+
+  assert.equal(result.migratedBoard, true);
+  assert.deepEqual(result.closedTabIds, ["plugin_workspace_15_paseo-companion_12_matter-board"]);
+  assert.deepEqual(events, [
+    ["open", { panelId: MATTER_PANEL_ID }, { placement: { type: "explorer" }, intent: "reveal" }],
+    ["close", "plugin_workspace_15_paseo-companion_12_matter-board"],
+  ]);
+});
+
+test("healLegacyCompanionTabs focuses existing prism board, closes inactive/retired tabs quietly, and leaves healthy companion tabs untouched", () => {
+  const focusEvents = [];
+  const existingBoardLayout = {
+    workspaceId: "wks_both_open",
+    get: () => ({
+      panes: [
+        {
+          id: "explorer",
+          kind: "explorer",
+          tabIds: ["stale_board", "prism_board", "stale_companion"],
+          activeTabId: "stale_board",
+        },
+      ],
+      tabs: [
+        { id: "stale_board", paneId: "explorer", panelId: "paseo-companion/matter-board", params: {}, title: "Plugin unavailable" },
+        { id: "prism_board", paneId: "explorer", panelId: "paseo-prism/matter-board", params: {}, title: "任务看板" },
+        { id: "stale_companion", paneId: "explorer", panelId: "paseo-companion/companion", params: {}, title: "Plugin unavailable" },
+      ],
+      focusedPaneId: "main",
+      focusedTabId: "agent_1",
+      explorer: { visible: true },
+    }),
+    open: () => focusEvents.push(["open"]),
+    focus: (tabId) => focusEvents.push(["focus", tabId]),
+    close: (tabId) => focusEvents.push(["close", tabId]),
+    move: () => {},
+    explorer: { show: () => {}, hide: () => {}, toggle: () => {} },
+    subscribe: () => () => {},
+  };
+  const bothResult = healLegacyCompanionTabs(existingBoardLayout, { enableMatterBoard: true });
+  assert.equal(bothResult.migratedBoard, true);
+  assert.deepEqual(focusEvents, [
+    ["focus", "prism_board"],
+    ["close", "stale_board"],
+    ["close", "stale_companion"],
+  ]);
+
+  const quietEvents = [];
+  const inactiveLayout = {
+    workspaceId: "wks_inactive_and_healthy",
+    get: () => ({
+      panes: [
+        { id: "explorer", kind: "explorer", tabIds: ["files", "stale_board", "healthy_legacy"], activeTabId: "files" },
+      ],
+      tabs: [
+        { id: "files", paneId: "explorer", panelId: "paseo/files", params: {}, title: "文件" },
+        { id: "stale_board", paneId: "explorer", panelId: "paseo-companion/matter-board", params: {}, title: "Plugin unavailable" },
+        { id: "healthy_legacy", paneId: "explorer", panelId: "paseo-companion/matter-board", params: {}, title: "任务看板" },
+      ],
+      focusedPaneId: "main",
+      focusedTabId: "agent_1",
+      explorer: { visible: true },
+    }),
+    open: () => quietEvents.push(["open"]),
+    focus: (tabId) => quietEvents.push(["focus", tabId]),
+    close: (tabId) => quietEvents.push(["close", tabId]),
+    move: () => {},
+    explorer: { show: () => {}, hide: () => {}, toggle: () => {} },
+    subscribe: () => () => {},
+  };
+  const quietResult = healLegacyCompanionTabs(inactiveLayout, { enableMatterBoard: true });
+  assert.equal(quietResult.migratedBoard, false);
+  assert.deepEqual(quietResult.closedTabIds, ["stale_board"]);
+  assert.deepEqual(quietEvents, [["close", "stale_board"]]);
+
+  const disabledEvents = [];
+  const disabledLayout = {
+    workspaceId: "wks_disabled_board",
+    get: () => ({
+      panes: [
+        { id: "explorer", kind: "explorer", tabIds: ["stale_board"], activeTabId: "stale_board" },
+      ],
+      tabs: [
+        { id: "stale_board", paneId: "explorer", panelId: "paseo-companion/matter-board", params: {}, title: "Plugin unavailable" },
+      ],
+      focusedPaneId: "main",
+      focusedTabId: "agent_1",
+      explorer: { visible: true },
+    }),
+    open: () => disabledEvents.push(["open"]),
+    focus: (tabId) => disabledEvents.push(["focus", tabId]),
+    close: (tabId) => disabledEvents.push(["close", tabId]),
+    move: () => {},
+    explorer: { show: () => {}, hide: () => {}, toggle: () => {} },
+    subscribe: () => () => {},
+  };
+  const disabledResult = healLegacyCompanionTabs(disabledLayout, { enableMatterBoard: false });
+  assert.equal(disabledResult.migratedBoard, false);
+  assert.deepEqual(disabledEvents, [["close", "stale_board"]]);
+});
+
+test("installLegacyCompanionTabHealer and attachLegacyCompanionTabHealer heal on hydration, avoid loops, and ref-count cleanly", () => {
+  let hydrated = false;
+  let listeners = new Set();
+  let subscribedCount = 0;
+  let unsubscribedCount = 0;
+  const calls = [];
+  const layout = {
+    workspaceId: "wks_hydrated_later",
+    get: () =>
+      hydrated
+        ? {
+            panes: [
+              { id: "explorer", kind: "explorer", tabIds: ["stale_board"], activeTabId: "stale_board" },
+            ],
+            tabs: [
+              {
+                id: "stale_board",
+                paneId: "explorer",
+                panelId: "paseo-companion/matter-board",
+                params: {},
+                title: "Plugin unavailable",
+              },
+            ],
+            focusedPaneId: "main",
+            focusedTabId: "agent_1",
+            explorer: { visible: true },
+          }
+        : { panes: [], tabs: [], focusedPaneId: null, focusedTabId: null, explorer: { visible: false } },
+    open: (panel) => {
+      calls.push(["open", panel.panelId]);
+      for (const listener of listeners) listener();
+    },
+    focus: () => {},
+    close: (tabId) => {
+      calls.push(["close", tabId]);
+      for (const listener of listeners) listener();
+    },
+    move: () => {},
+    explorer: { show: () => {}, hide: () => {}, toggle: () => {} },
+    subscribe: (listener) => {
+      subscribedCount += 1;
+      listeners.add(listener);
+      return () => {
+        unsubscribedCount += 1;
+        listeners.delete(listener);
+      };
+    },
+  };
+
+  const detachFirst = attachLegacyCompanionTabHealer(layout, { isMatterBoardEnabled: () => true });
+  const detachSecond = attachLegacyCompanionTabHealer(layout, { isMatterBoardEnabled: () => true });
+  assert.equal(subscribedCount, 1);
+  assert.deepEqual(calls, []);
+
+  hydrated = true;
+  for (const listener of listeners) listener();
+  // Second notification with the same unremoved tab must not spin.
+  for (const listener of listeners) listener();
+
+  assert.deepEqual(calls, [
+    ["open", "matter-board"],
+    ["close", "stale_board"],
+  ]);
+
+  detachFirst();
+  assert.equal(unsubscribedCount, 0);
+  detachSecond();
+  assert.equal(unsubscribedCount, 1);
+
+  const directCalls = [];
+  const directLayout = {
+    ...layout,
+    open: (panel) => directCalls.push(["open", panel.panelId]),
+    close: (tabId) => directCalls.push(["close", tabId]),
+    subscribe: () => () => {},
+  };
+  const dispose = installLegacyCompanionTabHealer(directLayout);
+  dispose();
+  assert.deepEqual(directCalls, [
+    ["open", "matter-board"],
+    ["close", "stale_board"],
+  ]);
+});
+
+test("MatterBoardComposerPill waits for settings ready before migrating legacy companion tabs", () => {
+  const pillSource = readFileSync(new URL("../client/matter/pill.tsx", import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(pillSource, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+    fileName: "client/matter/pill.tsx",
+  });
+
+  let ready = false;
+  let enableMatterBoard = false;
+  let effects = [];
+  const attachCalls = [];
+  const fakeLayout = { workspaceId: "wks_cold_start" };
+
+  const exports = {};
+  runInNewContext(
+    outputText,
+    {
+      exports,
+      require(id) {
+        if (id === "react") {
+          return {
+            useEffect(effect) {
+              effects.push(effect);
+            },
+            useMemo(factory) {
+              return factory();
+            },
+          };
+        }
+        if (id === "react/jsx-runtime") {
+          return { jsx: (type, props) => ({ type, props }), Fragment: Symbol.for("fragment") };
+        }
+        if (id === "@getpaseo/plugin/client") {
+          return {
+            useAgent: () => ({ hidden: false }),
+            useAgents: () => [],
+            useTranslation: () => ({ t: (key) => key }),
+          };
+        }
+        if (id === "../settings") {
+          return {
+            useCompanionPreferences: () => ({ enableMatterBoard }),
+            areCompanionPreferencesReady: () => ready,
+          };
+        }
+        if (id === "./open-agent") {
+          return {
+            attachLegacyCompanionTabHealer: (layout, options) => {
+              attachCalls.push({ layout, enabled: options.isMatterBoardEnabled(), panelId: options.matterPanelId });
+              return () => {};
+            },
+            healLegacyCompanionTabs: () => ({ migratedBoard: false, closedTabIds: [] }),
+          };
+        }
+        if (id === "../../shared/matter-contracts") return { MATTER_PANEL_ID };
+        if (id === "../pill-harmony") return { acquireHideNativeSubagentPillOnWeb: () => () => {} };
+        if (id === "../companion/model") {
+          return { isNativeSubagent: () => false, isReviewAgent: () => false, sideChatSource: () => null };
+        }
+        return {};
+      },
+    },
+    { filename: "client/matter/pill.tsx" },
+  );
+
+  const Pill = exports.createMatterBoardComposerPill({
+    workspaceLayout: () => fakeLayout,
+  });
+  const props = {
+    agentId: "agent_1",
+    workspaceId: "wks_cold_start",
+    host: { id: "host_1" },
+    theme: {},
+    layout: { platform: "web", compact: false },
+  };
+
+  Pill(props);
+  for (const effect of effects) effect();
+  assert.equal(attachCalls.length, 0, "must not run legacy tab healer while settings are still loading");
+
+  effects = [];
+  ready = true;
+  enableMatterBoard = true;
+  Pill(props);
+  for (const effect of effects) effect();
+  assert.deepEqual(attachCalls, [
+    { layout: fakeLayout, enabled: true, panelId: MATTER_PANEL_ID },
+  ]);
 });

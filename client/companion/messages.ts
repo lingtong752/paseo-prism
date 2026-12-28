@@ -235,6 +235,24 @@ export const citeAttachmentSource = defineAttachmentSource({
   search: citeSearchRpc,
 });
 
+function formatRelativeTimeFallback(
+  value: number,
+  unit: "minute" | "hour" | "day" | "month",
+  isZh: boolean,
+): string {
+  const count = Math.max(1, Math.floor(Math.abs(value)));
+  if (isZh) {
+    if (unit === "minute") return `${count} 分钟前`;
+    if (unit === "hour") return `${count} 小时前`;
+    if (unit === "day") return count === 1 ? "昨天" : `${count} 天前`;
+    return count === 1 ? "上个月" : `${count} 个月前`;
+  }
+  if (unit === "minute") return count === 1 ? "1 minute ago" : `${count} minutes ago`;
+  if (unit === "hour") return count === 1 ? "1 hour ago" : `${count} hours ago`;
+  if (unit === "day") return count === 1 ? "yesterday" : `${count} days ago`;
+  return count === 1 ? "last month" : `${count} months ago`;
+}
+
 export function formatRelativeTime(
   input: string | number | Date | null | undefined,
   locale: string,
@@ -244,12 +262,32 @@ export function formatRelativeTime(
   const timestamp = input == null ? NaN : new Date(input).getTime();
   const seconds = Math.floor(Math.max(0, nowMs - timestamp) / 1000);
   if (!Number.isFinite(seconds) || seconds < 45) return t("justNow");
-  const format = new Intl.RelativeTimeFormat(/^zh(?:-|$)/i.test(locale) ? "zh-CN" : "en", { numeric: "auto" });
+  const isZh = /^zh(?:-|$)/i.test(locale);
+  let formatter: Intl.RelativeTimeFormat | null = null;
+  const RelativeTimeFormatCtor =
+    typeof Intl !== "undefined" ? Intl.RelativeTimeFormat : undefined;
+  if (typeof RelativeTimeFormatCtor === "function") {
+    try {
+      formatter = new RelativeTimeFormatCtor(isZh ? "zh-CN" : "en", { numeric: "auto" });
+    } catch {
+      formatter = null;
+    }
+  }
+  const formatUnit = (count: number, unit: "minute" | "hour" | "day" | "month") => {
+    if (formatter) {
+      try {
+        return formatter.format(-count, unit);
+      } catch {
+        // Fall through to deterministic bilingual fallback.
+      }
+    }
+    return formatRelativeTimeFallback(count, unit, isZh);
+  };
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return format.format(-Math.max(1, minutes), "minute");
+  if (minutes < 60) return formatUnit(Math.max(1, minutes), "minute");
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return format.format(-hours, "hour");
+  if (hours < 24) return formatUnit(hours, "hour");
   const days = Math.floor(hours / 24);
-  if (days < 30) return format.format(-days, "day");
-  return format.format(-Math.floor(days / 30), "month");
+  if (days < 30) return formatUnit(days, "day");
+  return formatUnit(Math.max(1, Math.floor(days / 30)), "month");
 }

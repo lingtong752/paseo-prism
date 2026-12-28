@@ -167,6 +167,18 @@ export function formatMatterRelativeTime(input: string | null, t: MatterTranslat
   return t("monthsAgo", { count: Math.floor(diffDay / 30) });
 }
 
+function formatLocalizedPercent(pct: number, locale?: string): string {
+  const NumberFormatCtor = typeof Intl !== "undefined" ? Intl.NumberFormat : undefined;
+  if (locale && typeof NumberFormatCtor === "function") {
+    try {
+      return new NumberFormatCtor(locale, { style: "percent" }).format(pct / 100);
+    } catch {
+      // Fall back below when Intl.NumberFormat is unavailable on native runtimes.
+    }
+  }
+  return `${pct}%`;
+}
+
 export function formatMatterProgress(card: MatterCard, t?: MatterTranslate, locale?: string): {
   readonly pct: number;
   readonly label: string;
@@ -175,7 +187,7 @@ export function formatMatterProgress(card: MatterCard, t?: MatterTranslate, loca
     const pct = Math.max(0, Math.min(100, Math.round(card.progress)));
     return {
       pct,
-      label: locale ? new Intl.NumberFormat(locale, { style: "percent" }).format(pct / 100) : `${pct}%`,
+      label: formatLocalizedPercent(pct, locale),
     };
   }
   if (card.subagents.length > 0) {

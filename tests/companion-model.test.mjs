@@ -759,3 +759,46 @@ test("selection-bar 划词「问旁聊」允许 L1 事项主会话，禁止 L2 w
   assert.deepEqual(aside.labels, ["quoteToMain", "annotateToMain"]);
   aside.dispose();
 });
+
+test("Android Hermes 缺失 Intl.RelativeTimeFormat / Intl.NumberFormat 时旁聊相对时间与格式化平滑降级不崩溃", async () => {
+  const { formatRelativeTime } = await import("../client/companion/messages.ts");
+  const { formatMatterProgress } = await import("../client/matter/model.ts");
+  const { createVisualDemo } = await import("../client/visual/demo.ts");
+
+  const origRtf = Intl.RelativeTimeFormat;
+  const origNf = Intl.NumberFormat;
+  const now = Date.parse("2026-12-28T04:00:00Z");
+  const zhT = (key) => (key === "justNow" ? "刚刚" : String(key));
+  const enT = (key) => (key === "justNow" ? "just now" : String(key));
+
+  try {
+    Object.defineProperty(Intl, "RelativeTimeFormat", { value: undefined, configurable: true, writable: true });
+    Object.defineProperty(Intl, "NumberFormat", { value: undefined, configurable: true, writable: true });
+
+    assert.equal(formatRelativeTime("2026-12-28T03:59:30Z", "zh-CN", zhT, now), "刚刚");
+    assert.equal(formatRelativeTime("2026-12-28T03:55:00Z", "zh-CN", zhT, now), "5 分钟前");
+    assert.equal(formatRelativeTime("2026-12-28T01:00:00Z", "zh-CN", zhT, now), "3 小时前");
+    assert.equal(formatRelativeTime("2026-12-27T01:00:00Z", "zh-CN", zhT, now), "昨天");
+    assert.equal(formatRelativeTime("2026-12-25T01:00:00Z", "zh-CN", zhT, now), "3 天前");
+    assert.equal(formatRelativeTime("2026-11-20T01:00:00Z", "zh-CN", zhT, now), "上个月");
+
+    assert.equal(formatRelativeTime("2026-12-28T03:59:30Z", "en", enT, now), "just now");
+    assert.equal(formatRelativeTime("2026-12-28T03:59:00Z", "en", enT, now), "1 minute ago");
+    assert.equal(formatRelativeTime("2026-12-28T03:55:00Z", "en", enT, now), "5 minutes ago");
+    assert.equal(formatRelativeTime("2026-12-27T01:00:00Z", "en", enT, now), "yesterday");
+    assert.equal(formatRelativeTime("2026-11-20T01:00:00Z", "en", enT, now), "last month");
+
+    const progress = formatMatterProgress({ progress: 72, subagents: [] }, undefined, "zh-CN");
+    assert.deepEqual(progress, { pct: 72, label: "72%" });
+
+    const demo = createVisualDemo({
+      locale: "zh-CN",
+      t: (_bundle, key, params) => (params?.value != null ? `${params.value}ms` : String(key)),
+    });
+    assert.equal(typeof demo.html, "string");
+    assert.match(demo.html, /1\.42%/);
+  } finally {
+    Object.defineProperty(Intl, "RelativeTimeFormat", { value: origRtf, configurable: true, writable: true });
+    Object.defineProperty(Intl, "NumberFormat", { value: origNf, configurable: true, writable: true });
+  }
+});

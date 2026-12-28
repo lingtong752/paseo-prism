@@ -1422,7 +1422,28 @@ export function attachMatterToolsHook(server: PluginServerContext, deps: MatterT
   }));
   const toolNames = new Set(tools.map((t) => t.name));
   const pendingCreates: PendingCreateSnapshot[] = [];
+  const MAX_MEMORY_SESSION_META = 512;
   const memorySessionMeta = new Map<string, PersistedAgentSessionMeta>();
+
+  const readMemorySessionMeta = (agentId: string): PersistedAgentSessionMeta | undefined => {
+    const existing = memorySessionMeta.get(agentId);
+    if (!existing) return undefined;
+    memorySessionMeta.delete(agentId);
+    memorySessionMeta.set(agentId, existing);
+    return existing;
+  };
+
+  const writeMemorySessionMeta = (agentId: string, meta: PersistedAgentSessionMeta): void => {
+    if (memorySessionMeta.has(agentId)) {
+      memorySessionMeta.delete(agentId);
+    }
+    memorySessionMeta.set(agentId, meta);
+    while (memorySessionMeta.size > MAX_MEMORY_SESSION_META) {
+      const oldestKey = memorySessionMeta.keys().next().value;
+      if (oldestKey === undefined) break;
+      memorySessionMeta.delete(oldestKey);
+    }
+  };
 
   const rememberSessionMeta = (
     agentId: string,
@@ -1431,7 +1452,7 @@ export function attachMatterToolsHook(server: PluginServerContext, deps: MatterT
     },
   ): PersistedAgentSessionMeta => {
     if (!deps.store.isLoaded()) {
-      const prev = memorySessionMeta.get(agentId);
+      const prev = readMemorySessionMeta(agentId);
       const mergedLabels: Record<string, string> = {
         ...(prev?.labels ?? {}),
         ...(patch.labels ?? {}),
@@ -1461,11 +1482,11 @@ export function attachMatterToolsHook(server: PluginServerContext, deps: MatterT
             : prev?.thinkingOptionId ?? null,
         updatedAt: new Date().toISOString(),
       };
-      memorySessionMeta.set(agentId, next);
+      writeMemorySessionMeta(agentId, next);
       return next;
     }
     const saved = deps.store.upsertAgentSessionMeta(agentId, patch);
-    memorySessionMeta.set(agentId, saved);
+    writeMemorySessionMeta(agentId, saved);
     return saved;
   };
 
@@ -1554,7 +1575,7 @@ export function attachMatterToolsHook(server: PluginServerContext, deps: MatterT
       const shouldAppendPrompt = request.capabilities?.appendSystemPrompt === true;
 
       const cached =
-        memorySessionMeta.get(request.agentId) ?? deps.store.getAgentSessionMeta(request.agentId);
+        readMemorySessionMeta(request.agentId) ?? deps.store.getAgentSessionMeta(request.agentId);
       const matchedCreate =
         request.reason === "create"
           ? consumeMatchingCreateSnapshot(
@@ -1645,6 +1666,8 @@ export function attachMatterToolsHook(server: PluginServerContext, deps: MatterT
     removeCreateBefore();
     removeCreateAfter();
     removeOpenBefore();
+    pendingCreates.length = 0;
+    memorySessionMeta.clear();
   };
 }
 

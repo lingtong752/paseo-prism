@@ -64,6 +64,11 @@ export { canLaunchSideChat } from "./model";
 
 const REPLY_WINDOW = 20;
 let latestCompanionToast: ToastApi | null = null;
+const inFlightPlainSideChats = new WeakMap<
+  object,
+  Map<string, Promise<{ id: string; reused: boolean; handle: any }>>
+>();
+const MAX_REUSABLE_LIST_PAGES = 10;
 
 export function showCompanionInfoToast(message: string, directToast?: ToastApi | null) {
   const target = directToast ?? latestCompanionToast;
@@ -187,7 +192,42 @@ export async function createForkedSideChat(input: {
   });
 }
 
-export async function resolveOrCreateSideChat(input: {
+function parseValidForkSeq(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+async function syncReusedSideChatForkContext(
+  reusable: ReusableSideChatCandidate & { readonly _handle: any },
+  parentLatestSeq: number | null,
+) {
+  if (parentLatestSeq === null || parentLatestSeq <= 0) return;
+  const currentForkSeq = parseValidForkSeq(reusable.metadata?.[forkSeqKey]);
+  if (currentForkSeq !== null && currentForkSeq >= parentLatestSeq) return;
+
+  let metadataUpdated = false;
+  if (typeof reusable._handle?.setMetadata === "function") {
+    try {
+      await reusable._handle.setMetadata({ [forkSeqKey]: parentLatestSeq });
+      metadataUpdated = true;
+    } catch {
+      // Non-fatal: still locate and reuse the existing empty side chat.
+    }
+  }
+  if (
+    metadataUpdated &&
+    reusable.status !== "closed" &&
+    reusable.status !== "initializing" &&
+    typeof reusable._handle?.reload === "function"
+  ) {
+    try {
+      await reusable._handle.reload();
+    } catch {
+      // Non-fatal: the side chat still has get_parent_latest_updates available.
+    }
+  }
+}
+
+async function resolveOrCreateSideChatInternal(input: {
   paseo: any;
   workspaceId: string;
   parentAgentId: string;
@@ -216,7 +256,7 @@ export async function resolveOrCreateSideChat(input: {
 
   const trimmedQuote = typeof quote === "string" ? quote.trim() : "";
   const trimmedQuestion = typeof initialQuestion === "string" ? initialQuestion.trim() : "";
-  const canAttemptReuse = !trimmedQuote && !trimmedQuestion && forkSeq == null;
+  const canAttemptReuse = !trimmedQuote && forkSeq == null;
 
   let parentLatestSeq: number | null = null;
   if (canAttemptReuse) {
@@ -238,14 +278,27 @@ export async function resolveOrCreateSideChat(input: {
       }
     } else if (typeof paseo.agents?.list === "function") {
       try {
-        const listed = await paseo.agents.list({
-          filter: { workspaceId, includeArchived: false, includeBackground: true },
-          page: { limit: 100 },
-        });
-        const rawAgents = (listed?.entries ?? [])
-          .map((entry: { agent?: ReusableSideChatCandidate } | null) => entry?.agent)
-          .filter((agent: ReusableSideChatCandidate | undefined): agent is ReusableSideChatCandidate => Boolean(agent));
-        for (const listedAgent of rawAgents) {
+        const listedAgents: ReusableSideChatCandidate[] = [];
+        const visitedCursors = new Set<string>();
+        let cursor: string | undefined;
+        for (let pageIndex = 0; pageIndex < MAX_REUSABLE_LIST_PAGES; pageIndex += 1) {
+          const listed = await paseo.agents.list({
+            filter: { workspaceId, includeArchived: false, includeBackground: true },
+            page: cursor ? { limit: 100, cursor } : { limit: 100 },
+          });
+          const rawAgents = (listed?.entries ?? [])
+            .map((entry: { agent?: ReusableSideChatCandidate } | null) => entry?.agent)
+            .filter((agent: ReusableSideChatCandidate | undefined): agent is ReusableSideChatCandidate => Boolean(agent));
+          listedAgents.push(...rawAgents);
+          const nextCursor =
+            listed?.pageInfo?.hasMore && typeof listed?.pageInfo?.nextCursor === "string" && listed.pageInfo.nextCursor
+              ? listed.pageInfo.nextCursor
+              : undefined;
+          if (!nextCursor || visitedCursors.has(nextCursor)) break;
+          visitedCursors.add(nextCursor);
+          cursor = nextCursor;
+        }
+        for (const listedAgent of listedAgents) {
           if (knownNonEmptyIds?.has(listedAgent.id)) continue;
           if (!findReusableEmptySideChat([listedAgent], { parentAgentId })) continue;
           try {
@@ -285,6 +338,7 @@ export async function resolveOrCreateSideChat(input: {
       requireTimelineVerified: true,
     });
     if (reusable) {
+      await syncReusedSideChatForkContext(reusable, parentLatestSeq);
       return { id: reusable.id, reused: true, handle: reusable._handle };
     }
   }
@@ -300,6 +354,51 @@ export async function resolveOrCreateSideChat(input: {
     i18n,
   });
   return { id: created.id, reused: false, handle: created };
+}
+
+export async function resolveOrCreateSideChat(input: {
+  paseo: any;
+  workspaceId: string;
+  parentAgentId: string;
+  parentRef?: AgentRef | null;
+  candidateRefs?: readonly (string | AgentRef)[];
+  knownNonEmptyIds?: ReadonlySet<string>;
+  quote?: string | null;
+  forkSeq?: number | null;
+  titleHint?: string | null;
+  initialQuestion?: string | null;
+  i18n?: PluginI18n;
+}): Promise<{ id: string; reused: boolean; handle: any }> {
+  const trimmedQuote = typeof input.quote === "string" ? input.quote.trim() : "";
+  const trimmedQuestion = typeof input.initialQuestion === "string" ? input.initialQuestion.trim() : "";
+  const canCoalesce =
+    !trimmedQuote &&
+    !trimmedQuestion &&
+    input.forkSeq == null &&
+    typeof input.paseo === "object" &&
+    input.paseo !== null;
+
+  if (!canCoalesce) {
+    return resolveOrCreateSideChatInternal(input);
+  }
+
+  let byParent = inFlightPlainSideChats.get(input.paseo);
+  if (!byParent) {
+    byParent = new Map();
+    inFlightPlainSideChats.set(input.paseo, byParent);
+  }
+  const key = `${input.workspaceId}:${input.parentAgentId}`;
+  const pending = byParent.get(key);
+  if (pending) {
+    const resolved = await pending;
+    return { ...resolved, reused: true };
+  }
+
+  const task = resolveOrCreateSideChatInternal(input).finally(() => {
+    if (byParent?.get(key) === task) byParent.delete(key);
+  });
+  byParent.set(key, task);
+  return task;
 }
 
 function closeOpenSideChatTabs(layout: PluginWorkspaceLayout, asideId: string) {
@@ -347,7 +446,7 @@ function SideChatPopoverRow({
   effectMode: RunningEffectMode;
   theme: Theme;
   busy: boolean;
-  onReportEmpty(id: string, isEmpty: boolean): void;
+  onReportEmpty(id: string, isEmpty: boolean | null): void;
   onSelect(): void;
   onArchive(title: string, liveStatus: LiveStatusKey): void;
 }) {
@@ -395,7 +494,7 @@ function SideChatPopoverRow({
       .then((res) => {
         if (cancelled) return;
         if (res.error) {
-          onReportEmpty(reference.id, false);
+          onReportEmpty(reference.id, null);
           return;
         }
         const isEmpty = !row.hasMessagesFlag && !res.hasOlder && res.entries.length === 0;
@@ -426,7 +525,7 @@ function SideChatPopoverRow({
         }
       })
       .catch(() => {
-        if (!cancelled) onReportEmpty(reference.id, false);
+        if (!cancelled) onReportEmpty(reference.id, null);
       });
 
     return () => {
@@ -686,7 +785,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
     const activeExplorerAgentId = useWorkspaceLayout(workspaceId, explorerAgentId);
 
     const [busy, setBusy] = useState(false);
-    const [emptyMap, setEmptyMap] = useState<Record<string, boolean>>({});
+    const [emptyMap, setEmptyMap] = useState<Record<string, boolean | null>>({});
     const [pendingArchiveId, setPendingArchiveId] = useState<string | null>(null);
     const archiveConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -716,7 +815,7 @@ export function createSideChatComposerPill(client: PluginClientContext) {
       }
     }, []);
 
-    const handleReportEmpty = useCallback((id: string, isEmpty: boolean) => {
+    const handleReportEmpty = useCallback((id: string, isEmpty: boolean | null) => {
       setEmptyMap((prev) => {
         if (prev[id] === isEmpty) return prev;
         return { ...prev, [id]: isEmpty };

@@ -1,6 +1,15 @@
-棱镜工作台（Prism）为 Paseo 提供旁聊、划词引用、可视化卡片、状态侧栏和并行任务跟踪。本文介绍当前源码，[安装指南](README.zh-CN.md#快速上手)使用已发布的 `v1.1.0`。
+棱镜工作台（Prism）为 Paseo 提供主会话高密精排、旁聊、划词引用、可视化卡片、状态侧栏全局收件箱和并行任务跟踪。本文介绍当前源码，[安装指南](README.zh-CN.md#快速上手)使用已发布的 `v1.2.0`。
 
-> 当前源码已完成事项领域模型（Matter / Agent / Turn / Batch / Result）与统一状态派生、右侧任务看板 v2.1（五色语义去噪、5 个互斥分区、审批/决策分流与事项级紧急停止）、投递队列原子持久化、服务端事件驱动增量缓存与 `client/host-compat/` 宿主兼容层收口，并已通过离线类型检查与覆盖核心状态机、持久化及边界门禁的自动化单测；桌面端与移动端的真机渲染、滚动与触控验收仍待完成。
+> 当前源码已完成主会话高密精排（桌面/网页 CSS 租约 + iOS/Android 原生渲染器）、事项领域模型（Matter / Agent / Turn / Batch / Result）与统一状态派生、右侧任务看板 v2.1（五色语义去噪、5 个互斥分区、审批/决策分流与事项级紧急停止）、跨仓全局行动收件箱、投递队列原子持久化、服务端事件驱动增量缓存与 `client/host-compat/` 宿主兼容层收口，并已通过离线类型检查与覆盖核心状态机、排版规则、持久化及边界门禁的自动化单测；桌面端与移动端的真机渲染、滚动与触控验收仍待完成。
+
+## 主会话高密精排
+
+主会话高密精排在不切换也不覆写 Paseo 全局主题的前提下，100% 跟随宿主浅/深色及第三方主题变量（经 `color-mix()` 与透明度派生），把长回答与多工具流重塑为三阶视觉层次：
+
+- **强关注层**：标题、`strong` 核心结论、表格表头与带宿主主色左竖标的 `blockquote` 结论块保持 100% 前景对比；工具报错与待审批豁免退让。
+- **常规正文层**：约 78% 柔化前景配紧致行高与邻接留白、紧致表格（`tabular-nums` 等宽数字）、refined 代码块，以及与 Prism 引用气泡统一轻描边风格的紧凑用户气泡。
+- **弱化过程与三轨链接**：折叠态顶层工具/过程条归零负外边距并齐平渲染 `1.5px` 中性左侧细轨（保持 AA 级可读，展开工具卡及 `tool-call-group` 嵌套子项零双边框）；外链（柔线下划线 + `↗`）、本地源码路径芯片（中性灰等宽，悬停亮主色）与页内锚点清晰分流。
+- **双端渲染边界**：桌面/网页端由 `client/host-compat/chat-typography.ts` 通过 `Symbol.for` 单例样式租约注入纯 CSS，不改写消息 DOM、不影响划词引用与原生工具交互；iOS/Android 原生端由 `client/native-chat-renderer.tsx` 对 AI 完成态回复应用原生高密渲染，遇到复杂块时自动降级到宿主 `<Markdown>`。
 
 ## 跟踪并行任务
 
@@ -31,15 +40,15 @@
 
 ## 可视化卡片与状态侧栏
 
-- **卡片**由 `render_visual`、`/visual` 或 `/visual-demo` 生成，在 Paseo 沙箱 `HtmlFrame` 中运行。自包含的 HTML、CSS、SVG 和 JavaScript 通过 `postMessage` 跟随浅色和深色主题切换；桌面/网页端支持一键「复制 HTML 源码」与「导出独立 HTML 文件」，全端支持源码弹窗查看原始 HTML，遇到脚本/加载/CSP 异常时报错条直接提供「查看源码」与「一键修复」，并携带原卡稳定 `id` 让 `render_visual` 原地覆写坏卡（历史无 ID 旧卡兼容降级）。关闭插件设置中的可视化回复开关时，服务端也会同步停止注入 `render_visual` 工具与提示词（L2 Worker 默认不注入可视化提示）。缩放到下限 `0.35` 后仍超宽的内容可横向滚动，弹窗按原尺寸显示。
+- **卡片**由 `render_visual`、`/visual` 或 `/visual-demo` 生成，在 Paseo 沙箱 `HtmlFrame` 中运行。自包含的 HTML、CSS、SVG 和 JavaScript 通过 `postMessage` 跟随浅色和深色主题切换；桌面/网页端支持一键「复制 HTML 源码」与「导出独立 HTML 文件」，全端（含 iOS/Android）均支持在源码弹窗中查看并一键复制原始 HTML，遇到脚本/加载/CSP 异常时报错条直接提供「查看源码」与「一键修复」，并携带原卡稳定 `id` 让 `render_visual` 原地覆写坏卡（历史无 ID 旧卡兼容降级）。关闭插件设置中的可视化回复开关时，服务端也会同步停止注入 `render_visual` 工具与提示词（L2 Worker 默认不注入可视化提示）。缩放到下限 `0.35` 后仍超宽的内容可横向滚动，弹窗按原尺寸显示。
 - **大小限制与队列清理**　Prism 将 HTML 限制在 46 KB（46,000 字节）以内，完整时间线条目信封经 `JSON.stringify` 序列化后最多为 64 KiB（65,536 个 UTF-8 字节），包括 ID、元数据和 JSON 转义开销。轮次失败或取消时，Prism 会从队列中丢弃该轮尚未发布的卡片。
 - **状态流光侧栏与全局行动收件箱**（`status-sidebar`）按项目、主机或状态分组（按严重度 `待审批 > 异常 > 运行中 > 未读 > 空闲` 排序），通过单次 `useWorkspaces` 查询派生全部视图，并为每台在线主机维护 1 条轻量全局收件箱订阅（`boardGlobalInboxSubscribeContract` / `boardGlobalInboxRpc`）。实时事项信号覆盖**全部工作区（含从未点开的后台仓库）**，同步驱动侧栏状态卡片、原生侧栏工作区徽章与侧栏顶部可折叠的**全局行动收件箱**（无待办时不占位，支持就地 **允许** / **拒绝**、**采纳建议** 与跨仓直达跳转）。活动和未读状态按宿主与工作区隔离。除高对比度徽标外，还可显示分支、PR、CI 检查、服务、标签、等待数、心跳与差异统计。运行中的工作区可选双星流光（相位相差约 180°）、柔和流光或呼吸态（周期 2100 ms）。侧栏遵循系统的「减少动态效果」偏好。
-- **宿主兼容层**（`client/host-compat/`）集中收敛全部 Web DOM、样式租约、单例 `MutationObserver`、选区浮条与输入框桥接逻辑，跨热重载使用 `Symbol.for` 引用计数租约防泄漏，并在宿主输入框 DOM 漂移时输出一次性诊断告警后安全降级。
+- **宿主兼容层**（`client/host-compat/`）集中收敛全部 Web DOM、主会话排版 CSS 租约、单例 `MutationObserver`、选区浮条与输入框桥接逻辑，跨热重载使用 `Symbol.for` 引用计数租约防泄漏，并在宿主输入框 DOM 漂移时输出一次性诊断告警后安全降级。
 
 ## 设置与数据流向
 
 - 需要 Paseo `>= 0.22.1`。可在命令中心或 **设置 → 侧边栏 → 侧边栏视图** 切换侧栏。界面跟随 Paseo 的语言设置，支持简体中文和英文，已有内容保留原文。
-- 在 **设置 → 插件 → 棱镜工作台** 顶部保留核心功能开关，侧栏细项默认收纳在可折叠的高级显示分组中（展示自定义项数与一键恢复默认）；L1/L2 并发上限（`maxL1Concurrency`、`maxL2Concurrency`）与服务商/模型/执行模式/思考深度覆盖也按「并发上限」「高级模型配置」分组可折叠管理。会话打开时（`agent.open.before`），服务端按配置与权限动态挂载编排提示词及 `matter_get_config`、`matter_spawn_agent`、`matter_update`、`matter_clear_attention` 工具，不再内置自动 Skill 安装器（仓库仍保留 `skills/matter-board/` 仅作手动参考，不打入发布包且不触碰本机已有 Skill 目录）。
-- 插件复用 Paseo 的服务商与凭据。提示、已发送的引用、父会话摘录和 Git 摘要可能发往所选服务商。看板状态（`matter-board-state.json`）及待投递恢复队列（`pending-completion-batches.json`、`pending-visual-queue.json`）保存在 `~/.paseo/plugin-data/paseo-prism/`（受 `PASEO_HOME` 影响）。迁移时只读旧版 `paseo-companion` 或 `matter-board` 文件，插件偏好由 Paseo 在本地保存。
+- 在 **设置 → 插件 → 棱镜工作台** 顶部保留核心功能开关；**主会话高密精排** 提供总开关、三档紧凑度（超密 / 高效 / 均衡）与默认折叠的 4 项细节微调；侧栏细项默认收纳在可折叠的高级显示分组中（展示自定义项数与一键恢复默认）；L1/L2 并发上限（`maxL1Concurrency`、`maxL2Concurrency`）与服务商/模型/执行模式/思考深度覆盖也按「并发上限」「高级模型配置」分组可折叠管理。会话打开时（`agent.open.before`），服务端按配置与权限动态挂载编排提示词及 `matter_get_config`、`matter_spawn_agent`、`matter_update`、`matter_clear_attention` 工具，不再内置自动 Skill 安装器（仓库仍保留 `skills/matter-board/` 仅作手动参考，不打入发布包且不触碰本机已有 Skill 目录）。
+- 插件复用 Paseo 的服务商与凭据。提示、已发送的引用、父会话摘录和 Git 摘要可能发往所选服务商。看板状态（`matter-board-state.json`）及待投递恢复队列（`pending-completion-batches.json`、`pending-visual-queue.json`）保存在 `~/.paseo/plugin-data/paseo-prism/`（受 `PASEO_HOME` 影响），落盘前采用 `fs.stat` 指纹校验替代常驻整文件副本与每次全量重读，在降低磁盘 I/O 与内存占用的同时保留外部编辑合并与损坏文件防覆盖保护，服务端会话元信息缓存具备 LRU 上限与卸载清理。迁移时只读旧版 `paseo-companion` 或 `matter-board` 文件，插件偏好由 Paseo 在本地保存。
 
 `assets/screenshot-en.png` 与 `assets/screenshot-zh-CN.png` 已按当前源码在 Paseo Web `0.22.4`（`1440×900`）重采；已完成 Web 桌面与 `390×844` 窄屏验收，iOS / Android 原生真机验收待补充。

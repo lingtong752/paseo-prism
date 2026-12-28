@@ -236,6 +236,13 @@ export function extractLatestTimelineSeq(
   return entries.length === 0 && !hasOlder ? 0 : null;
 }
 
+function reusableStatusRank(status: ReusableSideChatCandidate["status"]): number {
+  if (status === undefined || status === "idle") return 2;
+  if (status === "initializing") return 1;
+  if (status === "closed") return 0;
+  return -1;
+}
+
 export function findReusableEmptySideChat<T extends ReusableSideChatCandidate>(
   candidates: readonly T[],
   options: FindReusableEmptySideChatOptions,
@@ -243,10 +250,8 @@ export function findReusableEmptySideChat<T extends ReusableSideChatCandidate>(
   const parentId = options.parentAgentId?.trim();
   if (!parentId) return null;
   if (typeof options.quote === "string" && options.quote.trim().length > 0) return null;
-  if (typeof options.initialQuestion === "string" && options.initialQuestion.trim().length > 0) return null;
 
-  const parentLatestSeq = parseValidForkSeq(options.parentLatestSeq);
-  let best: { candidate: T; forkSeq: number; recency: number; index: number } | null = null;
+  let best: { candidate: T; statusRank: number; forkSeq: number; recency: number; index: number } | null = null;
 
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index];
@@ -256,7 +261,8 @@ export function findReusableEmptySideChat<T extends ReusableSideChatCandidate>(
     if (candidate.parentAgent?.id && candidate.parentAgent.id !== parentId) continue;
     if (candidate.parentAgentId && candidate.parentAgentId !== parentId) continue;
 
-    if (candidate.status !== undefined && candidate.status !== "idle") continue;
+    const statusRank = reusableStatusRank(candidate.status);
+    if (statusRank < 0) continue;
     if (candidate.backgroundWork?.count) continue;
     if (candidate.activeTurn || candidate.nextTurnPending) continue;
     if (candidate.attentionReason === "permission" || candidate.attentionReason === "error") continue;
@@ -270,10 +276,6 @@ export function findReusableEmptySideChat<T extends ReusableSideChatCandidate>(
     if (typeof rawQuote === "string" && rawQuote.trim().length > 0) continue;
 
     const forkSeq = parseValidForkSeq(metadata[forkSeqKey]);
-    if (parentLatestSeq !== null && parentLatestSeq > 0) {
-      if (forkSeq === null || forkSeq < parentLatestSeq) continue;
-    }
-
     const forkRank = forkSeq ?? -1;
     const recency = Math.max(
       parseTimestampMs(candidate.updatedAt),
@@ -282,10 +284,11 @@ export function findReusableEmptySideChat<T extends ReusableSideChatCandidate>(
     );
     if (
       !best ||
-      forkRank > best.forkSeq ||
-      (forkRank === best.forkSeq && recency > best.recency)
+      statusRank > best.statusRank ||
+      (statusRank === best.statusRank && forkRank > best.forkSeq) ||
+      (statusRank === best.statusRank && forkRank === best.forkSeq && recency > best.recency)
     ) {
-      best = { candidate, forkSeq: forkRank, recency, index };
+      best = { candidate, statusRank, forkSeq: forkRank, recency, index };
     }
   }
 

@@ -7,8 +7,7 @@ import {
   isAgentRunning, isCompanionHelperAgent, requireMatterTarget,
 } from "./board-engine.ts";
 import type { MatterBoardStore } from "./store";
-
-const MATTER_TITLE_LABEL = "matter.title";
+import { MATTER_TITLE_LABEL } from "../../shared/matter-domain.ts";
 
 const CLI_TIMEOUT_MS = 60_000;
 

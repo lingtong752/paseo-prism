@@ -11,13 +11,14 @@ import { deriveMatterAttentionKind } from "../../shared/matter-state";
 import { isNativeSubagent, isReviewAgent, sideChatSource } from "../companion/model";
 import { companionIcons } from "../icons";
 import { acquireHideNativeSubagentPillOnWeb } from "../pill-harmony";
-import { useCompanionPreferences } from "../settings";
+import { areCompanionPreferencesReady, useCompanionPreferences } from "../settings";
 import { useSidebarDisplayPrefs } from "../status/display-prefs";
 import { classifyAgentLiveStatus, type LiveStatusKey } from "../status/model";
 import { StatusComposerPill } from "../status/status-pill";
 import { useSharedWorkspaceBoard } from "./board-store";
 import { matterMessages } from "./messages";
 import { formatMatterPillPresentation } from "./model";
+import { attachLegacyCompanionTabHealer, healLegacyCompanionTabs } from "./open-agent";
 
 type BoardPillSignal = "idle" | "unread" | "review" | "running" | "error" | "decision" | "permission";
 type PillAgentSnapshot = Parameters<NonNullable<NonNullable<Parameters<typeof useAgents>[0]>["where"]>>[0];
@@ -133,6 +134,9 @@ function ActiveMatterBoardPill({
       const wsLayout = client.workspaceLayout(workspaceId);
       wsLayout.open({ panelId: MATTER_PANEL_ID }, { placement: { type: "explorer" } });
       wsLayout.explorer.show();
+      if (typeof healLegacyCompanionTabs === "function") {
+        healLegacyCompanionTabs(wsLayout, { enableMatterBoard: true, matterPanelId: MATTER_PANEL_ID });
+      }
     },
     [client, workspaceId],
   );
@@ -159,11 +163,32 @@ function ActiveMatterBoardPill({
 export function createMatterBoardComposerPill(client: PluginClientContext) {
   return function MatterBoardComposerPill(props: PluginComposerPillItemProps) {
     const preferences = useCompanionPreferences();
+    const preferencesReady =
+      typeof areCompanionPreferencesReady === "function" ? areCompanionPreferencesReady() : true;
     const role = useAgent(props.agentId, (agent) => ({
       hidden: Boolean(sideChatSource(agent)) || isReviewAgent(agent) || isNativeSubagent(agent),
     }));
 
     const showBoardPill = preferences.enableMatterBoard && Boolean(role && !role.hidden);
+
+    useEffect(() => {
+      if (
+        !props.workspaceId ||
+        !preferencesReady ||
+        typeof attachLegacyCompanionTabHealer !== "function" ||
+        typeof client?.workspaceLayout !== "function"
+      ) {
+        return;
+      }
+      try {
+        return attachLegacyCompanionTabHealer(client.workspaceLayout(props.workspaceId), {
+          isMatterBoardEnabled: () => preferences.enableMatterBoard,
+          matterPanelId: MATTER_PANEL_ID,
+        });
+      } catch {
+        return undefined;
+      }
+    }, [client, props.workspaceId, preferencesReady, preferences.enableMatterBoard]);
 
     useEffect(() => {
       if (props.layout.platform !== "web" || !showBoardPill) return;

@@ -17,9 +17,19 @@ import { createQuickQuotePill } from "./client/companion/quick-quote";
 import { QuotedUserMessageCard } from "./client/companion/quoted-user-message";
 import { createSelectionCiteFooter } from "./client/companion/selection-bar";
 import { companionIcons } from "./client/icons";
+import { ChatTypographyBridge } from "./client/chat-typography-bridge";
 import { installHostCompat } from "./client/host-compat";
+import {
+  denseAssistantMessageKind,
+  denseAssistantMessageSchema,
+  denseAssistantMessageVersion,
+  getRuntimePlatformOs,
+  NativeDenseAssistantMessage,
+  shouldTransformNativeAssistantMessage,
+} from "./client/native-chat-renderer";
 import { createMatterBoardPanel } from "./client/matter/board-panel";
 import { createSubagentResultCard } from "./client/matter/completion-card";
+import { healLegacyCompanionTabs } from "./client/matter/open-agent";
 import { createMatterBoardComposerPill } from "./client/matter/pill";
 import { createMatterSubagentTreeFooter } from "./client/matter/subagent-tree";
 import { prismMessages } from "./client/messages";
@@ -182,6 +192,12 @@ export default function contribute(client: PluginClientContext) {
         }
         workspaceLayout.open({ panelId: MATTER_PANEL_ID }, { placement: { type: "explorer" } });
         workspaceLayout.explorer.show();
+        if (typeof healLegacyCompanionTabs === "function") {
+          healLegacyCompanionTabs(workspaceLayout, {
+            enableMatterBoard: true,
+            matterPanelId: MATTER_PANEL_ID,
+          });
+        }
       },
     }),
   );
@@ -210,6 +226,14 @@ export default function contribute(client: PluginClientContext) {
     client.addChatFooterItem({
       id: "selection-cite-bar",
       Component: createSelectionCiteFooter(client),
+    }),
+  );
+
+  // Desktop / Web dense main chat typography style lease (silent no-op on native mobile)
+  cleanups.push(
+    client.addChatFooterItem({
+      id: "prism-chat-typography",
+      Component: ChatTypographyBridge,
     }),
   );
 
@@ -266,6 +290,45 @@ export default function contribute(client: PluginClientContext) {
       version: quotedUserMessageVersion,
       schema: quotedUserMessageSchema,
       Component: QuotedUserMessageCard,
+    }),
+  );
+
+  // Native iOS / Android dense hierarchy renderer for completed assistant messages
+  // (Desktop & Web stay on pure CSS via ChatTypographyBridge so host DOM & selection-overlay stay 100% intact).
+  cleanups.push(
+    client.addTimelineTransformer({
+      id: "prism-native-dense-chat",
+      query: { itemType: "assistant_message" },
+      transform({ item, phase }) {
+        if (
+          !shouldTransformNativeAssistantMessage({
+            platformOs: getRuntimePlatformOs(),
+            phase,
+            text: item.text,
+          })
+        ) {
+          return undefined;
+        }
+        return {
+          items: [
+            {
+              type: "plugin",
+              kind: denseAssistantMessageKind,
+              version: denseAssistantMessageVersion,
+              data: { text: item.text },
+            },
+          ],
+        };
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addTimelineRenderer({
+      kind: denseAssistantMessageKind,
+      version: denseAssistantMessageVersion,
+      schema: denseAssistantMessageSchema,
+      Component: NativeDenseAssistantMessage,
     }),
   );
 

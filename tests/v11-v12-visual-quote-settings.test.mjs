@@ -18,6 +18,7 @@ import { maxVisualPayloadBytes, publishVisualRpc, visualReplySchema } from "../s
 import * as matterContracts from "../shared/matter-contracts.ts";
 import * as matterSettings from "../shared/matter-settings.ts";
 import * as sidebarDisplay from "../shared/sidebar-display-settings.ts";
+import * as chatTypographySettings from "../shared/chat-typography-settings.ts";
 
 const isolation = registerHooks({
   resolve(specifier, context, next) {
@@ -540,6 +541,8 @@ test("settings: 侧栏显示高级选项默认折叠、展示已自定义摘要�
       useToast: () => ({ show() {}, error: (m) => toastErrors.push(m) }),
     },
     "../shared/matter-settings": matterSettings,
+    "../shared/chat-typography-settings": chatTypographySettings,
+    "./chat-typography-bridge": { useSyncChatTypography: () => {} },
     "./icons": { companionIcons: { chevronUp: {}, chevronDown: {} } },
     "./matter/settings-section": { MatterOrchestrationSettingsSection: "MatterOrchestrationSettingsSection" },
     "./messages": { prismMessages },

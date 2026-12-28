@@ -11,7 +11,17 @@ export function createVisualDemo(i18n: PluginClientContext["i18n"]) {
   const t: VisualTranslate = (key, ...args) => i18n.t(visualMessages, key, ...args);
   const title = t("demo.title");
   const subtitle = t("demo.subtitle");
-  const percent = new Intl.NumberFormat(i18n.locale, { style: "percent", maximumFractionDigits: 2 });
+  const formatPercent = (value: number): string => {
+    const NumberFormatCtor = typeof Intl !== "undefined" ? Intl.NumberFormat : undefined;
+    if (typeof NumberFormatCtor === "function") {
+      try {
+        return new NumberFormatCtor(i18n.locale, { style: "percent", maximumFractionDigits: 2 }).format(value);
+      } catch {
+        // Fall back below on minimal-ICU runtimes.
+      }
+    }
+    return `${Number((value * 100).toFixed(2))}%`;
+  };
   const labels = [t("demo.oldCheckout"), t("demo.newCheckout"), t("demo.paymentCallback")];
   const colors = ["danger", "success", "accent"];
   const bars = (values: number[], format: (value: number) => string) => {
@@ -25,11 +35,11 @@ export function createVisualDemo(i18n: PluginClientContext["i18n"]) {
   };
   const datasets = {
     p99: bars([240, 95, 68], (value) => t("demo.milliseconds", { value })),
-    err: bars([0.0142, 0.0001, 0.0002], (value) => percent.format(value)),
+    err: bars([0.0142, 0.0001, 0.0002], formatPercent),
   };
   const stats = [
-    { label: t("demo.latencyDrop"), value: percent.format(-0.604), color: "success" },
-    { label: t("demo.conflictRate"), value: percent.format(0.0001), color: "accent" },
+    { label: t("demo.latencyDrop"), value: formatPercent(-0.604), color: "success" },
+    { label: t("demo.conflictRate"), value: formatPercent(0.0001), color: "accent" },
     { label: t("demo.throughputGain"), value: t("demo.multiplier", { value: 3.2 }), color: "text" },
   ];
 

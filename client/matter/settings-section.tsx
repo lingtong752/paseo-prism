@@ -22,13 +22,25 @@ import { matterMessages } from "./messages";
 const CONCURRENCY_OPTIONS = [0, 2, 4, 6, 8] as const;
 const INITIAL_VISIBLE_MODELS = 8;
 
+function formatLocalizedInteger(num: number, locale: string): string {
+  const NumberFormatCtor = typeof Intl !== "undefined" ? Intl.NumberFormat : undefined;
+  if (typeof NumberFormatCtor === "function") {
+    try {
+      return new NumberFormatCtor(locale).format(num);
+    } catch {
+      // Fall back below on minimal-ICU runtimes.
+    }
+  }
+  return String(num);
+}
+
 export function summarizeConcurrencyLimits(
   values: Pick<MatterOrchestrationSettings, "maxL1Concurrency" | "maxL2Concurrency">,
   unlimitedLabel: string,
   locale = "en",
 ): { l1: string; l2: string } {
   const format = (num: number) =>
-    num === 0 ? unlimitedLabel : new Intl.NumberFormat(locale).format(num);
+    num === 0 ? unlimitedLabel : formatLocalizedInteger(num, locale);
   return {
     l1: format(values.maxL1Concurrency),
     l2: format(values.maxL2Concurrency),
@@ -779,7 +791,7 @@ function ConcurrencyLimitRow({
         {presets.map((num) => (
           <CompactButton
             key={num}
-            label={num === 0 ? unlimitedLabel : new Intl.NumberFormat(locale).format(num)}
+            label={num === 0 ? unlimitedLabel : formatLocalizedInteger(num, locale)}
             active={value === num}
             disabled={disabled}
             theme={theme}

@@ -110,6 +110,17 @@ export {
 
 export { signalUserScrollUp, type ScrollSignalOptions } from "./scroll-signal.ts";
 
+export {
+  acquireChatTypographyConsumer,
+  buildChatTypographyCss,
+  CHAT_TYPOGRAPHY_STYLE_ID,
+  createChatTypographyController,
+  normalizeChatTypographyPrefs,
+  resetChatTypographyControllerForTests,
+  type ChatTypographyController,
+} from "./chat-typography.ts";
+
+import { resetChatTypographyControllerForTests } from "./chat-typography.ts";
 import { installPillHarmonyOnWeb, installVisualModalSizingOnWeb } from "./overlay-host.ts";
 import { cleanupAllBundleStyleOwners } from "./style-owner.ts";
 
@@ -128,6 +139,7 @@ export function installHostCompat(options?: InstallHostCompatOptions): () => voi
     disposed = true;
     releaseHarmony();
     releaseVisualModalSizing();
+    resetChatTypographyControllerForTests();
     cleanupAllBundleStyleOwners();
     if (options?.extraCleanups) {
       for (const cleanup of options.extraCleanups) {

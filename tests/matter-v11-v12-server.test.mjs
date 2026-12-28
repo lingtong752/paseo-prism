@@ -468,6 +468,64 @@ test("D2: reconcileObservedAgents 仅增量处理观察到的事项，不触发�
   }
 });
 
+test("D6 Store stat-fingerprint: 正常落盘免全量重读，外部并发写入仍可准确检测并合并且损坏文件拒绝覆盖", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "prism-store-stat-"));
+  const stateFile = join(tempDir, "matter-board-state.json");
+  const storeA = new MatterBoardStore({ persist: true, filePath: stateFile });
+  const storeB = new MatterBoardStore({ persist: true, filePath: stateFile });
+  try {
+    await storeA.ensureLoaded();
+    storeA.upsertMatter("lead-a", {
+      matterId: "mtr-a",
+      agentId: "lead-a",
+      workspaceId: "ws-stat",
+      title: "来自进程 A 的事项",
+      stage: "开发中",
+    });
+    await storeA.flushSave();
+
+    // Load into storeB and write a distinct matter externally (new inode + mtime)
+    await storeB.ensureLoaded();
+    storeB.upsertMatter("lead-b", {
+      matterId: "mtr-b",
+      agentId: "lead-b",
+      workspaceId: "ws-stat",
+      title: "来自进程 B 的外部事项",
+      stage: "待验收",
+    });
+    await storeB.flushSave();
+
+    // Now mutate storeA and flush -> stat fingerprint detects external change and merges mtr-b
+    storeA.upsertMatter("lead-a", {
+      matterId: "mtr-a",
+      agentId: "lead-a",
+      workspaceId: "ws-stat",
+      stage: "已更新",
+    });
+    await storeA.flushSave();
+
+    const mergedOnDisk = JSON.parse(await readFile(stateFile, "utf8"));
+    assert.equal(mergedOnDisk.matters["mtr-a"]?.stage, "已更新");
+    assert.equal(mergedOnDisk.matters["mtr-b"]?.title, "来自进程 B 的外部事项");
+
+    // Externally corrupt the state file -> storeA must refuse to overwrite
+    await writeFile(stateFile, "{ broken json", "utf8");
+    storeA.upsertMatter("lead-a", {
+      matterId: "mtr-a",
+      agentId: "lead-a",
+      workspaceId: "ws-stat",
+      stage: "不应覆盖损坏文件",
+    });
+    await storeA.flushSave();
+    const stillCorrupt = await readFile(stateFile, "utf8");
+    assert.equal(stillCorrupt, "{ broken json");
+  } finally {
+    storeA.dispose();
+    storeB.dispose();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Deliverable 3: L0 fallback guidance role alignment
 // ──────────────────────────────────────────────────────────────────────────────

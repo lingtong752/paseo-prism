@@ -4,7 +4,7 @@
 <h1 align="center">Prism · 棱镜工作台</h1>
 <p align="center"><strong>支线问题单独聊，并行任务集中看。</strong></p>
 <p align="center">
-  Prism 是一个 <a href="https://paseo.sh/">Paseo</a> 插件，让你在同一工作区开启旁聊、内联交互可视化并跟踪多个智能体的进度。
+  Prism 是一个 <a href="https://paseo.sh/">Paseo</a> 插件，提供主会话高密精排、分叉旁聊、内联交互可视化、跨仓全局收件箱与多智能体任务看板。
 </p>
 <p align="center">
   <a href="README.md">English</a> ·
@@ -15,7 +15,7 @@
 
 ![Paseo 中的棱镜工作台：左侧是状态流光侧栏，中间是交互图表和活跃子智能体树，右侧是任务看板。](assets/screenshot-zh-CN.png)
 
-> 下方命令安装已发布的 `v1.1.0`（[更新日志](CHANGELOG.md) · [宣传视频与素材下载](https://github.com/lingtong752/paseo-prism/releases/tag/v1.1.0)）。本文功能说明与截图（`assets/screenshot-en.png`、`assets/screenshot-zh-CN.png`，采自 Paseo Web `0.22.4` `1440×900`）均以当前源码为准。已完成 Web 桌面与 `390×844` 窄屏验收；iOS / Android 原生真机验收待补充。
+> 下方命令安装已发布的 `v1.2.0`（[更新日志](CHANGELOG.md) · [宣传视频与素材下载](https://github.com/lingtong752/paseo-prism/releases/tag/v1.2.0)）。本文功能说明与当前源码保持一致，截图（`assets/screenshot-en.png`、`assets/screenshot-zh-CN.png`）采自 Paseo Web `0.22.4` `1440×900`。已完成 Web 桌面与 `390×844` 窄屏验收；完整 iOS / Android 原生真机回归仍持续补充中。
 
 ## 快速上手
 
@@ -24,29 +24,45 @@
 在运行 Paseo 守护进程的机器上执行以下命令。插件的服务端代码会在这台主机上运行，只安装你信任的来源。
 
 ```bash
-paseo plugin install git:lingtong752/paseo-prism --ref v1.1.0
+paseo plugin install git:lingtong752/paseo-prism --ref v1.2.0
 ```
 
-使用插件无需安装 npm 依赖。可用 `paseo plugin ls paseo-prism` 确认插件已运行。若拿到的是源码压缩包，先在主机上解压，再用 `paseo plugin install /path/to/paseo-prism` 指向解压后的目录。市场上架状态见 [Paseo 审核 PR](https://github.com/getpaseo/plugins/pull/6896)。
+使用插件无需安装 npm 依赖。可用 `paseo plugin ls paseo-prism` 确认插件已运行。若拿到的是源码压缩包，先在主机上解压，再用 `paseo plugin install /path/to/paseo-prism` 指向解压后的目录。市场上架状态见 [Paseo 审核 PR](https://github.com/getpaseo/plugins/pull/7635)。
 
 ### 在主会话里试试
 
 1. 输入 `/visual-demo`，插入一张可以切换指标的示例图表，不调用模型。
 2. 输入 `/side 这个重试逻辑怎么测？`，在右侧开一条继承主线上下文的旁聊，再把有用的结论带回主会话。
 3. 点击输入框上方的 **任务看板**，查看并行任务的进展和待审批事项。
+4. 打开 **设置 → 插件 → 棱镜工作台 → 主会话高密精排**，切换 **超密 / 高效 / 均衡** 三档密度，在不更改软件主题色的前提下直观拉明主会话结论与过程条的主次层次。
 
-### 演示视频与核心动图（`v1.1.0`）
+### 演示视频与核心动图（`v1.2.0`）
 
-- **52 秒完整宣传片（中文大字卡 + 配乐音效）**：[16:9 横屏版 MP4](https://github.com/lingtong752/paseo-prism/releases/download/v1.1.0/prism-wide-16x9.mp4) · [9:16 竖屏 / 视频号版 MP4](https://github.com/lingtong752/paseo-prism/releases/download/v1.1.0/prism-wechat-9x16.mp4)
-- **功能片段 MP4**：[跨仓全局行动收件箱](https://github.com/lingtong752/paseo-prism/releases/download/v1.1.0/clip-1-global-inbox.mp4) · [`/side` 分叉旁聊带回](https://github.com/lingtong752/paseo-prism/releases/download/v1.1.0/clip-2-side-chat.mp4) · [交付证据与确认验收](https://github.com/lingtong752/paseo-prism/releases/download/v1.1.0/clip-3-evidence-accept.mp4)
+- **52 秒完整宣传片（中文大字卡 + 配乐音效）**：[16:9 横屏版 MP4](https://github.com/lingtong752/paseo-prism/releases/download/v1.2.0/prism-wide-16x9.mp4) · [9:16 竖屏 / 视频号版 MP4](https://github.com/lingtong752/paseo-prism/releases/download/v1.2.0/prism-wechat-9x16.mp4)
+- **功能片段 MP4**：[主会话高密精排](https://github.com/lingtong752/paseo-prism/releases/download/v1.2.0/clip-4-dense-chat.mp4) · [跨仓全局行动收件箱](https://github.com/lingtong752/paseo-prism/releases/download/v1.2.0/clip-1-global-inbox.mp4) · [`/side` 分叉旁聊带回](https://github.com/lingtong752/paseo-prism/releases/download/v1.2.0/clip-2-side-chat.mp4) · [交付证据与确认验收](https://github.com/lingtong752/paseo-prism/releases/download/v1.2.0/clip-3-evidence-accept.mp4)
 
-| 跨仓全局行动收件箱 | `/side` 分叉旁聊与带回 | 任务看板交付证据与验收 |
-| :---: | :---: | :---: |
-| ![跨仓全局行动收件箱](https://github.com/lingtong752/paseo-prism/releases/download/v1.1.0/gif-1-global-inbox.gif) | ![分叉旁聊](https://github.com/lingtong752/paseo-prism/releases/download/v1.1.0/gif-2-side-chat.gif) | ![交付证据验收](https://github.com/lingtong752/paseo-prism/releases/download/v1.1.0/gif-3-evidence-accept.gif) |
+| 主会话高密精排（不改主题色） | 跨仓全局行动收件箱 |
+| :---: | :---: |
+| ![主会话高密精排](https://github.com/lingtong752/paseo-prism/releases/download/v1.2.0/gif-4-dense-chat.gif) | ![跨仓全局行动收件箱](https://github.com/lingtong752/paseo-prism/releases/download/v1.2.0/gif-1-global-inbox.gif) |
+| **`/side` 分叉旁聊与带回** | **任务看板交付证据与验收** |
+| ![分叉旁聊](https://github.com/lingtong752/paseo-prism/releases/download/v1.2.0/gif-2-side-chat.gif) | ![交付证据验收](https://github.com/lingtong752/paseo-prism/releases/download/v1.2.0/gif-3-evidence-accept.gif) |
 
 ## 功能一览
 
-> 当前源码已完成事项领域模型（Matter / Agent / Turn / Batch / Result）与统一状态计算、右侧任务看板 v2.1、投递队列原子持久化、服务端事件驱动增量缓存与 `client/host-compat/` 宿主兼容层集中治理，离线类型检查与覆盖核心状态机、持久化及边界门禁的自动化单测全部通过；桌面端与移动端的真机渲染与触控验收仍待完成。
+> 当前源码已完成主会话高密精排（Web + 原生双端实现）、事项领域模型（Matter / Agent / Turn / Batch / Result）与统一状态计算、右侧任务看板 v2.1、跨仓全局行动收件箱、投递队列原子持久化、服务端事件驱动增量缓存与 `client/host-compat/` 宿主兼容层集中治理，离线类型检查与覆盖核心状态机、排版边界、持久化及宿主门禁的自动化单测全部通过；桌面端与移动端的真机渲染与触控验收仍待完成。
+
+### 主会话高密精排
+
+针对长对话与多工具调用下“纯文本主次不分、结论埋在过程噪音里”的痛点，Prism 提供 **主会话高密精排**，在不覆写也不切换 Paseo 全局主题的前提下，通过三阶对比度显著提升同屏信息密度与扫读效率：
+
+- **100% 跟随宿主主题色**：所有底色、细边、弱化正文与结论色条均基于宿主语义 CSS 变量与 `color-mix()` / 透明度动态派生，自动适配 Paseo 任意浅色、深色及自定义主题。
+- **三阶主次层次（不靠虚胖放大）**：
+  - **强关注层（100% 主前景）**：标题、加粗结论、表格表头与带主题色左竖标的 `blockquote` 结论块，让核心判断一眼跳出；报错与待审批豁免退让。
+  - **常规正文层（约 78% 柔化前景）**：紧致行高与邻接留白、紧致表格与 `tabular-nums` 等宽数字、refined 代码块，以及与 Prism 引用气泡统一轻描边风格的紧凑用户气泡。
+  - **弱化过程层**：折叠态顶层工具/过程条去外框、归零水平负边距并齐平渲染 `1.5px` 中性左侧细轨（保持 AA 级可读，展开后的工具卡片与 `tool-call-group` 嵌套子项零双边框）。
+- **三轨链接分流**：外链采用柔线下划线与 `↗` 标记；本地源码路径/行内代码路径采用中性灰等宽芯片（悬停亮主色）；页内锚点独立视觉区分。
+- **双端实现与安全降级**：桌面/网页端通过 `client/host-compat/chat-typography.ts` 集中式 CSS 租约实时生效，零 DOM 改写、零破坏划词引用与原生交互；iOS/Android 原生端在 AI 完成态回复中由 React Native Markdown 渲染器（`client/native-chat-renderer.tsx`）提供对应精排，遇到复杂语法块自动无缝回退至宿主原生 `<Markdown>`。
+- **收敛式设置**：在插件设置页提供总开关、三档密度（**超密 / 高效（推荐）/ 均衡**）以及默认折叠的 4 项细节微调（过程条左侧细轨退让、外链/文件/锚点分流、紧凑用户气泡、紧致表格与代码块）。
 
 ### 输入框上方的统一执行面板
 
@@ -77,12 +93,12 @@ paseo plugin install git:lingtong752/paseo-prism --ref v1.1.0
 
 ### 可视化卡片与状态流光侧栏
 
-- **可视化卡片** 跟随 Paseo 主题。用 `/visual <主题>` 生成图表、架构图或界面预览，桌面/网页端支持一键复制或导出独立 HTML 文件，全端均支持打开源码弹窗查看/选中原始 HTML；如遇到脚本、加载或 CSP 异常，报错条直接提供 **查看源码** 与 **一键修复**，并自动携带原卡稳定 `id` 让 `render_visual` 原地覆写坏卡（历史无 ID 旧卡自动兼容降级）。缩放到下限 `0.35` 后仍超宽的内容可横向滚动，也可在弹窗按原尺寸查看。Prism 将 HTML 限制在 46 KB（46,000 字节）以内，完整时间线条目信封经 `JSON.stringify` 序列化后最多为 64 KiB（65,536 个 UTF-8 字节），包括 ID、元数据和 JSON 转义开销。轮次失败或取消时，Prism 会从队列中丢弃该轮尚未发布的卡片。
+- **可视化卡片** 跟随 Paseo 主题。用 `/visual <主题>` 生成图表、架构图或界面预览，桌面/网页端支持一键复制或导出独立 HTML 文件，全端（含 iOS/Android）均支持在源码弹窗中查看并一键复制原始 HTML；如遇到脚本、加载或 CSP 异常，报错条直接提供 **查看源码** 与 **一键修复**，并自动携带原卡稳定 `id` 让 `render_visual` 原地覆写坏卡（历史无 ID 旧卡自动兼容降级）。缩放到下限 `0.35` 后仍超宽的内容可横向滚动，也可在弹窗按原尺寸查看。Prism 将 HTML 限制在 46 KB（46,000 字节）以内，完整时间线条目信封经 `JSON.stringify` 序列化后最多为 64 KiB（65,536 个 UTF-8 字节），包括 ID、元数据和 JSON 转义开销。轮次失败或取消时，Prism 会从队列中丢弃该轮尚未发布的卡片。
 - 在 **设置 → 侧边栏 → 侧边栏视图** 选择 **状态流光侧栏**，可按项目、主机或状态分组（按严重度 `待审批 > 异常 > 运行中 > 未读 > 空闲` 排序）。每台在线主机仅维持 1 条轻量全局收件箱订阅，把**所有工作区（含从未点开的后台仓库）**的实时事项信号同步到侧栏卡片、原生侧栏工作区徽章以及侧栏顶部可折叠的**全局行动收件箱**（无待办时自动隐藏；支持就地 **允许** / **拒绝**、**采纳建议** 与跨仓直达跳转）。状态按宿主和工作区隔离，高对比度徽标提示活动，也可显示 PR、检查和服务。双星流光相位相差约 180°，呼吸态周期为 2100 ms，遵循系统的「减少动态效果」偏好。可随时切回原生侧栏。
 
 ## 设置与语言
 
-1. 打开 **设置 → 插件 → 棱镜工作台**，顶部保留核心功能开关（关闭可视化回复时会同步停止服务端工具注入），侧栏细项默认收纳在可折叠的高级显示分组中（展示已自定义项数并支持一键恢复默认）。
+1. 打开 **设置 → 插件 → 棱镜工作台**，顶部保留核心功能开关（关闭可视化回复时会同步停止服务端工具注入）；**主会话高密精排** 提供总开关、三档密度（超密 / 高效 / 均衡）与默认折叠的 4 项细节微调；侧栏细项默认收纳在可折叠的高级显示分组中（展示已自定义项数并支持一键恢复默认）。
 2. 在可折叠的「并发上限」与「高级模型配置」分组中分别配置 **L1 事项负责人** 与 **L2 执行子智能体** 的默认策略：
    - **继承调用方**：新拉起的子智能体沿用当前会话的服务商、模型、模式和思考档位。
    - **自定义**：从 Paseo 守护进程已配置的选项中单独指定服务商、模型、模式或思考档位。
@@ -109,7 +125,10 @@ paseo-prism/
 ├── index.client.tsx                # 客户端入口（侧栏、面板、胶囊、命令与设置页）
 ├── index.server.ts                 # 服务端入口（RPC、生命周期 Hook、可视化与看板服务）
 ├── client/
-│   ├── host-compat/                # 统一 Web DOM、样式租约、观察器与宿主兼容适配层
+│   ├── chat-typography-bridge.tsx  # 主会话高密精排设置同步桥接
+│   ├── native-chat-markdown.ts     # 移动端高密 Markdown 解析与宿主色混合工具
+│   ├── native-chat-renderer.tsx    # iOS/Android 原生完成态精排渲染器（自动回退原生 Markdown）
+│   ├── host-compat/                # 统一 Web DOM、主会话排版 CSS 租约、观察器与宿主兼容适配层
 │   ├── companion/                  # 旁聊、划词工具条与引用抽屉
 │   ├── visual/                     # 沙箱主题可视化卡片、复制/导出 HTML 与示例
 │   ├── matter/                     # 统一执行面板、任务看板 v2.1、全局收件箱 Store、共享时钟与完成结论卡
@@ -119,7 +138,7 @@ paseo-prism/
 │   ├── fork-context.ts             # 旁聊上下文与父历史摘录
 │   ├── visual-queue.ts             # 持久化可视化卡片队列
 │   └── matter/                     # 增量目录缓存、看板引擎、Store v2、全局收件箱、交付证据与归档联动
-├── shared/                         # 事项领域模型、统一状态派生、Zod RPC 契约与设置 Schema
+├── shared/                         # 事项领域模型、统一状态派生、主会话排版设置、Zod RPC 契约与设置 Schema
 ├── skills/matter-board/            # 参考用动态 1/2/3 层 Skill 文档（不打入发布包，无自动安装器）
 └── tests/                          # 自动化单元与集成测试（覆盖状态机、持久化与边界门禁）
 ```

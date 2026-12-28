@@ -64,10 +64,12 @@ import { CompletionBatches } from "./completion-batches.ts";
 import { MatterBoardStore } from "./store.ts";
 import {
   MATTER_ID_LABEL,
+  MATTER_PARENT_LEAD_ID_LABEL,
   attachMatterToolsHook,
   cacheAgentSnapshotsMeta,
   sendMessageWithQueueFallback,
 } from "./tools.ts";
+import { MATTER_ROOT_AGENT_ID_LABEL } from "../../shared/matter-domain.ts";
 
 interface WorkspaceSubscriber {
   id: string;
@@ -96,8 +98,6 @@ interface WorkspaceRevisionState {
   lastRevisionByRoot: Map<string, number>;
 }
 
-const MATTER_PARENT_LEAD_ID_LABEL = "matter.parent_lead_id";
-const MATTER_ROOT_AGENT_ID_LABEL = "matter.root_agent_id";
 const DEFAULT_DEBOUNCE_MS = 80;
 const DEFAULT_BURST_DEBOUNCE_MS = 150;
 const BURST_WINDOW_MS = 250;

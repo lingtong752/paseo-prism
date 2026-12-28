@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { usePaseo, useTranslation, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { HtmlFrame, Icon, Modal, ScrollView, useToast, type HtmlFrameHandle } from "@getpaseo/plugin/client/ui";
+import { HtmlFrame, Icon, Modal, ScrollView, copyText, useToast, type HtmlFrameHandle } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { visualMessages } from "./messages";
 import { buildThemeVars, wrapThemedVisualHtml } from "./theme-doc";
@@ -223,7 +223,18 @@ export function VisualReplyCard({ item, theme, layout, host, agentId, timestamp 
 
   async function handleCopyHtml() {
     const standaloneHtml = wrapThemedVisualHtml(item.data.html, theme, true);
-    const ok = await copyWebText(standaloneHtml);
+    let ok = false;
+    if (canWebExport) {
+      ok = await copyWebText(standaloneHtml);
+    }
+    if (!ok && typeof copyText === "function") {
+      try {
+        await copyText(standaloneHtml);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
     if (ok) toast.show(t("card.copiedHtml"), { variant: "info" });
     else toast.error(t("card.copyHtmlFailed"));
   }
@@ -483,7 +494,7 @@ export function VisualReplyCard({ item, theme, layout, host, agentId, timestamp 
               <View style={styles.sourceModalHead}>
                 <Text style={[captionStyle(theme), { flex: 1 }]}>{t("card.sourceHint")}</Text>
                 <View style={styles.errorActions}>
-                  {canWebExport ? (
+                  {canWebExport || typeof copyText === "function" ? (
                     <CompactButton
                       label={t("card.copyHtml")}
                       icon={companionIcons.copy}
