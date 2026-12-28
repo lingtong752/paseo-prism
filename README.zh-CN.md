@@ -163,6 +163,6 @@ paseo plugin install "$(pwd)"
 npm run typecheck && paseo plugin reload paseo-prism
 ```
 
-## 许可证与致谢
+## 许可证
 
-Prism 使用 [MIT 许可证](LICENSE)。任务看板和参考 Skill 部分改编自 [paseo-matter-board](https://github.com/immrk/paseo-matter-board)，详见[第三方声明](THIRD_PARTY_NOTICES.md)。
+Prism 使用 [MIT 许可证](LICENSE)。

@@ -163,6 +163,6 @@ paseo plugin install "$(pwd)"
 npm run typecheck && paseo plugin reload paseo-prism
 ```
 
-## Third-Party Notices & License
+## License
 
-Prism is licensed under the [MIT License](LICENSE). The task board and reference Skill include work adapted from [paseo-matter-board](https://github.com/immrk/paseo-matter-board). See [third-party notices](THIRD_PARTY_NOTICES.md).
+Prism is licensed under the [MIT License](LICENSE).

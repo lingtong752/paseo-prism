@@ -10,7 +10,6 @@
   "context_budget_tier": "production",
   "license": "MIT",
   "repository": "https://github.com/lingtong752/paseo-prism",
-  "upstream_repository": "https://github.com/immrk/paseo-matter-board",
   "target_platforms": [
     "claude",
     "codex",
