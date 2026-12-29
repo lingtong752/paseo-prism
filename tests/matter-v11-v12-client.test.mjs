@@ -18,6 +18,7 @@ import * as generated from "../client/matter/generated-message.ts";
 import * as state from "../shared/matter-state.ts";
 import * as summary from "../shared/matter-summary.ts";
 import * as timing from "../shared/matter-timing.ts";
+import * as domain from "../shared/matter-domain.ts";
 import { MATTER_PANEL_ID } from "../shared/matter-contracts.ts";
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -86,6 +87,7 @@ function loadClientModule(relPath, extraExports = "", overrides = {}) {
     "../../shared/matter-state": state,
     "../../shared/matter-summary": summary,
     "../../shared/matter-timing": timing,
+    "../../shared/matter-domain": domain,
     "../../shared/matter-contracts": { MATTER_PANEL_ID },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "react-native": {

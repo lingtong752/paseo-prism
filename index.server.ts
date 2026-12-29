@@ -499,7 +499,22 @@ function createCiteSearch() {
   };
 }
 
+function extractServerPaseo(server: PluginServerContext): PaseoApi | null {
+  const candidate = (server as { readonly paseo?: unknown }).paseo;
+  if (
+    candidate &&
+    typeof candidate === "object" &&
+    "agents" in candidate &&
+    candidate.agents &&
+    typeof (candidate.agents as { readonly ref?: unknown }).ref === "function"
+  ) {
+    return candidate as PaseoApi;
+  }
+  return null;
+}
+
 export default function contribute(server: PluginServerContext) {
+  const serverPaseo = extractServerPaseo(server);
   const pendingVisuals = createPendingVisualQueue({ persist: true });
   const activeTurns = new Map<string, string>();
   const renderVisualTool = createRenderVisualTool(pendingVisuals, activeTurns);
@@ -609,12 +624,17 @@ export default function contribute(server: PluginServerContext) {
 
   const scheduleVisualRecovery = (paseo: PaseoApi) => {
     if (disposed || recoveredVisualAgents.size === 0) return;
+    const effectivePaseo = serverPaseo ?? paseo;
     for (const agentId of [...recoveredVisualAgents]) {
-      void recoverVisualsForAgent(agentId, paseo).catch((error) => {
+      void recoverVisualsForAgent(agentId, effectivePaseo).catch((error) => {
         console.error(`[paseo-prism] visual recovery failed for ${agentId}:`, error);
       });
     }
   };
+
+  if (serverPaseo && recoveredVisualAgents.size > 0) {
+    scheduleVisualRecovery(serverPaseo);
+  }
 
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     scheduleVisualRecovery(paseo);

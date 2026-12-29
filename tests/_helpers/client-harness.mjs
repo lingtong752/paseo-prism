@@ -162,6 +162,8 @@ export function createMiniReactHarness() {
   let activeInstance = null;
 
   const Fragment = Symbol("Fragment");
+  const REACT_MEMO_TYPE = Symbol.for("react.memo");
+  const REACT_FORWARD_REF_TYPE = Symbol.for("react.forward_ref");
   const jsx = (type, props, key) => ({
     type,
     props: props ?? {},
@@ -171,12 +173,21 @@ export function createMiniReactHarness() {
 
   const react = {
     Fragment,
-    memo(component) {
-      return component;
+    memo(component, compare = null) {
+      return {
+        $$typeof: REACT_MEMO_TYPE,
+        type: component,
+        compare,
+      };
+    },
+    forwardRef(renderFn) {
+      return {
+        $$typeof: REACT_FORWARD_REF_TYPE,
+        render: renderFn,
+      };
     },
     useState(initial) {
-      const inst = activeInstance;
-      const idx = inst.cursor++;
+      const { inst, idx } = claimHookSlot("useState");
       if (inst.hooks.length <= idx) {
         inst.hooks.push(typeof initial === "function" ? initial() : initial);
       }
@@ -191,16 +202,33 @@ export function createMiniReactHarness() {
       return [inst.hooks[idx], setState];
     },
     useRef(initial) {
-      const inst = activeInstance;
-      const idx = inst.cursor++;
+      const { inst, idx } = claimHookSlot("useRef");
       if (inst.hooks.length <= idx) {
         inst.hooks.push({ current: initial });
       }
       return inst.hooks[idx];
     },
     useEffect(fn, deps) {
-      const inst = activeInstance;
-      const idx = inst.cursor++;
+      const { inst, idx } = claimHookSlot("useEffect");
+      const prev = inst.hooks[idx];
+      const changed = !prev || depsChanged(prev.deps, deps);
+      if (!prev) {
+        inst.hooks[idx] = { kind: "effect", deps, cleanup: undefined };
+      }
+      if (changed) {
+        inst.pendingEffects.push(() => {
+          prev?.cleanup?.();
+          const cleanup = fn();
+          inst.hooks[idx] = {
+            kind: "effect",
+            deps,
+            cleanup: typeof cleanup === "function" ? cleanup : undefined,
+          };
+        });
+      }
+    },
+    useLayoutEffect(fn, deps) {
+      const { inst, idx } = claimHookSlot("useLayoutEffect");
       const prev = inst.hooks[idx];
       const changed = !prev || depsChanged(prev.deps, deps);
       if (!prev) {
@@ -219,8 +247,7 @@ export function createMiniReactHarness() {
       }
     },
     useMemo(fn, deps) {
-      const inst = activeInstance;
-      const idx = inst.cursor++;
+      const { inst, idx } = claimHookSlot("useMemo");
       const prev = inst.hooks[idx];
       if (!prev || depsChanged(prev.deps, deps)) {
         const value = fn();
@@ -230,23 +257,86 @@ export function createMiniReactHarness() {
       return prev.value;
     },
     useCallback(fn, deps) {
-      return react.useMemo(() => fn, deps);
+      const { inst, idx } = claimHookSlot("useCallback");
+      const prev = inst.hooks[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        inst.hooks[idx] = { kind: "callback", deps, value: fn };
+        return fn;
+      }
+      return prev.value;
     },
   };
 
-  function render(Component, props = {}, key = "root") {
-    let inst = instances.get(key);
+  function claimHookSlot(kind) {
+    const inst = activeInstance;
     if (!inst) {
-      inst = { key, hooks: [], cursor: 0, pendingEffects: [], unmounted: false };
+      throw new Error(
+        "Invalid hook call. Hooks can only be called inside of the body of a function component.",
+      );
+    }
+    const idx = inst.cursor++;
+    if (inst.hookKinds !== null) {
+      if (idx >= inst.hookKinds.length) {
+        throw new Error("Rendered more hooks than during the previous render.");
+      }
+      const expectedKind = inst.hookKinds[idx];
+      if (expectedKind !== kind) {
+        throw new Error(
+          `React has detected a change in the order of Hooks called by ${inst.componentName}: expected ${expectedKind} at index ${idx}, got ${kind}.`,
+        );
+      }
+    } else {
+      inst.initialHookKinds.push(kind);
+    }
+    return { inst, idx };
+  }
+
+  function render(Component, props = {}, key = "root") {
+    const resolvedComponent =
+      typeof Component === "function"
+        ? Component
+        : Component && typeof Component === "object" && Component.$$typeof === REACT_MEMO_TYPE && typeof Component.type === "function"
+          ? Component.type
+          : Component && typeof Component === "object" && Component.$$typeof === REACT_FORWARD_REF_TYPE && typeof Component.render === "function"
+            ? (nextProps) => Component.render(nextProps, null)
+            : Component;
+    const componentName = resolvedComponent?.displayName || resolvedComponent?.name || "Anonymous";
+    let inst = instances.get(key);
+    if (inst && inst.component !== resolvedComponent) {
+      unmount(key);
+      inst = undefined;
+    }
+    if (!inst) {
+      inst = {
+        key,
+        component: resolvedComponent,
+        componentName,
+        hooks: [],
+        hookKinds: null,
+        initialHookKinds: [],
+        cursor: 0,
+        pendingEffects: [],
+        unmounted: false,
+      };
       instances.set(key, inst);
     }
     inst.cursor = 0;
     inst.pendingEffects = [];
+    if (inst.hookKinds === null) {
+      inst.initialHookKinds.length = 0;
+    }
     const previousActive = activeInstance;
     activeInstance = inst;
     let tree;
     try {
-      tree = Component(props);
+      tree = resolvedComponent(props);
+      if (inst.hookKinds === null) {
+        inst.hookKinds = inst.initialHookKinds.slice();
+      } else if (inst.cursor !== inst.hookKinds.length) {
+        throw new Error(
+          "Rendered fewer hooks than expected. This may be caused by an accidental early return statement.",
+        );
+      }
     } finally {
       activeInstance = previousActive;
     }
@@ -351,9 +441,9 @@ export const LIGHT_THEME = {
     foregroundMuted: "#6b7280",
     accent: "#2563eb",
     accentForeground: "#ffffff",
-    danger: "#dc2626",
-    warning: "#d97706",
-    success: "#16a34a",
+    statusDanger: "#dc2626",
+    statusWarning: "#d97706",
+    statusSuccess: "#16a34a",
   },
 };
 
@@ -369,9 +459,9 @@ export const DARK_THEME = {
     foregroundMuted: "#9ca3af",
     accent: "#60a5fa",
     accentForeground: "#0b1120",
-    danger: "#f87171",
-    warning: "#fbbf24",
-    success: "#4ade80",
+    statusDanger: "#f87171",
+    statusWarning: "#fbbf24",
+    statusSuccess: "#4ade80",
   },
 };
 
@@ -421,7 +511,12 @@ export function createHostContextStub(overrides = {}) {
       t: (key, vars) => (vars ? `${key}:${JSON.stringify(vars)}` : key),
     }));
 
-  const useAgent = overrides.useAgent ?? ((_id, selector) => (selector ? selector(null) : null));
+  const useAgent =
+    overrides.useAgent ??
+    ((agentRef, _selector) => {
+      if (!agentRef) return null;
+      return null;
+    });
   const usePaseo =
     overrides.usePaseo ??
     (() => ({
@@ -448,6 +543,7 @@ export function createHostContextStub(overrides = {}) {
       useTranslation,
       useAgent,
       usePaseo,
+      ...(overrides.openExternalUrl ? { openExternalUrl: overrides.openExternalUrl } : {}),
     },
     uiModule: {
       Markdown: "HostMarkdown",

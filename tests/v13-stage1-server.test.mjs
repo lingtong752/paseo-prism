@@ -2006,3 +2006,219 @@ test("CR-6: extractDeliverableEvidence 结构化工具验证已通过时，不�
   assert.equal(evTextOnlyFail.verificationStatus, "failed");
   assert.equal(evTextOnlyFail.testSummary, "8/10 passed (2 failed)");
 });
+
+test("R1-P1: extractDeliverableEvidence 避免跨类别失败归因锁死与 exitCode=0 全绿日志含 error TS 误红", () => {
+  const buildRecovered = extractDeliverableEvidence({
+    multiTurn: true,
+    timelineEntries: [
+      {
+        turnId: "t1",
+        item: {
+          type: "tool_call",
+          name: "shell",
+          status: "failed",
+          detail: {
+            type: "shell",
+            command: "npm run build",
+            exitCode: 2,
+            output: "src/app.ts(10,3): error TS2322: Type 'string' is not assignable to type 'number'.",
+          },
+        },
+      },
+      {
+        turnId: "t2",
+        item: {
+          type: "tool_call",
+          name: "shell",
+          status: "completed",
+          detail: {
+            type: "shell",
+            command: "npm run build",
+            exitCode: 0,
+            output: "Build succeeded.",
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(buildRecovered.verificationStatus, "passed");
+  assert.equal(buildRecovered.testSummary, "build passed");
+
+  const testTsRecovered = extractDeliverableEvidence({
+    multiTurn: true,
+    timelineEntries: [
+      {
+        turnId: "t1",
+        item: {
+          type: "tool_call",
+          name: "shell",
+          status: "failed",
+          detail: {
+            type: "shell",
+            command: "npm test",
+            exitCode: 1,
+            output:
+              "tests/a.ts(4,9): error TS2304: Cannot find name 'foo'.\n# tests 10\n# pass 9\n# fail 1",
+          },
+        },
+      },
+      {
+        turnId: "t2",
+        item: {
+          type: "tool_call",
+          name: "shell",
+          status: "completed",
+          detail: {
+            type: "shell",
+            command: "npm test",
+            exitCode: 0,
+            output: "# tests 10\n# pass 10\n# fail 0",
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(testTsRecovered.verificationStatus, "passed");
+  assert.equal(testTsRecovered.testSummary, "10/10 passed");
+
+  const verifyFailEntry = {
+    turnId: "t1",
+    item: {
+      type: "tool_call",
+      name: "shell",
+      status: "failed",
+      detail: {
+        type: "shell",
+        command: "npm run verify",
+        exitCode: 1,
+        output: "# tests 10\n# pass 8\n# fail 2",
+      },
+    },
+  };
+  const verifyRecoveredWithMetrics = extractDeliverableEvidence({
+    multiTurn: true,
+    timelineEntries: [
+      verifyFailEntry,
+      {
+        turnId: "t2",
+        item: {
+          type: "tool_call",
+          name: "shell",
+          status: "completed",
+          detail: {
+            type: "shell",
+            command: "npm run verify",
+            exitCode: 0,
+            output: "# tests 10\n# pass 10\n# fail 0",
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(verifyRecoveredWithMetrics.verificationStatus, "passed");
+  assert.equal(verifyRecoveredWithMetrics.testSummary, "10/10 passed");
+
+  const verifyRecoveredWithoutMetrics = extractDeliverableEvidence({
+    multiTurn: true,
+    timelineEntries: [
+      verifyFailEntry,
+      {
+        turnId: "t2",
+        item: {
+          type: "tool_call",
+          name: "shell",
+          status: "completed",
+          detail: {
+            type: "shell",
+            command: "npm run verify",
+            exitCode: 0,
+            output: "All checks passed.",
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(verifyRecoveredWithoutMetrics.verificationStatus, "passed");
+  assert.equal(verifyRecoveredWithoutMetrics.testSummary, "verification passed");
+
+  const testLogWithTsTitle = extractDeliverableEvidence({
+    timelineEntries: [
+      {
+        turnId: "t1",
+        item: {
+          type: "tool_call",
+          name: "shell",
+          status: "completed",
+          detail: {
+            type: "shell",
+            command: "npm test",
+            exitCode: 0,
+            output:
+              "ok 1 - parses error TS2322: Type 'string' is not assignable to type 'number'\n# tests 10\n# pass 10\n# fail 0",
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(testLogWithTsTitle.verificationStatus, "passed");
+  assert.equal(testLogWithTsTitle.testSummary, "10/10 passed");
+
+  const compoundTscFailThenTestPass = extractDeliverableEvidence({
+    timelineEntries: [
+      {
+        turnId: "t1",
+        item: {
+          type: "tool_call",
+          name: "shell",
+          status: "completed",
+          detail: {
+            type: "shell",
+            command: "tsc --noEmit ; npm test",
+            exitCode: 0,
+            output:
+              "server/a.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.\n# tests 10\n# pass 10\n# fail 0",
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(compoundTscFailThenTestPass.verificationStatus, "failed");
+  assert.equal(compoundTscFailThenTestPass.testSummary, "typecheck failed");
+
+  const compoundTscRecovered = extractDeliverableEvidence({
+    multiTurn: true,
+    timelineEntries: [
+      {
+        turnId: "t1",
+        item: {
+          type: "tool_call",
+          name: "shell",
+          status: "completed",
+          detail: {
+            type: "shell",
+            command: "tsc --noEmit ; npm test",
+            exitCode: 0,
+            output:
+              "server/a.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.\n# tests 10\n# pass 10\n# fail 0",
+          },
+        },
+      },
+      {
+        turnId: "t2",
+        item: {
+          type: "tool_call",
+          name: "shell",
+          status: "completed",
+          detail: {
+            type: "shell",
+            command: "tsc --noEmit",
+            exitCode: 0,
+            output: "",
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(compoundTscRecovered.verificationStatus, "passed");
+  assert.equal(compoundTscRecovered.testSummary, "10/10 passed");
+});

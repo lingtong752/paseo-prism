@@ -137,6 +137,7 @@ export const matterSubagentItemSchema = z.object({
   status: agentRuntimeStatusSchema,
   pendingPermissionCount: z.number().int().min(0),
   lastError: z.string().nullable(),
+  errorSuperseded: z.boolean().optional(),
   lastActivityAt: z.string(),
   archived: z.boolean(),
   provider: z.string(),
@@ -150,6 +151,7 @@ export const matterCardSchema = z.object({
   matterId: z.string(),
   agentId: z.string(),
   parentAgentId: z.string().nullable(),
+  parentWorkspaceId: z.string().nullable().optional(),
   rootAgentId: z.string().nullable(),
   workspaceId: z.string(),
   title: z.string(),
@@ -329,6 +331,8 @@ export const boardSendMessageRpc = defineRpc({
     workspaceId: z.string().min(1),
     agentId: z.string().min(1),
     message: z.string().min(1),
+    matterId: z.string().min(1).optional(),
+    adoptRecommendation: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -461,6 +465,7 @@ export const globalInboxItemSchema = z.object({
   changedFileCount: z.number().int().min(0).optional(),
   testSummary: z.string().nullable().optional(),
   isPeerWorkerGroup: z.boolean().optional(),
+  parentAgentId: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
 export type GlobalInboxItem = z.infer<typeof globalInboxItemSchema>;
@@ -548,6 +553,72 @@ export const boardUpdateMatterRpc = defineRpc({
     recommendation: z.string().nullable().optional(),
   }),
   output: workspaceBoardSnapshotSchema,
+});
+
+export const subrepoDiffFileStatusSchema = z.enum([
+  "modified",
+  "added",
+  "deleted",
+  "renamed",
+  "untracked",
+]);
+export type SubrepoDiffFileStatus = z.infer<typeof subrepoDiffFileStatusSchema>;
+
+export const subrepoDiffFileSchema = z.object({
+  path: z.string(),
+  workspacePath: z.string(),
+  status: subrepoDiffFileStatusSchema,
+  additions: z.number().int().min(0),
+  deletions: z.number().int().min(0),
+  patch: z.string(),
+  truncated: z.boolean().optional(),
+});
+export type SubrepoDiffFile = z.infer<typeof subrepoDiffFileSchema>;
+
+export const boardInspectDiffOutputSchema = z.object({
+  mode: z.enum(["host_native", "subrepo_fallback", "unavailable"]),
+  workspaceCwd: z.string().nullable(),
+  repoPath: z.string().nullable(),
+  branch: z.string().nullable(),
+  hasCommits: z.boolean(),
+  reason: z.string().nullable(),
+  totalAdditions: z.number().int().min(0),
+  totalDeletions: z.number().int().min(0),
+  truncated: z.boolean(),
+  files: z.array(subrepoDiffFileSchema),
+  resolvedFiles: z.record(z.string(), z.string()),
+});
+export type BoardInspectDiffOutput = z.infer<typeof boardInspectDiffOutputSchema>;
+
+export const boardInspectDiffRpc = defineRpc({
+  name: "matter.board.inspect-diff",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    candidateFiles: z.array(z.string().min(1)).max(50).optional(),
+    repoPath: z.string().min(1).optional(),
+    scope: z.enum(["all", "evidence"]).optional(),
+  }),
+  output: boardInspectDiffOutputSchema,
+});
+
+export const boardResolveFileOutputSchema = z.object({
+  hasNestedSubrepos: z.boolean(),
+  found: z.boolean(),
+  directHit: z.boolean(),
+  workspacePath: z.string().nullable(),
+  subrepoPrefix: z.string().nullable(),
+  lineStart: z.number().int().min(1).nullable(),
+  column: z.number().int().min(1).nullable(),
+});
+export type BoardResolveFileOutput = z.infer<typeof boardResolveFileOutputSchema>;
+
+export const boardResolveFileRpc = defineRpc({
+  name: "matter.board.resolve-file",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    filePath: z.string().max(1024).optional(),
+  }),
+  output: boardResolveFileOutputSchema,
 });
 
 export const providerThinkingOptionSchema = z.object({

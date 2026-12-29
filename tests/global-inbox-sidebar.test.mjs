@@ -8,6 +8,7 @@ import * as matterContracts from "../shared/matter-contracts.ts";
 import * as matterModel from "../client/matter/model.ts";
 import * as statusModel from "../client/status/model.ts";
 import { statusMessages } from "../client/status/messages.ts";
+import { matterMessages } from "../client/matter/messages.ts";
 import { migrateSidebarDisplayPrefs } from "../shared/sidebar-display-settings.ts";
 
 const lightTheme = {
@@ -710,7 +711,7 @@ test("sidebar-view 挂载在线主机 GlobalInboxDriver、消除未打开工作�
   }
 });
 
-test("sidebar-view 顶部紧凑全局行动收件箱：前 4 条折叠/展开、审批允许/拒绝防重锁与 toast、拍板采纳、异常前往、导航与双主题", async () => {
+test("左侧栏不再渲染 GlobalActionInbox；GlobalInboxPanel 承担全量跨仓待处理、审批允许/拒绝防重锁与 toast、拍板采纳、异常前往与导航", async () => {
   const renderer = createMiniRenderer();
   const queryProjector = createCollectionQuery();
   const hostSubscribers = [];
@@ -737,7 +738,7 @@ test("sidebar-view 顶部紧凑全局行动收件箱：前 4 条折叠/展开、
 
   const prefs = migrateSidebarDisplayPrefs({ groupMode: "project" });
   const ws1 = {
-    ref: { kind: "workspace", hostId: "h1", id: "ws1", key: "h1:ws1" },
+    ref: { kind: "workspace", hostId: "h1", id: "ws1", key: JSON.stringify(["h1", "ws1"]) },
     id: "ws1",
     hostId: "h1",
     name: "paseo-prism",
@@ -853,20 +854,98 @@ test("sidebar-view 顶部紧凑全局行动收件箱：前 4 条折叠/展开、
   new Function("exports", "require", code)(exports, (id) => modules[id] ?? {});
   const Sidebar = exports.createStatusFlowSidebarView(async () => {});
 
+  const panelCode = transpileClientModule("matter/global-inbox-panel.tsx");
+  const panelModules = {
+    react: renderer.react,
+    "react/jsx-runtime": { jsx: renderer.jsx, jsxs: renderer.jsx, Fragment: renderer.Fragment },
+    "react-native": {
+      Pressable: "Pressable",
+      StyleSheet: { create: (v) => v, hairlineWidth: 1 },
+      Text: "Text",
+      View: "View",
+    },
+    "@getpaseo/plugin/client": {
+      useRpc: (contract) => {
+        if (contract === matterContracts.boardRespondPermissionRpc) {
+          return (input) => {
+            respondCalls.push(input);
+            return new Promise((resolve) => pendingRespondResolvers.push(resolve));
+          };
+        }
+        if (contract === matterContracts.boardSendMessageRpc) {
+          return (input) => {
+            sendCalls.push(input);
+            return new Promise((resolve) => pendingSendResolvers.push(resolve));
+          };
+        }
+        return async () => ({});
+      },
+      useTranslation: () => ({
+        t: (key, vars) => {
+          const i18n = new PluginTranslationRuntime({ getLocale: () => "zh-CN", subscribe: () => () => {} });
+          try {
+            return i18n.t(matterMessages, key, vars);
+          } finally {
+            i18n.dispose();
+          }
+        },
+      }),
+      useWorkspace: (ref, select) => (ref.id === "ws1" ? select(ws1) : null),
+      useWorkspaces: (query) => queryProjector([ws1], query),
+    },
+    "@getpaseo/plugin/client/ui": {
+      Icon: "Icon",
+      ScrollView: "ScrollView",
+      useToast: () => ({
+        show: (msg, opts) => toasts.push({ level: opts?.variant ?? "info", msg }),
+        error: (msg) => toasts.push({ level: "error", msg }),
+      }),
+    },
+    "../../shared/matter-contracts": matterContracts,
+    "../icons": { companionIcons: {} },
+    "../status/comet-border": { isDarkTheme: (th) => th.colors.surface0 === "#141416" },
+    "../ui-kit": { headingStyle: () => ({}), captionStyle: () => ({}) },
+    "./global-inbox-store": store,
+    "./messages": { matterMessages },
+  };
+  const panelExports = {};
+  new Function("exports", "require", panelCode)(panelExports, (id) => panelModules[id] ?? {});
+  const GlobalInboxPanel = panelExports.GlobalInboxPanel;
+
   const view = {
     theme: darkTheme,
     layout: { platform: "ios", compact: true },
     active: { workspace: null, agent: null },
     navigation: {
       openWorkspace() {},
-      openAgent: (ref) => openedAgents.push(ref),
+      openAgent() {},
       openProject() {},
     },
   };
 
+  function CombinedHostView() {
+    const inbox = store.useMultiHostGlobalInbox(["h1"], { preferredHostId: "h1" });
+    return renderer.jsx(renderer.Fragment, {
+      children: [
+        renderer.jsx(Sidebar, view, "sidebar"),
+        renderer.jsx(
+          GlobalInboxPanel,
+          {
+            entries: inbox.entries,
+            titleMode: "title",
+            theme: darkTheme,
+            compact: true,
+            onOpenAgent: (agentId, workspaceId) => openedAgents.push({ agentId, workspaceId }),
+          },
+          "panel",
+        ),
+      ],
+    });
+  }
+
   try {
-    renderer.render(renderer.jsx(Sidebar, view));
-    renderer.render(renderer.jsx(Sidebar, view));
+    renderer.render(renderer.jsx(CombinedHostView, {}));
+    renderer.render(renderer.jsx(CombinedHostView, {}));
     assert.equal(hostSubscribers.length, 1);
 
     hostSubscribers[0]({
@@ -911,23 +990,29 @@ test("sidebar-view 顶部紧凑全局行动收件箱：前 4 条折叠/展开、
       ],
     });
 
-    let tree = renderer.render(renderer.jsx(Sidebar, view));
+    let tree = renderer.render(renderer.jsx(CombinedHostView, {}));
     let nodes = collectNodes(tree);
-    const inboxCard = nodes.find((n) => n.props?.testID === "status-sidebar-global-inbox");
-    assert.ok(inboxCard, "存在待处理项时必须渲染顶部收件箱卡片");
-    assert.match(extractText(inboxCard), /全局待处理 · 5/);
+    assert.equal(
+      nodes.find((n) => n.props?.testID === "status-sidebar-global-inbox"),
+      undefined,
+      "左侧栏不再渲染 GlobalActionInbox 卡片",
+    );
+    const inboxPanel = nodes.find((n) => n.props?.testID === "matter-board-global-inbox");
+    assert.ok(inboxPanel, "GlobalInboxPanel 应渲染全量跨仓待处理视图");
 
-    let rowNodes = nodes.filter((n) => String(n.props?.testID ?? "").startsWith("global-inbox-item-"));
-    assert.equal(rowNodes.length, 4, "默认展开最多展示前 4 条");
-    const expandAllBtn = nodes.find((n) => n.props?.testID === "global-inbox-expand-all");
-    assert.ok(expandAllBtn, "超过 4 条时应展示“展开全部”按钮");
-    assert.ok(expandAllBtn.props.hitSlop, "移动端触控按钮应配置 hitSlop");
-
-    expandAllBtn.props.onPress();
-    tree = renderer.render(renderer.jsx(Sidebar, view));
-    nodes = collectNodes(tree);
-    rowNodes = nodes.filter((n) => String(n.props?.testID ?? "").startsWith("global-inbox-item-"));
-    assert.equal(rowNodes.length, 5, "点击展开全部应展示全部 5 条");
+    const rowNodes = nodes.filter((n) => String(n.props?.testID ?? "").startsWith("global-inbox-item-"));
+    assert.equal(rowNodes.length, 5, "右侧全局待处理面板直接展示全部 5 条");
+    assert.deepEqual(
+      rowNodes.map((n) => n.props.testID),
+      [
+        "global-inbox-item-app-1",
+        "global-inbox-item-err-1",
+        "global-inbox-item-err-2",
+        "global-inbox-item-dec-1",
+        "global-inbox-item-dec-2",
+      ],
+      "严格按 approval > error > decision > review 排序",
+    );
 
     const appRow = nodes.find((n) => n.props?.testID === "global-inbox-item-app-1");
     const appText = extractText(appRow);
@@ -956,7 +1041,7 @@ test("sidebar-view 顶部紧凑全局行动收件箱：前 4 条折叠/展开、
     await Promise.resolve();
     assert.equal(toasts.at(-1)?.level, "success");
 
-    tree = renderer.render(renderer.jsx(Sidebar, view));
+    tree = renderer.render(renderer.jsx(CombinedHostView, {}));
     nodes = collectNodes(tree);
     nodes.find((n) => n.props?.testID === "global-inbox-deny-app-1").props.onPress(stopProp);
     assert.equal(respondCalls.length, 2);
@@ -986,19 +1071,11 @@ test("sidebar-view 顶部紧凑全局行动收件箱：前 4 条折叠/展开、
     appRow.props.onPress();
     nodes.find((n) => n.props?.testID === "global-inbox-inspect-err-1").props.onPress(stopProp);
     assert.deepEqual(
-      openedAgents.map((a) => ({ hostId: a.hostId, id: a.id })),
+      openedAgents,
       [
-        { hostId: "h1", id: "agent-app-1" },
-        { hostId: "h1", id: "agent-err-1" },
+        { agentId: "agent-app-1", workspaceId: "ws1" },
+        { agentId: "agent-err-1", workspaceId: "ws1" },
       ],
-    );
-
-    nodes.find((n) => n.props?.testID === "global-inbox-toggle").props.onPress();
-    tree = renderer.render(renderer.jsx(Sidebar, view));
-    assert.equal(
-      collectNodes(tree).filter((n) => String(n.props?.testID ?? "").startsWith("global-inbox-item-")).length,
-      0,
-      "点击标题折叠后应隐藏条目列表",
     );
   } finally {
     store.resetGlobalInboxStoreForTests();

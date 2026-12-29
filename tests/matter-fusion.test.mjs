@@ -2009,7 +2009,7 @@ test("host snapshots include only linked descendants across pages and preserve w
   const card = contracts.matterCardSchema.parse(board.matters[0]);
   assert.equal(card.hasRunningDescendant, true);
   assert.equal(card.hasLiveError, true);
-  assert.deepEqual(card.subagents.map(item => [item.agentId, item.workspaceId, item.depth]), [["b","w3",2],["a","w2",1]]);
+  assert.deepEqual(card.subagents.map(item => [item.agentId, item.workspaceId, item.depth]), [["a","w2",1],["b","w3",2]]);
   assert.deepEqual(card.batchMembers.map(item => item.agentId).sort(), ["a","b","err"]);
   assert.deepEqual(card.attentions.map(item => [item.source, item.workspaceId]),
     [["subagent_permission","w3"],["subagent_error","w2"]]);

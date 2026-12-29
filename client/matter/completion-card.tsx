@@ -1,4 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Component,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import {
   useAgent,
   usePaseo,
@@ -12,6 +22,10 @@ import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { completionDigest } from "../../shared/matter-summary";
 import { batchDurationMs } from "../../shared/matter-timing";
+import {
+  mergeTimedDeliverableEvidence,
+  type TimedDeliverableEvidenceInput,
+} from "../../shared/matter-domain";
 import type {
   AcceptanceDecision,
   DeliverableEvidence,
@@ -23,7 +37,12 @@ import type {
   VerificationStatus,
   WorkspaceBoardSnapshot,
 } from "../../shared/matter-contracts";
-import { MATTER_PANEL_ID, boardAcceptDeliverableRpc } from "../../shared/matter-contracts";
+import {
+  MATTER_PANEL_ID,
+  boardAcceptDeliverableRpc,
+  boardInspectDiffRpc,
+  boardResolveFileRpc,
+} from "../../shared/matter-contracts";
 import { companionIcons } from "../icons";
 import { useCompanionPreferences } from "../settings";
 import { isDarkTheme } from "../status/comet-border";
@@ -34,10 +53,17 @@ import { shortenModelLabel } from "./model";
 import { formatCompactElapsed } from "./execution-panel-model";
 import { AgentMetadata, panelColors } from "./execution-panel-elements";
 import {
+  buildSubrepoDiffFilesCsv,
+  normalizeSmartDiffCandidateFiles,
   openMatterAgentFromClient,
   openMatterAgentInMainPane,
+  openSmartWorkspaceDiffInMainPane,
+  openSmartWorkspaceFileInMainPane,
+  openSubrepoDiffInMainPane,
   openWorkspaceDiffInMainPane,
   openWorkspaceFileInMainPane,
+  type InspectWorkspaceDiffFn,
+  type ResolveWorkspaceFileFn,
   type OpenWorkspaceNavigation,
   type OpenWorkspaceDiffInMainPaneInput,
   type OpenWorkspaceFileInMainPaneInput,
@@ -98,31 +124,391 @@ function trimNonEmpty(value?: string | null): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function useOptionalCompletionRpc<TInput, TOutput>(
-  contract: Parameters<typeof useRpc>[0] | undefined,
-): ((input: TInput) => Promise<TOutput>) | null {
-  if (typeof useRpc !== "function" || !contract) return null;
-  try {
-    const invoker = useRpc(contract as never);
-    return typeof invoker === "function" ? (invoker as (input: TInput) => Promise<TOutput>) : null;
-  } catch {
-    return null;
-  }
+type AcceptDeliverableRpcFn = (
+  input: AcceptDeliverableRpcInput,
+) => Promise<AcceptDeliverableRpcOutput>;
+
+const canBindLegacyAcceptDeliverableRpc =
+  typeof useRpc === "function" && Boolean(boardAcceptDeliverableRpc);
+const canBindAcceptDeliverableRpc =
+  canBindLegacyAcceptDeliverableRpc && typeof useLayoutEffect === "function";
+const canBindInspectDiffRpc =
+  typeof useRpc === "function" &&
+  typeof useLayoutEffect === "function" &&
+  Boolean(boardInspectDiffRpc);
+const canBindResolveFileRpc =
+  typeof useRpc === "function" &&
+  typeof useLayoutEffect === "function" &&
+  Boolean(boardResolveFileRpc);
+
+const DIFF_ROUTE_CACHE_TTL_MS = 10_000;
+const DIFF_ROUTE_CACHE_MAX_ENTRIES = 24;
+
+type CachedDiffRoute =
+  | {
+      readonly mode: "subrepo_fallback";
+      readonly repoPath?: string;
+      readonly filesCsv?: string;
+    }
+  | { readonly mode: "host_native" };
+
+type CachedDiffRouteEntry =
+  | { readonly status: "pending" }
+  | { readonly status: "ready"; readonly expiresAt: number; readonly route: CachedDiffRoute };
+
+const inspectDiffRouteCache = new WeakMap<
+  InspectWorkspaceDiffFn,
+  Map<string, CachedDiffRouteEntry>
+>();
+
+function buildDiffRouteCacheKey(
+  workspaceId: string,
+  candidateFiles?: readonly string[],
+): string {
+  const normalized =
+    typeof normalizeSmartDiffCandidateFiles === "function"
+      ? normalizeSmartDiffCandidateFiles(candidateFiles)
+      : [];
+  return `${workspaceId}\0${normalized.join("\0")}`;
 }
 
-function useOptionalCachedBoardSnapshot(
-  workspaceId: string | null | undefined,
-  hostId?: string,
-): WorkspaceBoardSnapshot | null {
-  if (typeof useCachedWorkspaceBoardSnapshot !== "function") return null;
-  try {
-    return hostId
-      ? useCachedWorkspaceBoardSnapshot(workspaceId ?? null, hostId)
-      : useCachedWorkspaceBoardSnapshot(workspaceId ?? null);
-  } catch {
+function readFreshDiffRoute(
+  inspectDiffRpc: InspectWorkspaceDiffFn,
+  workspaceId: string,
+  candidateFiles?: readonly string[],
+): CachedDiffRoute | null {
+  const bucket = inspectDiffRouteCache.get(inspectDiffRpc);
+  if (!bucket) return null;
+  const key = buildDiffRouteCacheKey(workspaceId, candidateFiles);
+  const entry = bucket.get(key);
+  if (!entry || entry.status !== "ready") return null;
+  if (Date.now() >= entry.expiresAt) {
+    bucket.delete(key);
     return null;
   }
+  return entry.route;
 }
+
+function preprobeDiffRoute(
+  inspectDiffRpc: InspectWorkspaceDiffFn,
+  workspaceId: string,
+  candidateFiles?: readonly string[],
+): void {
+  const cleanWorkspaceId = trimNonEmpty(workspaceId);
+  if (!cleanWorkspaceId) return;
+  let bucket = inspectDiffRouteCache.get(inspectDiffRpc);
+  if (!bucket) {
+    bucket = new Map();
+    inspectDiffRouteCache.set(inspectDiffRpc, bucket);
+  }
+  const key = buildDiffRouteCacheKey(cleanWorkspaceId, candidateFiles);
+  const existing = bucket.get(key);
+  if (existing && (existing.status === "pending" || Date.now() < existing.expiresAt)) {
+    return;
+  }
+  if (bucket.size >= DIFF_ROUTE_CACHE_MAX_ENTRIES) {
+    const oldestKey = bucket.keys().next().value;
+    if (oldestKey !== undefined) bucket.delete(oldestKey);
+  }
+  bucket.set(key, { status: "pending" });
+  const cleanCandidates =
+    typeof normalizeSmartDiffCandidateFiles === "function"
+      ? normalizeSmartDiffCandidateFiles(candidateFiles)
+      : [];
+  void inspectDiffRpc({
+    workspaceId: cleanWorkspaceId,
+    ...(cleanCandidates.length > 0 ? { candidateFiles: cleanCandidates } : {}),
+  }).then(
+    (output) => {
+      const route: CachedDiffRoute =
+        output && output.mode === "subrepo_fallback"
+          ? {
+              mode: "subrepo_fallback",
+              ...(output.repoPath ? { repoPath: output.repoPath } : {}),
+              ...(typeof buildSubrepoDiffFilesCsv === "function"
+                ? (() => {
+                    const filesCsv = buildSubrepoDiffFilesCsv(
+                      cleanCandidates,
+                      output.resolvedFiles,
+                    );
+                    return filesCsv ? { filesCsv } : {};
+                  })()
+                : {}),
+            }
+          : { mode: "host_native" };
+      bucket.set(key, {
+        status: "ready",
+        expiresAt: Date.now() + DIFF_ROUTE_CACHE_TTL_MS,
+        route,
+      });
+    },
+    () => {
+      bucket.set(key, {
+        status: "ready",
+        expiresAt: Date.now() + DIFF_ROUTE_CACHE_TTL_MS,
+        route: { mode: "host_native" },
+      });
+    },
+  );
+}
+
+interface OptionalCompletionRpcBoundaryProps {
+  readonly onError?: () => void;
+  readonly children: ReactNode;
+}
+
+const OptionalCompletionRpcErrorBoundary: ComponentType<OptionalCompletionRpcBoundaryProps> | null =
+  typeof Component === "function"
+    ? class OptionalCompletionRpcBoundaryImpl extends Component<
+        OptionalCompletionRpcBoundaryProps,
+        { hasError: boolean }
+      > {
+        override state = { hasError: false };
+
+        static getDerivedStateFromError(): { hasError: boolean } {
+          return { hasError: true };
+        }
+
+        override componentDidCatch(): void {
+          this.props.onError?.();
+        }
+
+        override render(): ReactNode {
+          return this.state.hasError ? null : this.props.children;
+        }
+      }
+    : null;
+
+function AcceptDeliverableRpcConnector({
+  targetRef,
+  onAvailabilityChange,
+}: {
+  readonly targetRef: { current: AcceptDeliverableRpcFn | null };
+  readonly onAvailabilityChange: (available: boolean) => void;
+}) {
+  const invoker = useRpc(boardAcceptDeliverableRpc);
+  const fn = typeof invoker === "function" ? (invoker as AcceptDeliverableRpcFn) : null;
+  useLayoutEffect(() => {
+    targetRef.current = fn;
+    onAvailabilityChange(Boolean(fn));
+    return () => {
+      if (targetRef.current === fn) {
+        targetRef.current = null;
+        onAvailabilityChange(false);
+      }
+    };
+  }, [fn, onAvailabilityChange, targetRef]);
+  return null;
+}
+
+function AcceptDeliverableRpcSlot({
+  targetRef,
+  onAvailabilityChange,
+  onError,
+}: {
+  readonly targetRef: { current: AcceptDeliverableRpcFn | null };
+  readonly onAvailabilityChange: (available: boolean) => void;
+  readonly onError: () => void;
+}) {
+  if (!OptionalCompletionRpcErrorBoundary || !canBindAcceptDeliverableRpc) return null;
+  return (
+    <OptionalCompletionRpcErrorBoundary onError={onError}>
+      <AcceptDeliverableRpcConnector
+        targetRef={targetRef}
+        onAvailabilityChange={onAvailabilityChange}
+      />
+    </OptionalCompletionRpcErrorBoundary>
+  );
+}
+
+const useAcceptDeliverableRpcRef: () => { current: AcceptDeliverableRpcFn | null } =
+  typeof useRef === "function"
+    ? function useRealAcceptDeliverableRpcRef() {
+        return useRef<AcceptDeliverableRpcFn | null>(null);
+      }
+    : function useStateAcceptDeliverableRpcRef() {
+        return useState<{ current: AcceptDeliverableRpcFn | null }>({ current: null })[0];
+      };
+
+const useAcceptSlotCallback: typeof useCallback =
+  typeof useCallback === "function"
+    ? useCallback
+    : (function usePassthroughAcceptSlotCallback<T>(callback: T): T {
+        return callback;
+      } as typeof useCallback);
+
+const OptionalInspectDiffRpcErrorBoundary: ComponentType<{
+  readonly onError?: () => void;
+  readonly children: ReactNode;
+}> | null =
+  typeof Component === "function"
+    ? class OptionalInspectDiffRpcBoundaryImpl extends Component<
+        { readonly onError?: () => void; readonly children: ReactNode },
+        { hasError: boolean }
+      > {
+        override state = { hasError: false };
+
+        static getDerivedStateFromError(): { hasError: boolean } {
+          return { hasError: true };
+        }
+
+        override componentDidCatch(): void {
+          this.props.onError?.();
+        }
+
+        override render(): ReactNode {
+          return this.state.hasError ? null : this.props.children;
+        }
+      }
+    : null;
+
+function InspectDiffRpcConnector({
+  targetRef,
+}: {
+  readonly targetRef: { current: InspectWorkspaceDiffFn | null };
+}) {
+  const invoker = useRpc(boardInspectDiffRpc);
+  const fn = typeof invoker === "function" ? (invoker as InspectWorkspaceDiffFn) : null;
+  useLayoutEffect(() => {
+    targetRef.current = fn;
+    return () => {
+      if (targetRef.current === fn) targetRef.current = null;
+    };
+  }, [fn, targetRef]);
+  return null;
+}
+
+function InspectDiffRpcSlot({
+  targetRef,
+}: {
+  readonly targetRef: { current: InspectWorkspaceDiffFn | null };
+}) {
+  if (!OptionalInspectDiffRpcErrorBoundary || !canBindInspectDiffRpc) return null;
+  return (
+    <OptionalInspectDiffRpcErrorBoundary
+      onError={() => {
+        targetRef.current = null;
+      }}
+    >
+      <InspectDiffRpcConnector targetRef={targetRef} />
+    </OptionalInspectDiffRpcErrorBoundary>
+  );
+}
+
+const useInspectDiffRpcRef: () => { current: InspectWorkspaceDiffFn | null } =
+  typeof useRef === "function"
+    ? function useRealInspectDiffRpcRef() {
+        return useRef<InspectWorkspaceDiffFn | null>(null);
+      }
+    : function useStateInspectDiffRpcRef() {
+        return useState<{ current: InspectWorkspaceDiffFn | null }>({ current: null })[0];
+      };
+
+function ResolveFileRpcConnector({
+  targetRef,
+}: {
+  readonly targetRef: { current: ResolveWorkspaceFileFn | null };
+}) {
+  const invoker = useRpc(boardResolveFileRpc);
+  const fn = typeof invoker === "function" ? (invoker as ResolveWorkspaceFileFn) : null;
+  useLayoutEffect(() => {
+    targetRef.current = fn;
+    return () => {
+      if (targetRef.current === fn) targetRef.current = null;
+    };
+  }, [fn, targetRef]);
+  return null;
+}
+
+function ResolveFileRpcSlot({
+  targetRef,
+}: {
+  readonly targetRef: { current: ResolveWorkspaceFileFn | null };
+}) {
+  if (!OptionalInspectDiffRpcErrorBoundary || !canBindResolveFileRpc) return null;
+  return (
+    <OptionalInspectDiffRpcErrorBoundary
+      onError={() => {
+        targetRef.current = null;
+      }}
+    >
+      <ResolveFileRpcConnector targetRef={targetRef} />
+    </OptionalInspectDiffRpcErrorBoundary>
+  );
+}
+
+const useResolveFileRpcRef: () => { current: ResolveWorkspaceFileFn | null } =
+  typeof useRef === "function"
+    ? function useRealResolveFileRpcRef() {
+        return useRef<ResolveWorkspaceFileFn | null>(null);
+      }
+    : function useStateResolveFileRpcRef() {
+        return useState<{ current: ResolveWorkspaceFileFn | null }>({ current: null })[0];
+      };
+
+const useOptionalCompletionEffect: (effect: () => void, deps: readonly unknown[]) => void =
+  typeof useEffect === "function"
+    ? function useLiveCompletionEffect(effect, deps) {
+        useEffect(effect, deps);
+      }
+    : function useNoopCompletionEffect() {};
+
+const useLegacyAcceptDeliverableRpc: () => AcceptDeliverableRpcFn | null =
+  !OptionalCompletionRpcErrorBoundary && canBindLegacyAcceptDeliverableRpc
+    ? function useDirectAcceptDeliverableRpc() {
+        const invoker = useRpc(boardAcceptDeliverableRpc);
+        return typeof invoker === "function" ? (invoker as AcceptDeliverableRpcFn) : null;
+      }
+    : function useNoopAcceptDeliverableRpc() {
+        return null;
+      };
+
+const useCachedBoardSnapshotHook: (
+  workspaceId: string | null | undefined,
+  hostId?: string,
+) => WorkspaceBoardSnapshot | null =
+  typeof useCachedWorkspaceBoardSnapshot === "function"
+    ? function useLiveCachedBoardSnapshot(workspaceId, hostId) {
+        return hostId
+          ? useCachedWorkspaceBoardSnapshot(workspaceId ?? null, hostId)
+          : useCachedWorkspaceBoardSnapshot(workspaceId ?? null);
+      }
+    : function useNoopCachedBoardSnapshot() {
+        return null;
+      };
+
+const useCompletionMountedRef: () => { current: boolean } =
+  typeof useRef === "function" && typeof useEffect === "function"
+    ? function useTrackedMountedRef() {
+        const mountedRef = useRef(true);
+        useEffect(() => {
+          mountedRef.current = true;
+          return () => {
+            mountedRef.current = false;
+          };
+        }, [mountedRef]);
+        return mountedRef;
+      }
+    : typeof useRef === "function"
+      ? function useStaticMountedRef() {
+          return useRef(true);
+        }
+      : function useStateMountedRef() {
+          return useState({ current: true })[0];
+        };
+
+const useOptionalToast: () => ReturnType<typeof useToast> | undefined =
+  typeof useToast === "function" ? useToast : () => undefined;
+
+const useAgentWorkspaceId: (agentId: string) => string | undefined =
+  typeof useAgent === "function"
+    ? (agentId) => useAgent(agentId, (agent) => agent?.workspaceId) ?? undefined
+    : () => undefined;
+
+const useAgentParentRole: (agentId: string) => string | null =
+  typeof useAgent === "function"
+    ? (agentId) => useAgent(agentId, (agent) => agent?.labels?.["matter.role"] ?? null) ?? null
+    : () => null;
 
 function findMatchedBoardCard(
   snapshot: WorkspaceBoardSnapshot | null,
@@ -268,33 +654,19 @@ export function summarizeDeliverableEvidence(input: {
   readonly entries?: readonly EvidenceAwareEntry[];
   readonly acceptance?: MatterAcceptanceSummary;
 }): SummarizedCompletionEvidence | null {
-  const evidenceList: DeliverableEvidence[] = [];
-  if (input.evidence) evidenceList.push(input.evidence);
-  for (const result of input.results ?? []) {
-    if (result.evidence) evidenceList.push(result.evidence);
-  }
-  for (const entry of input.entries ?? []) {
-    if (entry.evidence) evidenceList.push(entry.evidence);
-  }
-
   const uniqueFiles = new Set<string>();
-  let hasFailed = false;
-  let hasPassed = false;
-  let failedSummary: string | null = null;
-  let firstSummary: string | null = null;
-
-  for (const ev of evidenceList) {
-    for (const filePath of ev.changedFiles ?? []) {
+  const collectFiles = (evidence?: DeliverableEvidence | null) => {
+    for (const filePath of evidence?.changedFiles ?? []) {
       const trimmed = filePath.trim();
       if (trimmed) uniqueFiles.add(trimmed);
     }
-    if (ev.verificationStatus === "failed") hasFailed = true;
-    else if (ev.verificationStatus === "passed") hasPassed = true;
-    const summary = ev.testSummary?.trim() || null;
-    if (summary) {
-      if (!firstSummary) firstSummary = summary;
-      if (ev.verificationStatus === "failed" && !failedSummary) failedSummary = summary;
-    }
+  };
+  collectFiles(input.evidence);
+  for (const result of input.results ?? []) {
+    collectFiles(result.evidence);
+  }
+  for (const entry of input.entries ?? []) {
+    collectFiles(entry.evidence);
   }
 
   const changedFiles = [...uniqueFiles];
@@ -303,24 +675,61 @@ export function summarizeDeliverableEvidence(input: {
     (input.results ?? []).filter((result) => result.acceptanceDecision === "returned").length,
     input.acceptance?.returnedCount ?? 0,
   );
+  const timedInputs: TimedDeliverableEvidenceInput[] = [];
+  for (const entry of input.entries ?? []) {
+    if (!entry.evidence) continue;
+    timedInputs.push({
+      agentId: entry.agentId,
+      batchId: null,
+      finishedAt: entry.finishedAt,
+      evidence: entry.evidence,
+    });
+  }
+  for (const result of input.results ?? []) {
+    if (!result.evidence) continue;
+    timedInputs.push({
+      agentId: result.agentId,
+      batchId: result.batchId,
+      finishedAt: result.finishedAt,
+      evidence: result.evidence,
+    });
+  }
+
   const hasAnySignal =
-    evidenceList.length > 0 ||
+    Boolean(input.evidence) ||
+    timedInputs.length > 0 ||
     Boolean(input.acceptance?.verificationStatus) ||
     changedFileCount > 0 ||
     returnedCount > 0;
   if (!hasAnySignal) return null;
 
-  const verificationStatus: VerificationStatus = hasFailed
-    ? "failed"
-    : hasPassed
-      ? "passed"
-      : input.acceptance?.verificationStatus ?? "unverified";
+  const topStatus = input.evidence?.verificationStatus;
+  const topSummary = input.evidence?.testSummary?.trim() || null;
+  const hasAuthoritativeTopEvidence = Boolean(
+    input.evidence &&
+      (topStatus === "passed" || topStatus === "failed" || Boolean(topSummary)),
+  );
+  if (hasAuthoritativeTopEvidence && input.evidence) {
+    return {
+      verificationStatus: topStatus ?? input.acceptance?.verificationStatus ?? "unverified",
+      changedFiles,
+      changedFileCount,
+      testSummary: topSummary,
+      returnedCount,
+    };
+  }
+
+  const merged = timedInputs.length > 0 ? mergeTimedDeliverableEvidence(timedInputs) : null;
+  const verificationStatus: VerificationStatus =
+    merged && merged.verificationStatus !== "unverified"
+      ? merged.verificationStatus
+      : input.acceptance?.verificationStatus ?? merged?.verificationStatus ?? "unverified";
 
   return {
     verificationStatus,
     changedFiles,
     changedFileCount,
-    testSummary: failedSummary ?? firstSummary,
+    testSummary: merged?.testSummary ?? topSummary,
     returnedCount,
   };
 }
@@ -630,21 +1039,7 @@ function useLiveCompletionGuard(data: SubagentResultPayload, hostId: string, ena
   return active.length > 0 && (guard?.key !== key || guard.hidden);
 }
 
-function BatchTreeCard({
-  client,
-  data,
-  entries,
-  theme,
-  compact,
-  currentWorkspaceId,
-  parentRole,
-  parentAgentId,
-  hostId,
-  navigation,
-  onRetry,
-  onOpenBoard,
-  retryingIds,
-}: {
+interface BatchTreeCardProps {
   client: PluginClientContext;
   data: EvidenceAwarePayload;
   entries: readonly EvidenceAwareEntry[];
@@ -658,13 +1053,31 @@ function BatchTreeCard({
   onRetry?: (entry: SubagentBatchEntry, title: string) => void;
   onOpenBoard?: () => void;
   retryingIds?: ReadonlySet<string>;
+}
+
+function BatchTreeCardBody({
+  client,
+  data,
+  entries,
+  theme,
+  compact,
+  currentWorkspaceId,
+  parentRole,
+  parentAgentId,
+  hostId,
+  navigation,
+  onRetry,
+  onOpenBoard,
+  retryingIds,
+  acceptDeliverableRpcRef,
+  canAcceptDeliverable,
+}: BatchTreeCardProps & {
+  readonly acceptDeliverableRpcRef?: { current: AcceptDeliverableRpcFn | null };
+  readonly canAcceptDeliverable?: boolean;
 }) {
   const { t } = useTranslation(matterMessages);
-  const toast = typeof useToast === "function" ? useToast() : undefined;
-  const acceptDeliverableRpc = useOptionalCompletionRpc<
-    AcceptDeliverableRpcInput,
-    AcceptDeliverableRpcOutput
-  >(boardAcceptDeliverableRpc);
+  const toast = useOptionalToast();
+  const legacyAcceptDeliverableRpc = useLegacyAcceptDeliverableRpc();
   const failedCount = entries.filter((e) => e.outcome === "failed").length;
   const hasFailed = failedCount > 0;
   const multiple = entries.length > 1;
@@ -679,16 +1092,9 @@ function BatchTreeCard({
   const [returnDraft, setReturnDraft] = useState("");
   const [acceptanceBusy, setAcceptanceBusy] = useState(false);
   const [acceptanceLock] = useState({ inFlight: false });
-  const mountedRef =
-    typeof useRef === "function" ? useRef(true) : useState({ current: true })[0];
-  if (typeof useEffect === "function") {
-    useEffect(() => {
-      mountedRef.current = true;
-      return () => {
-        mountedRef.current = false;
-      };
-    }, [mountedRef]);
-  }
+  const mountedRef = useCompletionMountedRef();
+  const inspectDiffRpcRef = useInspectDiffRpcRef();
+  const resolveFileRpcRef = useResolveFileRpcRef();
 
   const dark = isDarkTheme(theme);
   const neutralHoverBg = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.06)";
@@ -738,7 +1144,7 @@ function BatchTreeCard({
     parentRole,
     parentAgentId,
   });
-  const liveBoardSnapshot = useOptionalCachedBoardSnapshot(
+  const liveBoardSnapshot = useCachedBoardSnapshotHook(
     acceptanceTarget?.workspaceId ?? null,
     hostId,
   );
@@ -758,8 +1164,11 @@ function BatchTreeCard({
     acceptanceState === "accepted" || boardAccepted
       ? "accepted"
       : acceptanceState ?? (initialAccepted ? "accepted" : null);
+  const hasAcceptDeliverableRpc = OptionalCompletionRpcErrorBoundary
+    ? Boolean(canAcceptDeliverable)
+    : Boolean(legacyAcceptDeliverableRpc);
   const showAcceptanceBar = Boolean(
-    acceptanceTarget && (acceptDeliverableRpc || effectiveAcceptanceState),
+    acceptanceTarget && (hasAcceptDeliverableRpc || effectiveAcceptanceState),
   );
   const batchTargetWorkspaceId =
     trimNonEmpty(data.workspaceId) ??
@@ -771,12 +1180,20 @@ function BatchTreeCard({
     trimNonEmpty(entries[0]?.agentId) ??
     trimNonEmpty(data.agentId) ??
     undefined;
+  const batchCandidateFiles = batchEvidence?.changedFiles ?? [];
+  const batchCandidateFilesKey = batchCandidateFiles.join("\0");
+  const batchHasChangedFiles = Boolean(batchEvidence && batchEvidence.changedFileCount > 0);
+  useOptionalCompletionEffect(() => {
+    const inspectDiffRpc = inspectDiffRpcRef.current;
+    if (!inspectDiffRpc || !batchHasChangedFiles || !batchTargetWorkspaceId) return;
+    preprobeDiffRoute(inspectDiffRpc, batchTargetWorkspaceId, batchCandidateFiles);
+  }, [batchTargetWorkspaceId, batchCandidateFilesKey, batchHasChangedFiles, inspectDiffRpcRef]);
   const openEvidenceFileForWorkspace = (
     targetWsId: string,
     filePath: string,
     targetAgentId?: string,
   ) => {
-    const result = openCompletionEvidenceFile(client, {
+    const baseInput: OpenWorkspaceFileInMainPaneInput = {
       path: filePath,
       targetWorkspaceId: targetWsId,
       currentWorkspaceId: currentWorkspaceId || data.workspaceId || targetWsId,
@@ -785,13 +1202,31 @@ function BatchTreeCard({
       ...(navigation ? { navigation } : {}),
       hideExplorer: compact,
       onError: () => toast?.error?.(t("openEvidenceFileError")),
-    });
-    if (result.ok && result.openedInOtherWorkspace) {
-      toast?.show?.(t("openedInTargetWorkspace"), { variant: "info" });
+    };
+    const notifyCrossWorkspaceIfNeeded = (result: OpenWorkspacePanelResult) => {
+      if (result.ok && result.openedInOtherWorkspace) {
+        toast?.show?.(t("openedInTargetWorkspace"), { variant: "info" });
+      }
+    };
+    const resolveFileRpc = resolveFileRpcRef.current;
+    if (!resolveFileRpc || typeof openSmartWorkspaceFileInMainPane !== "function") {
+      notifyCrossWorkspaceIfNeeded(openCompletionEvidenceFile(client, baseInput));
+      return;
     }
+    void openSmartWorkspaceFileInMainPane(client, {
+      ...baseInput,
+      resolveFile: resolveFileRpc,
+    }).then((result) => {
+      if (!mountedRef.current) return;
+      notifyCrossWorkspaceIfNeeded(result);
+    });
   };
-  const openEvidenceDiffForWorkspace = (targetWsId: string, targetAgentId?: string) => {
-    const result = openCompletionEvidenceDiff(client, {
+  const openEvidenceDiffForWorkspace = (
+    targetWsId: string,
+    targetAgentId?: string,
+    candidateFiles?: readonly string[],
+  ) => {
+    const baseInput: OpenWorkspaceDiffInMainPaneInput = {
       targetWorkspaceId: targetWsId,
       currentWorkspaceId: currentWorkspaceId || data.workspaceId || targetWsId,
       ...(targetAgentId ? { targetAgentId } : {}),
@@ -799,12 +1234,48 @@ function BatchTreeCard({
       ...(navigation ? { navigation } : {}),
       hideExplorer: compact,
       onError: () => toast?.error?.(t("openEvidenceDiffError")),
-    });
-    if (result.ok && result.openedInOtherWorkspace) {
-      toast?.show?.(t("openedInTargetWorkspace"), { variant: "info" });
+    };
+    const notifyCrossWorkspaceIfNeeded = (result: OpenWorkspacePanelResult) => {
+      if (result.ok && result.openedInOtherWorkspace) {
+        toast?.show?.(t("openedInTargetWorkspace"), { variant: "info" });
+      }
+    };
+    const inspectDiffRpc = inspectDiffRpcRef.current;
+    if (!inspectDiffRpc || typeof openSmartWorkspaceDiffInMainPane !== "function") {
+      notifyCrossWorkspaceIfNeeded(openCompletionEvidenceDiff(client, baseInput));
+      return;
     }
+    const cachedRoute = readFreshDiffRoute(inspectDiffRpc, targetWsId, candidateFiles);
+    if (cachedRoute) {
+      if (
+        cachedRoute.mode === "subrepo_fallback" &&
+        typeof openSubrepoDiffInMainPane === "function"
+      ) {
+        notifyCrossWorkspaceIfNeeded(
+          openSubrepoDiffInMainPane(client, {
+            ...baseInput,
+            ...(cachedRoute.repoPath ? { repoPath: cachedRoute.repoPath } : {}),
+            ...(cachedRoute.filesCsv ? { filesCsv: cachedRoute.filesCsv } : {}),
+          }),
+        );
+        return;
+      }
+      notifyCrossWorkspaceIfNeeded(openCompletionEvidenceDiff(client, baseInput));
+      return;
+    }
+    void openSmartWorkspaceDiffInMainPane(client, {
+      ...baseInput,
+      inspectDiff: inspectDiffRpc,
+      ...(candidateFiles?.length ? { candidateFiles } : {}),
+    }).then((result) => {
+      if (!mountedRef.current) return;
+      notifyCrossWorkspaceIfNeeded(result);
+    });
   };
   const handleAcceptDeliverable = () => {
+    const acceptDeliverableRpc = OptionalCompletionRpcErrorBoundary
+      ? acceptDeliverableRpcRef?.current ?? null
+      : legacyAcceptDeliverableRpc;
     if (
       !acceptanceTarget ||
       !acceptDeliverableRpc ||
@@ -852,6 +1323,9 @@ function BatchTreeCard({
   };
   const handleSubmitReturn = () => {
     const note = returnDraft.trim();
+    const acceptDeliverableRpc = OptionalCompletionRpcErrorBoundary
+      ? acceptDeliverableRpcRef?.current ?? null
+      : legacyAcceptDeliverableRpc;
     if (
       !acceptanceTarget ||
       !acceptDeliverableRpc ||
@@ -922,6 +1396,8 @@ function BatchTreeCard({
     <View style={[styles.batchCard, { backgroundColor: toneBg, borderColor: toneBorder }]}
       testID={data.entries?.length ? `matter-subagent-batch-${data.batchId || data.agentId}` :
         `matter-subagent-result-${data.agentId}`}>
+      <InspectDiffRpcSlot targetRef={inspectDiffRpcRef} />
+      <ResolveFileRpcSlot targetRef={resolveFileRpcRef} />
       {multiple && (
         <View style={[styles.batchHeader, compact && styles.batchHeaderCompact]}>
           <Pressable
@@ -998,7 +1474,11 @@ function BatchTreeCard({
               openEvidenceFileForWorkspace(batchTargetWorkspaceId, filePath, batchTargetAgentId)
             }
             onOpenDiff={() =>
-              openEvidenceDiffForWorkspace(batchTargetWorkspaceId, batchTargetAgentId)
+              openEvidenceDiffForWorkspace(
+                batchTargetWorkspaceId,
+                batchTargetAgentId,
+                batchEvidence.changedFiles,
+              )
             }
             hoveredKey={hoveredKey}
             onHoverKey={setHoveredKey}
@@ -1285,6 +1765,7 @@ function BatchTreeCard({
                       openEvidenceDiffForWorkspace(
                         trimNonEmpty(entry.workspaceId) ?? batchTargetWorkspaceId,
                         entry.agentId,
+                        entryEvidence.changedFiles,
                       )
                     }
                     hoveredKey={hoveredKey}
@@ -1303,6 +1784,37 @@ function BatchTreeCard({
   );
 }
 
+function BatchTreeCardWithRpcSlot(props: BatchTreeCardProps) {
+  const acceptDeliverableRpcRef = useAcceptDeliverableRpcRef();
+  const [slotCanAccept, setSlotCanAccept] = useState(false);
+  const handleAvailabilityChange = useAcceptSlotCallback((available: boolean) => {
+    setSlotCanAccept((prev) => (prev === available ? prev : available));
+  }, []);
+  const handleSlotError = useAcceptSlotCallback(() => {
+    acceptDeliverableRpcRef.current = null;
+    setSlotCanAccept(false);
+  }, [acceptDeliverableRpcRef]);
+
+  return (
+    <>
+      <AcceptDeliverableRpcSlot
+        targetRef={acceptDeliverableRpcRef}
+        onAvailabilityChange={handleAvailabilityChange}
+        onError={handleSlotError}
+      />
+      <BatchTreeCardBody
+        {...props}
+        acceptDeliverableRpcRef={acceptDeliverableRpcRef}
+        canAcceptDeliverable={slotCanAccept}
+      />
+    </>
+  );
+}
+
+const BatchTreeCard: ComponentType<BatchTreeCardProps> = OptionalCompletionRpcErrorBoundary
+  ? BatchTreeCardWithRpcSlot
+  : BatchTreeCardBody;
+
 type SubagentResultCardProps = PluginTimelineItemProps<SubagentResultPayload> & {
   readonly navigation?: OpenWorkspaceNavigation;
 };
@@ -1319,14 +1831,10 @@ export function createSubagentResultCard(client: PluginClientContext) {
     const preferences = useCompanionPreferences();
     const { t } = useTranslation(matterMessages);
     const paseo = usePaseo();
-    const toast = typeof useToast === "function" ? useToast() : undefined;
+    const toast = useOptionalToast();
     const [retryingIds, setRetryingIds] = useState<Set<string>>(() => new Set());
-    const agentWorkspaceId = typeof useAgent === "function"
-      ? useAgent(agentId, (agent) => agent?.workspaceId)
-      : undefined;
-    const parentRole = typeof useAgent === "function"
-      ? useAgent(agentId, (agent) => agent?.labels?.["matter.role"] ?? null)
-      : null;
+    const agentWorkspaceId = useAgentWorkspaceId(agentId);
+    const parentRole = useAgentParentRole(agentId);
     const data = item.data;
     const entries = data.entries?.length ? data.entries : [data];
     const failed = entries.some(entry => entry.outcome === "failed");
@@ -1457,11 +1965,13 @@ const styles = StyleSheet.create({
   returnInput: {
     flex: 1,
     minWidth: 0,
-    height: 26,
+    minHeight: 28,
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: 6,
     borderWidth: StyleSheet.hairlineWidth,
     fontSize: 11.5,
+    includeFontPadding: false,
+    textAlignVertical: "center",
   },
 });

@@ -1,4 +1,13 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Component,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import type { PluginAgentSnapshot } from "@getpaseo/plugin";
 import {
   useAgent, useAgents, usePaseo, useRpc, useTranslation,
@@ -63,16 +72,76 @@ function openSubagentInMainPane(
 const usePanelSecondClock: (active: boolean) => number =
   typeof useSharedSecondClock === "function" ? useSharedSecondClock : () => Date.now();
 
-function useOptionalTreeRpc<TInput, TOutput>(
-  contract: Parameters<typeof useRpc>[0] | undefined,
-): ((input: TInput) => Promise<TOutput>) | null {
-  if (typeof useRpc !== "function" || !contract) return null;
-  try {
-    const invoker = useRpc(contract as never);
-    return typeof invoker === "function" ? (invoker as (input: TInput) => Promise<TOutput>) : null;
-  } catch {
-    return null;
-  }
+type TreeRespondPermissionRpcFn = (
+  input: BoardRespondPermissionInput,
+) => Promise<BoardRespondPermissionOutput>;
+
+const canBindTreeRespondPermissionRpc =
+  typeof useRpc === "function" && Boolean(boardRespondPermissionRpc);
+
+const OptionalTreeRpcErrorBoundary: ComponentType<{
+  readonly onError?: () => void;
+  readonly children: ReactNode;
+}> | null =
+  typeof Component === "function"
+    ? class OptionalTreeRpcBoundaryImpl extends Component<
+        { readonly onError?: () => void; readonly children: ReactNode },
+        { hasError: boolean }
+      > {
+        override state = { hasError: false };
+
+        static getDerivedStateFromError(): { hasError: boolean } {
+          return { hasError: true };
+        }
+
+        override componentDidCatch(): void {
+          this.props.onError?.();
+        }
+
+        override render(): ReactNode {
+          return this.state.hasError ? null : this.props.children;
+        }
+      }
+    : null;
+
+function TreeRespondPermissionRpcConnector({
+  targetRef,
+}: {
+  readonly targetRef: { current: TreeRespondPermissionRpcFn | null };
+}) {
+  const invoker = useRpc(boardRespondPermissionRpc);
+  const fn =
+    typeof invoker === "function" ? (invoker as TreeRespondPermissionRpcFn) : null;
+  useLayoutEffect(() => {
+    targetRef.current = fn;
+    return () => {
+      if (targetRef.current === fn) targetRef.current = null;
+    };
+  }, [fn, targetRef]);
+  return null;
+}
+
+const useLegacyTreeRespondPermissionRpc: () => TreeRespondPermissionRpcFn | null =
+  !OptionalTreeRpcErrorBoundary && canBindTreeRespondPermissionRpc
+    ? function useDirectTreeRespondPermissionRpc() {
+        const invoker = useRpc(boardRespondPermissionRpc);
+        return typeof invoker === "function" ? (invoker as TreeRespondPermissionRpcFn) : null;
+      }
+    : function useNoopTreeRespondPermissionRpc() {
+        return null;
+      };
+
+function TreeRespondPermissionRpcSlot({
+  targetRef,
+}: {
+  readonly targetRef: { current: TreeRespondPermissionRpcFn | null };
+}) {
+  if (!OptionalTreeRpcErrorBoundary || !canBindTreeRespondPermissionRpc) return null;
+  return (
+    <OptionalTreeRpcErrorBoundary onError={() => { targetRef.current = null; }}>
+      <TreeRespondPermissionRpcConnector targetRef={targetRef} />
+    </OptionalTreeRpcErrorBoundary>
+  );
 }
 
 function helper(agent: PluginAgentSnapshot) {
@@ -88,8 +157,9 @@ function parentId(agent: PluginAgentSnapshot) {
 
 function agentTone(agent: PluginAgentSnapshot): AgentTone {
   if (agent.attentionReason === "permission") return "permission";
-  if (agent.status === "error" || agent.attentionReason === "error") return "error";
+  if (agent.status === "error") return "error";
   if (agent.status === "running" || agent.status === "initializing" || agent.backgroundWork?.count > 0) return "running";
+  if (agent.attentionReason === "error") return "error";
   return "done";
 }
 
@@ -131,6 +201,7 @@ function useBatch(
         a.workspaceId,
         a.labels?.["matter.id"]?.trim() || null,
         a.labels?.["matter.title"]?.trim() || null,
+        a.status !== "error" && a.attentionReason === "error",
       ]),
       title: a.title?.trim(),
     }),
@@ -154,11 +225,51 @@ function useBatch(
     const approvals = new Map<string, MatterAttentionItem>();
     const archived = new Set<string>();
     const errors = new Map<string, MatterAttentionItem>();
+    const cardByExecutorId = new Map<string, MatterCard>();
+    const batchMemberIds = new Set<string>();
+    const supersededExecutorIds = new Set<string>();
+    const selfRecoveredExecutorIds = new Set<string>();
     for (const card of localCards) {
       if (card.archived || card.hidden || card.paseoArchived) archived.add(card.agentId);
+      if (
+        card.agentStatus !== "error" &&
+        (card.turnOutcome === "completed" || card.turnOutcome === "canceled")
+      ) {
+        selfRecoveredExecutorIds.add(card.agentId);
+      }
       for (const child of [...(card.batchMembers ?? []), ...card.subagents]) {
         members.set(child.agentId, child);
+        cardByExecutorId.set(child.agentId, card);
         if (child.archived) archived.add(child.agentId);
+        if (child.errorSuperseded) {
+          supersededExecutorIds.add(child.agentId);
+        } else if (
+          child.status !== "error" &&
+          !child.lastError &&
+          (child.turnOutcome === "completed" || child.turnOutcome === "canceled")
+        ) {
+          selfRecoveredExecutorIds.add(child.agentId);
+        }
+      }
+      for (const child of card.batchMembers ?? []) {
+        batchMemberIds.add(child.agentId);
+      }
+      for (const exec of card.executors ?? []) {
+        cardByExecutorId.set(exec.agentId, card);
+        if (exec.archived) archived.add(exec.agentId);
+        if (exec.errorSuperseded) {
+          supersededExecutorIds.add(exec.agentId);
+        } else if (
+          exec.runtimeStatus !== "error" &&
+          exec.executionState !== "error" &&
+          !exec.lastError &&
+          (exec.currentTurn?.outcome === "completed" || exec.currentTurn?.outcome === "canceled")
+        ) {
+          selfRecoveredExecutorIds.add(exec.agentId);
+        }
+      }
+      for (const execId of card.executorIds ?? []) {
+        if (!cardByExecutorId.has(execId)) cardByExecutorId.set(execId, card);
       }
       for (const item of card.attentions) {
         if (item.source === "error" || item.source === "subagent_error") errors.set(item.agentId, item);
@@ -180,6 +291,7 @@ function useBatch(
         childWorkspace,
         labelMatterId,
         labelMatterTitle,
+        staleErrorReasonOnly,
       ] = JSON.parse(group.key) as [
         string,
         string,
@@ -192,6 +304,7 @@ function useBatch(
         string,
         string | null,
         string | null,
+        boolean,
       ];
       refs.set(id, group.items[0]);
       if (active && childWorkspace === workspaceId) foreground.add(id);
@@ -203,26 +316,73 @@ function useBatch(
       const permission = approvals.has(id) || !!member?.pendingPermissionCount || tone === "permission";
       const boardStatus = card?.agentStatus ?? member?.status;
       const stillRunning = turn && !turn.turnEndedAt && (boardStatus === "running" || boardStatus === "initializing");
-      const effectiveTone = permission ? "permission" : tone === "running" || (tone === "done" && stillRunning) ? "running" :
-        error || turn?.turnOutcome === "failed" ? "error" : turn?.turnOutcome === "canceled" ? "stopped" : tone;
+      const cardMatterId = card?.matterId?.trim() || null;
+      const matterId = labelMatterId || (cardMatterId && cardMatterId !== id ? cardMatterId : null);
+      const matterCard =
+        (matterId ? byMatterId.get(matterId) : undefined) ??
+        cardByExecutorId.get(id) ??
+        byId.get(parent) ??
+        card;
+      const matchedMatterCard = matterId
+        ? byMatterId.get(matterId) ??
+          [cardByExecutorId.get(id), byId.get(parent), card].find(
+            candidate =>
+              candidate &&
+              (!candidate.matterId?.trim() || candidate.matterId.trim() === matterId),
+          )
+        : undefined;
+      const matterOpen = matterId
+        ? matchedMatterCard
+          ? matchedMatterCard.status !== "done" &&
+            !matchedMatterCard.archived &&
+            !matchedMatterCard.hidden &&
+            !matchedMatterCard.paseoArchived
+          : true
+        : false;
+      const supersededHistoricalError =
+        !permission &&
+        (tone === "error" || turn?.turnOutcome === "failed") &&
+        !error &&
+        supersededExecutorIds.has(id);
+      const selfRecoveredStaleErrorReason =
+        !permission &&
+        tone === "error" &&
+        staleErrorReasonOnly &&
+        !error &&
+        selfRecoveredExecutorIds.has(id);
+      const effectiveTone = permission
+        ? "permission"
+        : tone === "running" || (tone === "done" && stillRunning)
+          ? "running"
+          : supersededHistoricalError
+            ? "stopped"
+            : selfRecoveredStaleErrorReason
+              ? turn?.turnOutcome === "canceled"
+                ? "stopped"
+                : "done"
+              : error || turn?.turnOutcome === "failed"
+                ? "error"
+                : turn?.turnOutcome === "canceled"
+                  ? "stopped"
+                  : tone;
       const old = previous.get(id);
       const clock = agentClock(effectiveTone, turn,
         old?.observedAtMs != null && old.workspaceId === childWorkspace ? old : undefined, now);
-      const cardMatterId = card?.matterId?.trim() || null;
-      const matterId = labelMatterId || (cardMatterId && cardMatterId !== id ? cardMatterId : null);
-      const matterCard = matterId ? byMatterId.get(matterId) : undefined;
       const fallbackMatterTitle = matterCard
         ? translateMatterGeneratedMessage(matterCard.titleMessage, t) || matterCard.title?.trim() || null
         : null;
       return {
         id, parentId: parent, createdAtMs, workspaceId: childWorkspace, ...clock,
-        error: error?.detail || member?.lastError || translateMatterGeneratedMessage(error?.summaryMessage, t) ||
-          error?.summary || formatMatterActivitySummary(card?.summary, card?.summaryMessage, t),
-        archived: archived.has(id),
+        error: supersededHistoricalError || selfRecoveredStaleErrorReason
+          ? undefined
+          : error?.detail || member?.lastError || translateMatterGeneratedMessage(error?.summaryMessage, t) ||
+            error?.summary || formatMatterActivitySummary(card?.summary, card?.summaryMessage, t),
+        archived: archived.has(id) || (supersededHistoricalError && !batchMemberIds.has(id)),
         tone: effectiveTone,
         title: group.title || translateMatterGeneratedMessage(card?.titleMessage, t) || card?.title || t("subagent"),
         matterId,
         matterTitle: labelMatterTitle || fallbackMatterTitle,
+        matterOpen,
         provider, model, modeId,
       };
     });
@@ -286,10 +446,11 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
   const { locale, t } = useTranslation(matterMessages);
   const paseo = usePaseo();
   const toast = typeof useToast === "function" ? useToast() : undefined;
-  const respondPermissionRpc = useOptionalTreeRpc<
-    BoardRespondPermissionInput,
-    BoardRespondPermissionOutput
-  >(boardRespondPermissionRpc);
+  const respondPermissionRpcRef = useRef<TreeRespondPermissionRpcFn | null>(null);
+  const legacyRespondPermissionRpc = useLegacyTreeRespondPermissionRpc();
+  if (!OptionalTreeRpcErrorBoundary) {
+    respondPermissionRpcRef.current = legacyRespondPermissionRpc;
+  }
   const mountedRef = useMountedRef();
   const colors = panelColors(theme);
   const [confirm, setConfirm] = useState<StopConfirmation>();
@@ -300,7 +461,7 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
     starts.prune(new Set(rows.filter(row => isLiveTone(row.tone)).map(clockKey)));
   }, [rows, starts]);
   const submitted = useRef(new Map<string, "sending" | "blocked">());
-  const [approvalStates, setApprovalStates] = useState(new Map(submitted.current));
+  const [approvalStates, setApprovalStates] = useState(() => new Map<string, "sending" | "blocked">());
   const purpose = summarizeSubagentBatchPurpose(rows, { locale });
   const runningIds = rows.filter(row => row.tone === "running" && foreground.has(row.id)).map(row => row.id);
   const batchKey = JSON.stringify(runningIds.map(id => [id, turnKey(byId.get(id))]));
@@ -412,7 +573,7 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
       const outcome =
         typeof respondPermissionViaBoardRpc === "function"
           ? await respondPermissionViaBoardRpc({
-              rpc: respondPermissionRpc,
+              rpc: respondPermissionRpcRef.current,
               input: {
                 workspaceId: targetWorkspaceId,
                 agentId: id,
@@ -470,6 +631,7 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
     <View style={[styles.outer, layout.compact && styles.compactOuter]}>
       <View style={[styles.panel, layout.compact && styles.compactPanel, { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }]}
         testID="paseo-matter-subagent-tree">
+        {OptionalTreeRpcErrorBoundary ? <TreeRespondPermissionRpcSlot targetRef={respondPermissionRpcRef} /> : null}
         {tasks.tasks.length > 0 && <>
           <SectionHeader colors={colors} title={title} tone={tasks.hasUnfinished ? "running" : "done"} compact={layout.compact}
             badge={t("panelTasks", { ratio: t("ratio", { current: tasks.doneCount, total: tasks.tasks.length }) })}

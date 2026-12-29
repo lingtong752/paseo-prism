@@ -140,6 +140,20 @@ export {
   type ChatTypographyController,
 } from "./chat-typography.ts";
 
+export {
+  acquireSubrepoChatFileLinkBridge,
+  extractChatFileLinkCandidate,
+  installSubrepoChatFileLinkBridge,
+  resetSubrepoChatFileLinkCacheForTests,
+  type SubrepoChatFileLinkBridgeOptions,
+  type SubrepoChatFileLinkHandle,
+  type SubrepoOpenFileInput,
+  type SubrepoOpenFileResult,
+  type SubrepoResolveFileFn,
+  type SubrepoResolveFileInput,
+  type SubrepoResolveFileResult,
+} from "./subrepo-file-link.ts";
+
 import { resetChatTypographyControllerForTests } from "./chat-typography.ts";
 import { installPillHarmonyOnWeb, installVisualModalSizingOnWeb } from "./overlay-host.ts";
 import { cleanupAllBundleStyleOwners } from "./style-owner.ts";

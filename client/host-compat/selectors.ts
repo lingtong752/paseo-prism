@@ -7,6 +7,7 @@ export const HOST_SELECTORS = {
   parentAgentPill: '[data-testid="composer-parent-agent-pill"]',
   assistantMessage: '[data-testid="assistant-message"]',
   agentChatScroll: '[data-testid="agent-chat-scroll"]',
+  recognizedMarkdownLink: 'a[data-paseo-markdown-recognized-link="true"]',
   messageRow: "[data-message-id], [data-seq]",
   composerTrackScroll: '[data-testid="composer-track-scroll"]',
   chatRailLane: '[data-chat-rail-lane="true"]',

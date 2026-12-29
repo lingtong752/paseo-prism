@@ -3,6 +3,7 @@ import { defineTranslations } from "@getpaseo/plugin/client";
 const en = {
   brand: "Prism",
   board: "Task Board",
+  subrepoDiff: "Sub-repo Diff",
   sideChat: "Side chat",
   bringBack: "Bring the side chat conclusion back to the main conversation",
   quickQuote: "Quick quote",
@@ -29,7 +30,7 @@ const en = {
   visualPrompt: "Use render_visual to show {{topic}} in an interactive card with self-contained HTML, CSS, and SVG. Use --paseo-* theme variables and no external CDN. Use English for the card unless the user asks for another language.",
   dispatchDefaultTask: "Identify independent tasks that are ready to move forward and delegate them to visible subagents in parallel.",
   dispatchIntro: "Use dynamic 1/2/3-layer smart delegation and the task board with strict Coordinator vs Direct Execution role locking and concise outcome-first reporting (<= 500 chars, no intermediate play-by-play). Report progress in English unless the user requests another language:",
-  dispatchDelegate: "Role lock & dynamic 1/2/3-layer routing: Coordinator mode while any subagent is running—for new execution, edit, or troubleshooting tasks, do NOT execute them directly; dynamically spawn visible subagents with `matter_spawn_agent` to join the live subagent tree until the active batch ends (lightweight Q&A can still be answered directly). Direct execution mode when no subagents are running—(1) handle small work directly; (2) for scoped single-project parallel subtasks, spawn direct `role=\"worker\"` subagents sharing `matterId` and `matterTitle` for board aggregation; (3) for multi-project/cross-repo work or multi-round dev/read-only-CR (<= 3 rounds)/fix loops, spawn 1 persistent `role=\"lead\"` per track as an autonomous noise firewall and reuse it. Report outcomes first in <= 500 chars without play-by-play. Use `matter_spawn_agent` (pass target `workspaceId` for cross-repo work, plus shared `matterId`/`matterTitle`), and call `subscribe_agent({ agentId })` for wakeup. Only if unavailable, fall back to create_agent without bypassing rejections or maxL2Concurrency.",
+  dispatchDelegate: "Role lock & dynamic 1/2/3-layer routing: Coordinator mode while any subagent is running—for new execution, edit, or troubleshooting tasks, do NOT execute them directly; dynamically spawn visible subagents with `matter_spawn_agent` to join the live subagent tree until the active batch ends (lightweight Q&A can still be answered directly). Direct execution mode when no subagents are running—(1) handle small work directly; (2) for single-project parallel subtasks or small/medium changes (including single-round CR), prefer direct `role=\"worker\"` subagents sharing `matterId` and `matterTitle` for board aggregation (no empty L1 shell); (3) only for multi-project/cross-repo work, multi-phase large initiatives, or autonomous multi-round dev/read-only-CR (<= 3 rounds)/fix loops, spawn 1 persistent `role=\"lead\"` per track as an autonomous noise firewall and reuse it. Report outcomes first in <= 500 chars without play-by-play. Use `matter_spawn_agent` (pass target `workspaceId` for cross-repo work, plus shared `matterId`/`matterTitle`), and call `subscribe_agent({ agentId })` for wakeup. Only if unavailable, fall back to create_agent without bypassing rejections or maxL2Concurrency.",
   modules: "Core features",
   modulesHint: "Turn features on or off independently. You can switch back to the default Paseo sidebar at any time.",
   sideSetting: "Side chats",
@@ -68,6 +69,7 @@ const en = {
 const zhCN = {
   brand: "棱镜工作台",
   board: "任务看板",
+  subrepoDiff: "子仓 Diff",
   sideChat: "旁聊",
   bringBack: "将旁聊结论带回主会话",
   quickQuote: "快捷引用",
@@ -94,7 +96,7 @@ const zhCN = {
   visualPrompt: "请调用 render_visual，用自包含的 HTML、CSS 和 SVG 生成交互卡片，展示{{topic}}。使用 --paseo-* 主题变量，不依赖外部 CDN。除非用户另有要求，卡片使用简体中文。",
   dispatchDefaultTask: "请将当前待推进的独立子任务拆解并派发给可见子智能体并行执行。",
   dispatchIntro: "请按「动态 1/2/3 层智能分流 + 任务看板」、「总管控制态 vs 直接执行态」角色一致性锁与降噪汇报规范（≤500 字结论先行、禁转过程流水账）执行派发。除非用户另有要求，进展使用简体中文：",
-  dispatchDelegate: "角色一致性锁与动态 1/2/3 层分流：总管控制态（当前已有至少 1 个活跃子代理在跑）——追加执行、修改或排查任务不要自己下场直接动手，用 `matter_spawn_agent` 动态派新可见子代理实时并入当前子代理树，直到当前这批活跃子代理全部结束（轻量纯问答可直接回复）；直接执行态（当前无活跃子代理）——① 小事直做；② 单项目明确并发子任务直派 `role=\"worker\"`（同批传相同 `matterId` 与 `matterTitle` 看板聚合）；③ 多项目/跨仓或多轮开发 ⇄ 只读 CR（≤3 轮）⇄ 修复闭环派 1 个常驻 `role=\"lead\"` 作自治降噪防火墙并复用。结论先行 ≤500 字，禁转流水账。优先 `matter_spawn_agent`（跨仓传目标 `workspaceId`、同事项传 `matterId`/`matterTitle`），需唤醒则调 `subscribe_agent({ agentId })`。仅在该工具不可用时按报错回退 create_agent，不得绕过拒绝或 maxL2Concurrency 上限。",
+  dispatchDelegate: "角色一致性锁与动态 1/2/3 层分流：总管控制态（当前已有至少 1 个活跃子代理在跑）——追加执行、修改或排查任务不要自己下场直接动手，用 `matter_spawn_agent` 动态派新可见子代理实时并入当前子代理树，直到当前这批活跃子代理全部结束（轻量纯问答可直接回复）；直接执行态（当前无活跃子代理）——① 小事直做；② 单项目并行子任务或单项目中小改动（含单轮 CR）优先直派 `role=\"worker\"`（同批传相同 `matterId` 与 `matterTitle` 看板聚合，不套空壳 L1）；③ 仅多项目/跨仓、多阶段大需求或需多轮开发 ⇄ 只读 CR（≤3 轮）⇄ 修复自治闭环时，才派 1 个常驻 `role=\"lead\"` 作自治降噪防火墙并复用。结论先行 ≤500 字，禁转流水账。优先 `matter_spawn_agent`（跨仓传目标 `workspaceId`、同事项传 `matterId`/`matterTitle`），需唤醒则调 `subscribe_agent({ agentId })`。仅在该工具不可用时按报错回退 create_agent，不得绕过拒绝或 maxL2Concurrency 上限。",
   modules: "核心功能",
   modulesHint: "可分别开启或关闭各模块，也可以随时切回 Paseo 原生侧栏。",
   sideSetting: "主线分叉旁聊",

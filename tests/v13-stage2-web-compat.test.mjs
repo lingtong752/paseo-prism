@@ -632,6 +632,7 @@ test("修复 3：多消费者独立配置映射自动回退，且 ChatTypography
   const bridgeMod = loadTsx("client/chat-typography-bridge.tsx", {
     react: renderer.react,
     "react/jsx-runtime": { jsx: () => null, jsxs: () => null, Fragment: Symbol("Fragment") },
+    "react-native": { View: "View" },
     "@getpaseo/plugin/client": {
       useSettings: () => settingsState,
     },

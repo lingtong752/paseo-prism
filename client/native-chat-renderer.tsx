@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  openExternalUrl,
   useSettings,
   useTranslation,
   type PluginTimelineItemProps,
@@ -484,10 +485,15 @@ function CodeBlockCard({
   );
 }
 
+export type NativeDenseAssistantMessageProps = PluginTimelineItemProps<DenseAssistantMessageData> & {
+  readonly onOpenFilePath?: (filePath: string) => boolean | void | Promise<boolean | void>;
+};
+
 export function NativeDenseAssistantMessage({
   item,
   theme,
-}: PluginTimelineItemProps<DenseAssistantMessageData>) {
+  onOpenFilePath,
+}: NativeDenseAssistantMessageProps) {
   const settingsState = useSettings(preferencesSettings);
   const { t } = useTranslation(prismMessages);
   const toast = useToast();
@@ -497,6 +503,14 @@ export function NativeDenseAssistantMessage({
     : defaultChatTypographyPrefs;
   const text = item.data.text;
   const isReadyDisabled = isSettingsReady && !settingsState.values.chatTypographyEnabled;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (isReadyDisabled) {
@@ -519,20 +533,66 @@ export function NativeDenseAssistantMessage({
   const compactTablesAndCode = prefs.density !== "balanced";
 
   const openExternal = (href: string) => {
-    void Linking.openURL(href).catch(() => {
+    if (!mountedRef.current) return;
+    const opener =
+      typeof openExternalUrl === "function"
+        ? openExternalUrl
+        : (url: string) => Linking.openURL(url);
+    try {
+      void Promise.resolve(opener(href)).catch(() => {
+        if (!mountedRef.current) return;
+        toast.error(href);
+      });
+    } catch {
+      if (!mountedRef.current) return;
       toast.error(href);
-    });
+    }
   };
 
   const copyFilePath = (pathValue: string) => {
+    if (!mountedRef.current) return;
     void copyText(pathValue)
       .then(() => {
+        if (!mountedRef.current) return;
         toast.show(t("chatTypographyCopiedPath", { path: pathValue }), {
           variant: "info",
           durationMs: 1600,
         });
       })
       .catch(() => {});
+  };
+
+  const openFilePath = (pathValue: string) => {
+    if (!mountedRef.current) return;
+    if (typeof onOpenFilePath !== "function") {
+      copyFilePath(pathValue);
+      return;
+    }
+    try {
+      const maybeResult = onOpenFilePath(pathValue);
+      if (maybeResult && typeof (maybeResult as PromiseLike<boolean | void>).then === "function") {
+        void Promise.resolve(maybeResult).then(
+          (opened) => {
+            if (!mountedRef.current) return;
+            if (opened === false) {
+              copyFilePath(pathValue);
+            }
+          },
+          () => {
+            if (!mountedRef.current) return;
+            copyFilePath(pathValue);
+          },
+        );
+        return;
+      }
+      if (!mountedRef.current) return;
+      if (maybeResult === false) {
+        copyFilePath(pathValue);
+      }
+    } catch {
+      if (!mountedRef.current) return;
+      copyFilePath(pathValue);
+    }
   };
 
   const renderSpans = (spans: readonly DenseInlineSpan[], keyPrefix: string, baseColor: string) =>
@@ -567,7 +627,8 @@ export function NativeDenseAssistantMessage({
         return (
           <Text
             key={key}
-            onPress={asFileChip ? () => copyFilePath(span.text) : undefined}
+            onPress={asFileChip ? () => openFilePath(span.text) : undefined}
+            onLongPress={asFileChip ? () => copyFilePath(span.text) : undefined}
             style={{
               fontFamily: MONO_FONT,
               fontSize: Math.round(metrics.bodySize * 0.86 * 10) / 10,
@@ -598,7 +659,8 @@ export function NativeDenseAssistantMessage({
         return (
           <Text
             key={key}
-            onPress={() => copyFilePath(span.href || span.label)}
+            onPress={() => openFilePath(span.href || span.label)}
+            onLongPress={() => copyFilePath(span.href || span.label)}
             style={{
               fontFamily: MONO_FONT,
               fontSize: Math.round(metrics.bodySize * 0.86 * 10) / 10,

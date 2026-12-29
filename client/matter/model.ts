@@ -643,6 +643,10 @@ export function partitionBoardMattersV21(matters: readonly MatterCard[]): Partit
       active.push(card);
       continue;
     }
+    if (card.status === "done") {
+      done.push(card);
+      continue;
+    }
     if (card.status === "review" || card.acceptance?.readyForAcceptance) {
       review.push(card);
       continue;
@@ -706,7 +710,12 @@ export function summarizeBoardSnapshotSignal(
     else if (attention === "decision" || card.status === "waiting_user") decisionCount += 1;
     if (card.status === "error" || card.hasLiveError) errorCount += 1;
     if (card.status === "working" || card.hasRunningDescendant) runningCount += 1;
-    if (card.status === "review" || card.acceptance?.readyForAcceptance) reviewCount += 1;
+    if (
+      card.status === "review" ||
+      (card.status !== "done" && card.status !== "working" && card.acceptance?.readyForAcceptance)
+    ) {
+      reviewCount += 1;
+    }
   }
 
   const status: CachedBoardSignalSummary["status"] =

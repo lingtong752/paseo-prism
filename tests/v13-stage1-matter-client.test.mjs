@@ -324,6 +324,105 @@ test("Task A: openWorkspaceFileInMainPane & openWorkspaceDiffInMainPane adhere t
   assert.equal(missingClientErrors, 1);
 });
 
+test("CR-Final P1-2: cross-workspace File/Diff open swallows rejecting composer.focus() when targetLayout.open() throws synchronously (0 unhandledRejection)", async () => {
+  const unhandled = [];
+  const onUnhandledRejection = (reason) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandledRejection);
+  try {
+    let fileErrors = 0;
+    let diffErrors = 0;
+    const focusCalls = [];
+    const throwingClient = {
+      composers: () => [
+        {
+          focus: () => Promise.reject(new Error("composer focus failed")),
+        },
+      ],
+      workspaceLayout: () => ({
+        open: () => {
+          throw new Error("targetLayout.open boom");
+        },
+        focus: (tabId) => {
+          focusCalls.push(tabId);
+        },
+      }),
+    };
+
+    const fileRes = openWorkspaceFileInMainPane(throwingClient, {
+      path: "src/app.ts:10",
+      targetWorkspaceId: "ws-target",
+      currentWorkspaceId: "ws-current",
+      targetAgentId: "agent-target-1",
+      onError: () => {
+        fileErrors += 1;
+      },
+    });
+    const diffRes = openWorkspaceDiffInMainPane(throwingClient, {
+      targetWorkspaceId: "ws-target",
+      currentWorkspaceId: "ws-current",
+      targetAgentId: "agent-target-1",
+      onError: () => {
+        diffErrors += 1;
+      },
+    });
+    assert.deepEqual(fileRes, { ok: false });
+    assert.deepEqual(diffRes, { ok: false });
+    assert.equal(fileErrors, 1);
+    assert.equal(diffErrors, 1);
+
+    // Also verify rejecting composer.focus() does not re-focus panel even when open() succeeds
+    const openOkRejectFocusClient = {
+      composers: () => [
+        {
+          focus: () => Promise.reject(new Error("focus rejected after open")),
+        },
+      ],
+      workspaceLayout: () => ({
+        open: () => ({ paneId: "main", tabId: "tab-should-not-refocus" }),
+        focus: (tabId) => {
+          focusCalls.push(tabId);
+        },
+      }),
+    };
+    const okButFocusRejected = openWorkspaceFileInMainPane(openOkRejectFocusClient, {
+      path: "src/app.ts",
+      targetWorkspaceId: "ws-target",
+      currentWorkspaceId: "ws-current",
+      targetAgentId: "agent-target-2",
+    });
+    assert.deepEqual(okButFocusRejected, { ok: true });
+
+    // And resolving composer.focus() DOES restore focus to opened tabId
+    const openOkResolveFocusClient = {
+      composers: () => [
+        {
+          focus: () => Promise.resolve(),
+        },
+      ],
+      workspaceLayout: () => ({
+        open: () => ({ paneId: "main", tabId: "tab-restored-1" }),
+        focus: (tabId) => {
+          focusCalls.push(tabId);
+        },
+      }),
+    };
+    const okAndFocused = openWorkspaceDiffInMainPane(openOkResolveFocusClient, {
+      targetWorkspaceId: "ws-target",
+      currentWorkspaceId: "ws-current",
+      targetAgentId: "agent-target-3",
+    });
+    assert.deepEqual(okAndFocused, { ok: true });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(unhandled.length, 0, "must emit zero process unhandledRejection events");
+    assert.deepEqual(focusCalls, ["tab-restored-1"]);
+  } finally {
+    process.off("unhandledRejection", onUnhandledRejection);
+  }
+});
+
 test("Task B1: board-panel & completion-card evidence bars open native paseo/file and paseo/diff and show bilingual toast on error", () => {
   const boardOpenCalls = [];
   const boardHidden = [];
@@ -1028,6 +1127,152 @@ test("CR Regression P1: cross-workspace completion card sends parent currentWork
       options: { placement: { type: "focused" } },
     });
     assert.deepEqual(navCalls.at(-1), { workspaceId: "ws-child", serverId: "host-cross" });
+    assert.equal(errors.length, 0);
+    cardHarness.cleanup();
+    treeHarness.cleanup();
+  }
+
+  // 1a-real. Real PluginTimelineItemProps (NO `navigation` prop) cross-workspace file & diff open:
+  //   (i) without composers: opens in ws-child, emits bilingual openedInTargetWorkspace toast;
+  //   (ii) with async composer.focus(): focus() runs BEFORE open(), and after focus() resolves
+  //        targetLayout.focus(tabId) restores paseo/file / paseo/diff so chat tab NEVER overwrites it.
+  {
+    toasts.length = 0;
+    errors.length = 0;
+    openCalls.length = 0;
+    const { cardHarness, treeHarness, mod, treeMod, client } = createResultCardFixture({
+      parentWorkspaceId: "ws-parent",
+      parentLabels: {},
+    });
+    const ResultCard = mod.createSubagentResultCard(client);
+    cardHarness.resetRender();
+    const batchElem = ResultCard({
+      agentId: "root-l0",
+      host: { id: "host-cross", label: "Local" },
+      theme: { colors: {} },
+      layout: { compact: false, platform: "web" },
+      timestamp: new Date("2026-12-28T00:00:00.000Z"),
+      item: { type: "plugin", kind: "subagent-result", version: 1, data: crossWorkspaceData },
+    });
+    assert.equal(batchElem.props.navigation, undefined, "real PluginTimelineItemProps omits navigation");
+    const renderTree = () => {
+      treeHarness.resetRender();
+      return collectNodes(treeMod.BatchTreeCard(batchElem.props), [], { expandFunctions: true });
+    };
+    const nodes1 = renderTree();
+    nodes1.find((n) => n.props?.testID === "matter-completion-evidence-diff-child-cross-1").props.onPress();
+    assert.deepEqual(openCalls.at(-1), {
+      wsId: "ws-child",
+      target: { panelId: "paseo/diff" },
+      options: { placement: { type: "focused" } },
+    });
+    assert.equal(toasts.at(-1)?.msg, tZh("openedInTargetWorkspace"));
+    assert.equal(toasts.at(-1)?.opts?.variant, "info");
+
+    nodes1.find((n) => n.props?.testID === "matter-completion-evidence-files-toggle-child-cross-1").props.onPress();
+    const nodes2 = renderTree();
+    nodes2.find((n) => n.props?.testID === "matter-completion-evidence-file-child-cross-1-0").props.onPress();
+    assert.deepEqual(openCalls.at(-1), {
+      wsId: "ws-child",
+      target: { panelId: "paseo/file", params: { path: "src/cross.ts", lineStart: 19 } },
+      options: { placement: { type: "focused" } },
+    });
+    assert.equal(toasts.filter((item) => item.msg === tZh("openedInTargetWorkspace")).length, 2);
+    assert.equal(errors.length, 0);
+    cardHarness.cleanup();
+    treeHarness.cleanup();
+  }
+
+  {
+    toasts.length = 0;
+    errors.length = 0;
+    const eventLog = [];
+    let activeTabId = "tab-chat-child-cross-1";
+    let nextTabSeq = 0;
+    const pendingFocusResolvers = [];
+    const { cardHarness, treeHarness, mod, treeMod } = createResultCardFixture({
+      parentWorkspaceId: "ws-parent",
+      parentLabels: {},
+    });
+    const asyncClient = {
+      composers: (selector) => {
+        eventLog.push({ kind: "composers", selector });
+        return [
+          {
+            focus: () => {
+              eventLog.push({ kind: "composer.focus.start", agentId: selector.agentId });
+              return new Promise((resolve) => {
+                pendingFocusResolvers.push(() => {
+                  activeTabId = "tab-chat-child-cross-1";
+                  eventLog.push({ kind: "composer.focus.resolved", activeTabId });
+                  resolve();
+                });
+              });
+            },
+          },
+        ];
+      },
+      workspaceLayout: (wsId) => ({
+        open: (target, options) => {
+          nextTabSeq += 1;
+          const tabId = `tab-${target.panelId}-${nextTabSeq}`;
+          activeTabId = tabId;
+          eventLog.push({ kind: "layout.open", wsId, panelId: target.panelId, tabId, options });
+          return { paneId: "pane-main", tabId };
+        },
+        focus: (tabId) => {
+          activeTabId = tabId;
+          eventLog.push({ kind: "layout.focus", wsId, tabId });
+        },
+        explorer: { hide() {}, show() {} },
+      }),
+    };
+    const ResultCard = mod.createSubagentResultCard(asyncClient);
+    cardHarness.resetRender();
+    const batchElem = ResultCard({
+      agentId: "root-l0",
+      host: { id: "host-cross", label: "Local" },
+      theme: { colors: {} },
+      layout: { compact: false, platform: "web" },
+      timestamp: new Date("2026-12-28T00:00:00.000Z"),
+      item: { type: "plugin", kind: "subagent-result", version: 1, data: crossWorkspaceData },
+    });
+    const renderTree = () => {
+      treeHarness.resetRender();
+      return collectNodes(treeMod.BatchTreeCard(batchElem.props), [], { expandFunctions: true });
+    };
+
+    // Diff click: composer.focus starts BEFORE layout.open, and resolving focus restores paseo/diff tab
+    const nodes1 = renderTree();
+    nodes1.find((n) => n.props?.testID === "matter-completion-evidence-diff-child-cross-1").props.onPress();
+    const diffStartIdx = eventLog.findIndex((e) => e.kind === "composer.focus.start");
+    const diffOpenIdx = eventLog.findIndex((e) => e.kind === "layout.open" && e.panelId === "paseo/diff");
+    assert.ok(diffStartIdx >= 0 && diffOpenIdx > diffStartIdx, "composer.focus must start before targetLayout.open");
+    assert.equal(activeTabId, "tab-paseo/diff-1");
+    pendingFocusResolvers.shift()();
+    await flush();
+    assert.equal(
+      activeTabId,
+      "tab-paseo/diff-1",
+      "resolving async composer.focus() must not overwrite active paseo/diff tab",
+    );
+
+    // File click: same guarantee for paseo/file
+    eventLog.length = 0;
+    nodes1.find((n) => n.props?.testID === "matter-completion-evidence-files-toggle-child-cross-1").props.onPress();
+    const nodes2 = renderTree();
+    nodes2.find((n) => n.props?.testID === "matter-completion-evidence-file-child-cross-1-0").props.onPress();
+    const fileStartIdx = eventLog.findIndex((e) => e.kind === "composer.focus.start");
+    const fileOpenIdx = eventLog.findIndex((e) => e.kind === "layout.open" && e.panelId === "paseo/file");
+    assert.ok(fileStartIdx >= 0 && fileOpenIdx > fileStartIdx, "composer.focus must start before targetLayout.open");
+    assert.equal(activeTabId, "tab-paseo/file-2");
+    pendingFocusResolvers.shift()();
+    await flush();
+    assert.equal(
+      activeTabId,
+      "tab-paseo/file-2",
+      "resolving async composer.focus() must not overwrite active paseo/file tab",
+    );
     assert.equal(errors.length, 0);
     cardHarness.cleanup();
     treeHarness.cleanup();

@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import {
   useAgents,
   useTranslation,
@@ -10,6 +10,7 @@ import { sideChatSource } from "../companion/model";
 import { companionIcons } from "../icons";
 import {
   GlobalInboxDriver,
+  recordSurfaceHostId,
   summarizeGlobalWorkspaceSignal,
   useGlobalWorkspaceSignal,
 } from "../matter/global-inbox-store";
@@ -25,6 +26,11 @@ export function CompanionWorkspaceStatusBadge({
   const preferences = useCompanionPreferences();
   const { t } = useTranslation(statusMessages);
   useSideChatUnreadVersion();
+  useEffect(() => {
+    if (typeof recordSurfaceHostId === "function") {
+      recordSurfaceHostId(host.id);
+    }
+  }, [host.id]);
   const activeExplorerAgentId = useWorkspaceLayout(workspaceId, explorerAgentId);
   const companionEnabled = Boolean(preferences.enableCompanion);
   const matterBoardEnabled = Boolean(preferences.enableMatterBoard);
@@ -77,7 +83,7 @@ export function CompanionWorkspaceStatusBadge({
   }, t);
 
   const driver =
-    matterBoardEnabled && typeof GlobalInboxDriver === "function" ? (
+    matterBoardEnabled && GlobalInboxDriver ? (
       <GlobalInboxDriver hostId={host.id} />
     ) : null;
 

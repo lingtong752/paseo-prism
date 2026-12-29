@@ -801,6 +801,7 @@ test("P1-6a: 老用户持久化旧 4 项精排布尔键被 schema 自动剥离�
     {
       react: harness.react,
       "react/jsx-runtime": harness.jsxRuntime,
+      "react-native": { View: "View" },
       "@getpaseo/plugin/client": {
         useSettings: () => ({ status: "ready", values: migratedPrefs }),
       },
@@ -1161,6 +1162,11 @@ test("P2-12: Web 端设置页与聊天页均不挂载 NativeChatTypographySync �
         "./client/matter/open-agent": { healLegacyCompanionTabs: () => {} },
         "./client/matter/pill": { createMatterBoardComposerPill: noopFactory },
         "./client/matter/subagent-tree": { createMatterSubagentTreeFooter: noopFactory },
+        "./client/matter/subrepo-diff-panel": {
+          SUBREPO_DIFF_PANEL_ID: "subrepo-diff",
+          createSubrepoDiffPanel: noopFactory,
+          subrepoDiffPanelParamsSchema: z.object({}).passthrough(),
+        },
         "./client/status/sidebar-view": { createStatusFlowSidebarView: noopFactory },
         "./client/status/workspace-badge": { CompanionWorkspaceStatusBadge: "Badge" },
         "./client/visual/card": { createVisualDemo: () => ({}), VisualReplyCard: "VisualReplyCard" },

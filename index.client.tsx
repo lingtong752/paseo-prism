@@ -21,7 +21,10 @@ import { createQuickQuotePill } from "./client/companion/quick-quote";
 import { QuotedUserMessageCard } from "./client/companion/quoted-user-message";
 import { createSelectionCiteFooter } from "./client/companion/selection-bar";
 import { companionIcons } from "./client/icons";
-import { ChatTypographyBridge } from "./client/chat-typography-bridge";
+import {
+  ChatTypographyBridge,
+  createNativeDenseAssistantMessageWithFileOpener,
+} from "./client/chat-typography-bridge";
 import { installHostCompat } from "./client/host-compat";
 import {
   denseAssistantMessageKind,
@@ -36,9 +39,17 @@ import {
 } from "./client/native-chat-renderer";
 import { createMatterBoardPanel } from "./client/matter/board-panel";
 import { createSubagentResultCard } from "./client/matter/completion-card";
-import { healLegacyCompanionTabs } from "./client/matter/open-agent";
+import {
+  healLegacyCompanionTabs,
+  openWorkspaceFileInMainPane,
+} from "./client/matter/open-agent";
 import { createMatterBoardComposerPill } from "./client/matter/pill";
 import { createMatterSubagentTreeFooter } from "./client/matter/subagent-tree";
+import {
+  SUBREPO_DIFF_PANEL_ID,
+  createSubrepoDiffPanel,
+  subrepoDiffPanelParamsSchema,
+} from "./client/matter/subrepo-diff-panel";
 import { prismMessages } from "./client/messages";
 import {
   CompanionSettingsScreen,
@@ -65,6 +76,7 @@ import {
   visualReplyVersion,
 } from "./shared/contracts";
 import {
+  boardResolveFileRpc,
   MATTER_PANEL_ID,
   subagentResultKind,
   subagentResultSchema,
@@ -123,14 +135,21 @@ function PrismSettingsScreen(props: PluginSurfaceProps) {
   );
 }
 
-function PrismChatTypographyFooter(props: PluginChatFooterItemProps) {
-  useVisualRepliesEnabled();
-  return (
-    <>
-      <ChatTypographyBridge {...props} />
-      {shouldMountNativeTypographySync(props.layout?.platform) ? <NativeChatTypographySync /> : null}
-    </>
-  );
+function createPrismChatTypographyFooter(client: PluginClientContext) {
+  return function PrismChatTypographyFooter(props: PluginChatFooterItemProps) {
+    useVisualRepliesEnabled();
+    return (
+      <>
+        <ChatTypographyBridge
+          {...props}
+          client={client}
+          resolveFileContract={boardResolveFileRpc}
+          openWorkspaceFile={openWorkspaceFileInMainPane}
+        />
+        {shouldMountNativeTypographySync(props.layout?.platform) ? <NativeChatTypographySync /> : null}
+      </>
+    );
+  };
 }
 
 export default function contribute(client: PluginClientContext) {
@@ -214,6 +233,17 @@ export default function contribute(client: PluginClientContext) {
   );
 
   cleanups.push(
+    client.addWorkspacePanel({
+      id: SUBREPO_DIFF_PANEL_ID,
+      title: prismMessages.message("subrepoDiff"),
+      icon: companionIcons.diff,
+      locations: ["workspace"],
+      params: subrepoDiffPanelParamsSchema,
+      Component: createSubrepoDiffPanel(client),
+    }),
+  );
+
+  cleanups.push(
     client.addCommandCenterItem({
       id: "open-matter-board",
       title: prismMessages.message("openBoard"),
@@ -267,7 +297,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addChatFooterItem({
       id: "prism-chat-typography",
-      Component: PrismChatTypographyFooter,
+      Component: createPrismChatTypographyFooter(client),
     }),
   );
 
@@ -391,7 +421,14 @@ export default function contribute(client: PluginClientContext) {
       kind: denseAssistantMessageKind,
       version: denseAssistantMessageVersion,
       schema: denseAssistantMessageSchema,
-      Component: NativeDenseAssistantMessage,
+      Component:
+        typeof createNativeDenseAssistantMessageWithFileOpener === "function"
+          ? createNativeDenseAssistantMessageWithFileOpener(NativeDenseAssistantMessage, {
+              client,
+              resolveFileContract: boardResolveFileRpc,
+              openWorkspaceFile: openWorkspaceFileInMainPane,
+            })
+          : NativeDenseAssistantMessage,
     }),
   );
 

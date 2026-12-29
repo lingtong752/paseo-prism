@@ -9,6 +9,7 @@ import * as matterModel from "../client/matter/model.ts";
 import * as permissionRpc from "../client/matter/permission-rpc.ts";
 import * as statusModel from "../client/status/model.ts";
 import { statusMessages } from "../client/status/messages.ts";
+import { matterMessages } from "../client/matter/messages.ts";
 import { migrateSidebarDisplayPrefs } from "../shared/sidebar-display-settings.ts";
 
 const lightTheme = {
@@ -61,17 +62,27 @@ function createMiniRenderer() {
   let activeInstance = null;
   let nextInstanceUid = 1;
   const pendingEffects = [];
+  let dirty = false;
+
+  class Component {
+    constructor(props) {
+      this.props = props;
+      this.state = undefined;
+    }
+  }
+  Component.prototype.isReactComponent = true;
 
   function getInstance(pathKey) {
     let inst = instances.get(pathKey);
     if (!inst) {
-      inst = { uid: nextInstanceUid++, slots: [], cursor: 0, visited: false };
+      inst = { uid: nextInstanceUid++, slots: [], cursor: 0, visited: false, component: null, classInstance: null };
       instances.set(pathKey, inst);
     }
     return inst;
   }
 
   const react = {
+    Component,
     memo(component) {
       return Object.assign((props) => component(props), {
         $$memo: true,
@@ -91,7 +102,12 @@ function createMiniRenderer() {
         inst.slots[idx] = typeof initial === "function" ? initial() : initial;
       }
       const setState = (next) => {
-        inst.slots[idx] = typeof next === "function" ? next(inst.slots[idx]) : next;
+        const prev = inst.slots[idx];
+        const value = typeof next === "function" ? next(prev) : next;
+        if (!Object.is(prev, value)) {
+          inst.slots[idx] = value;
+          dirty = true;
+        }
       };
       return [inst.slots[idx], setState];
     },
@@ -142,6 +158,9 @@ function createMiniRenderer() {
         pendingEffects.push({ inst, idx, effect, deps });
       }
     },
+    useLayoutEffect(effect, deps) {
+      react.useEffect(effect, deps);
+    },
   };
 
   const Fragment = Symbol("Fragment");
@@ -158,6 +177,39 @@ function createMiniRenderer() {
     }
     if (typeof node === "object" && node.type === Fragment) {
       return expand(node.props.children, `${pathPrefix}:frag`);
+    }
+    if (typeof node === "object" && typeof node.type === "function" && node.type.prototype?.isReactComponent) {
+      const name = node.type.displayName || node.type.name || "ClassComponent";
+      const pathKey = `${pathPrefix}/${name}:${node.key ?? ""}`;
+      const inst = getInstance(pathKey);
+      if (inst.component !== node.type || !inst.classInstance) {
+        inst.component = node.type;
+        inst.classInstance = new node.type(node.props);
+      }
+      inst.visited = true;
+      inst.classInstance.props = node.props;
+      const classInstance = inst.classInstance;
+      const isBoundary =
+        typeof node.type.getDerivedStateFromError === "function" ||
+        typeof classInstance.componentDidCatch === "function";
+      const renderChildren = () => expand(classInstance.render(), `${pathKey}/cls`);
+      if (!isBoundary) {
+        return { type: name, props: node.props, rendered: renderChildren() };
+      }
+      try {
+        return { type: name, props: node.props, rendered: renderChildren() };
+      } catch (error) {
+        if (typeof node.type.getDerivedStateFromError === "function") {
+          const nextState = node.type.getDerivedStateFromError(error);
+          if (nextState != null) {
+            classInstance.state = { ...(classInstance.state ?? {}), ...nextState };
+          }
+        }
+        if (typeof classInstance.componentDidCatch === "function") {
+          classInstance.componentDidCatch(error, { componentStack: pathKey });
+        }
+        return { type: name, props: node.props, rendered: renderChildren() };
+      }
     }
     if (typeof node === "object" && typeof node.type === "function") {
       const name = node.type.displayName || node.type.name || "Anon";
@@ -207,9 +259,15 @@ function createMiniRenderer() {
   }
 
   function render(element) {
-    for (const inst of instances.values()) inst.visited = false;
-    const tree = expand(element, "root");
-    flushEffects();
+    let tree = null;
+    let guard = 0;
+    do {
+      dirty = false;
+      for (const inst of instances.values()) inst.visited = false;
+      tree = expand(element, "root");
+      flushEffects();
+      guard += 1;
+    } while (dirty && guard < 10);
     return tree;
   }
 
@@ -277,7 +335,7 @@ function makeInboxItem(itemId, kind, workspaceId, overrides = {}) {
   };
 }
 
-function createSidebarHarness({
+function createGlobalInboxPanelHarness({
   locale = "zh-CN",
   theme = lightTheme,
   compact = false,
@@ -292,9 +350,8 @@ function createSidebarHarness({
   const toasts = [];
   let currentEntries = entries;
 
-  const prefs = migrateSidebarDisplayPrefs({ groupMode: "project" });
   const ws1 = {
-    ref: { kind: "workspace", hostId: "h1", id: "ws1", key: "h1:ws1" },
+    ref: { kind: "workspace", hostId: "h1", id: "ws1", key: JSON.stringify(["h1", "ws1"]) },
     id: "ws1",
     hostId: "h1",
     name: "paseo-prism",
@@ -321,54 +378,51 @@ function createSidebarHarness({
     return async () => ({ ok: true });
   };
 
-  const code = transpileClientModule("status/sidebar-view.tsx");
+  const storeCode = transpileClientModule("matter/global-inbox-store.tsx");
+  const storeExports = {};
+  new Function("exports", "require", storeCode)(storeExports, (id) => {
+    if (id === "react") return renderer.react;
+    if (id === "@getpaseo/plugin/client") {
+      return { useRpc: () => async () => ({}), useSubscription: () => ({ status: "closed" }) };
+    }
+    if (id === "../../shared/matter-contracts") return matterContracts;
+    return {};
+  });
+
+  const code = transpileClientModule("matter/global-inbox-panel.tsx");
   const modules = {
     react: renderer.react,
     "react/jsx-runtime": { jsx: renderer.jsx, jsxs: renderer.jsx, Fragment: renderer.Fragment },
     "react-native": {
-      Platform: { OS: "web", select: () => "mono" },
       Pressable: "Pressable",
       StyleSheet: { create: (styles) => styles, hairlineWidth: 1 },
       Text: "Text",
       View: "View",
     },
     "@getpaseo/plugin/client": {
-      openExternalUrl() {},
-      useSettings: () => ({ status: "ready", values: prefs, revision: "r1", save: async () => true, reload: async () => {} }),
-      useHosts: () => [{ serverId: "h1", label: "Local", status: "online" }],
-      usePaseo: () => ({}),
       useRpc: useRpcOverride ?? defaultUseRpc,
       useTranslation: () => ({
         t: (key, vars) => {
           const i18n = new PluginTranslationRuntime({ getLocale: () => locale, subscribe: () => () => {} });
           try {
-            return i18n.t(statusMessages, key, vars);
+            return i18n.t(matterMessages, key, vars);
           } finally {
             i18n.dispose();
           }
         },
       }),
-      useAgents: () => [],
       useWorkspace: (ref, select) => (ref.id === "ws1" ? select(ws1) : null),
-      useProject: () => null,
-      useProjects: () => [],
-      useWorkspaceLayout: () => null,
       useWorkspaces: (query) => queryProjector([ws1], query),
     },
     "@getpaseo/plugin/client/ui": {
       Icon: "Icon",
-      Modal: Object.assign("Modal", { Content: "Modal.Content" }),
-      ProjectIcon: "ProjectIcon",
       ScrollView: "ScrollView",
-      TextInput: "TextInput",
-      copyText: async () => {},
       useToast: () => ({
         show: (msg, opts) => toasts.push({ level: opts?.variant ?? "info", msg }),
         error: (msg) => toasts.push({ level: "error", msg }),
       }),
     },
     "../../shared/matter-contracts": matterContracts,
-    "../companion/model": { sideChatSource: () => null },
     "../icons": {
       companionIcons: {
         alert: "icon:alert",
@@ -380,64 +434,31 @@ function createSidebarHarness({
         pin: "icon:pin",
       },
     },
-    "../ui-kit": { CompactButton: "CompactButton", headingStyle: () => ({}), captionStyle: () => ({}) },
-    "../matter/board-store": {
-      getCachedWorkspaceBoardSnapshot: () => null,
-      useCachedWorkspaceBoardSnapshot: () => null,
-    },
-    "../matter/global-inbox-store": {
-      GlobalInboxDriver: () => null,
-      getGlobalWorkspaceSignal: () => null,
-      summarizeGlobalWorkspaceSignal: () => null,
-      useGlobalWorkspaceSignal: () => null,
-      useMultiHostGlobalInbox: () => ({ entries: currentEntries, signalVersion: 1 }),
-    },
-    "../matter/model": matterModel,
-    "../matter/permission-rpc": permissionRpc,
-    "../settings": { useCompanionPreferences: () => ({ enableCompanion: true, enableMatterBoard: true }) },
-    "./comet-border": {
+    "../ui-kit": { headingStyle: () => ({}), captionStyle: () => ({}) },
+    "../status/comet-border": {
       CometCardFrame: "CometCardFrame",
       isDarkTheme: (activeTheme) => activeTheme.colors.surface0 === "#141416",
-      statusSurfaceColors: (statusKey) => ({
-        backgroundColor: `bg:${statusKey}`,
-        solidBackgroundColor: `solid:${statusKey}`,
-        borderColor: `border:${statusKey}`,
-        accentColor: `accent:${statusKey}`,
-        barColor: `bar:${statusKey}`,
-      }),
     },
-    "./display-prefs": { defaultSidebarDisplayPrefs: prefs, sidebarDisplaySettings: {} },
-    "./messages": { statusMessages },
-    "./model": statusModel,
-    "./runtime-parser": { formatWorkspaceChecks: () => "", formatWorkspacePr: () => "", formatWorkspaceServices: () => "" },
-    "./unread-tracker": {
-      explorerAgentId: () => null,
-      isSideChatUnread: () => false,
-      markSideChatViewed() {},
-      useSideChatObservations() {},
-      useSideChatUnreadVersion: () => 0,
-    },
-    "./workspace-runtime": { useWorkspaceRuntimeMap: () => ({}) },
+    "./global-inbox-store": storeExports,
+    "./messages": { matterMessages },
+    "./permission-rpc": permissionRpc,
   };
   const exports = {};
   new Function("exports", "require", code)(exports, (id) => modules[id] ?? {});
-  const Sidebar = exports.createStatusFlowSidebarView(async () => {});
-
-  const view = {
-    theme,
-    layout: { platform: compact ? "ios" : "web", compact },
-    active: { workspace: null, agent: null },
-    navigation: {
-      openWorkspace() {},
-      openAgent: (ref) => openedAgents.push(ref),
-      openProject() {},
-    },
-  };
+  const GlobalInboxPanel = exports.GlobalInboxPanel;
 
   return {
     renderer,
     render() {
-      return renderer.render(renderer.jsx(Sidebar, view));
+      return renderer.render(
+        renderer.jsx(GlobalInboxPanel, {
+          entries: currentEntries,
+          titleMode: "title",
+          theme,
+          compact,
+          onOpenAgent: (agentId, workspaceId) => openedAgents.push({ id: agentId, workspaceId }),
+        }),
+      );
     },
     setEntries(nextEntries) {
       currentEntries = nextEntries;
@@ -492,7 +513,7 @@ test("statusMessages 中英文键名、{{...}} 插值 100% 对称，且复数规
   }
 });
 
-test("GlobalActionInbox 渲染 review 条目：类型徽标、证据副行、与 approval/error/decision 混合展示及纯 review 正向色系", () => {
+test("GlobalInboxPanel 渲染 review 条目：类型徽标、证据副行、与 approval/error/decision 混合展示及正向色系", () => {
   const mixedEntries = [
     {
       hostId: "h1",
@@ -545,19 +566,15 @@ test("GlobalActionInbox 渲染 review 条目：类型徽标、证据副行、与
     },
   ];
 
-  const harness = createSidebarHarness({ locale: "zh-CN", theme: darkTheme, entries: mixedEntries });
+  const harness = createGlobalInboxPanelHarness({ locale: "zh-CN", theme: darkTheme, entries: mixedEntries });
   try {
     let tree = harness.render();
     let nodes = collectNodes(tree);
     assert.equal(
       nodes.filter((node) => String(node.props?.testID ?? "").startsWith("global-inbox-item-")).length,
-      4,
-      "默认仍折叠至前 4 条",
+      6,
+      "右侧面板直接完整展示全部 6 条跨仓待处理项",
     );
-
-    nodes.find((node) => node.props?.testID === "global-inbox-expand-all").props.onPress();
-    tree = harness.render();
-    nodes = collectNodes(tree);
 
     assert.equal(extractText(nodes.find((node) => node.props?.testID === "global-inbox-kind-app-1")), "待审批");
     assert.equal(extractText(nodes.find((node) => node.props?.testID === "global-inbox-kind-dec-1")), "待拍板");
@@ -588,18 +605,19 @@ test("GlobalActionInbox 渲染 review 条目：类型徽标、证据副行、与
       "无证据字段时应干净省略证据副行",
     );
 
-    harness.setEntries([mixedEntries[3]]);
+    harness.setEntries([]);
     tree = harness.render();
     nodes = collectNodes(tree);
-    const toggle = nodes.find((node) => node.props?.testID === "global-inbox-toggle");
-    const headerIcon = collectNodes(toggle).find((node) => node.type === "Icon");
-    assert.equal(headerIcon?.props?.icon, "icon:checkCircle");
-    assert.equal(headerIcon?.props?.color, darkTheme.colors.statusSuccess);
+    const emptyCard = nodes.find((node) => node.props?.testID === "matter-board-global-inbox-empty");
+    assert.ok(emptyCard, "无待处理项时展示空态卡片");
+    const emptyIcon = collectNodes(emptyCard).find((node) => node.type === "Icon");
+    assert.equal(emptyIcon?.props?.icon, "icon:checkCircle");
+    assert.equal(emptyIcon?.props?.color, darkTheme.colors.statusSuccess);
   } finally {
     harness.unmount();
   }
 
-  const enHarness = createSidebarHarness({
+  const enHarness = createGlobalInboxPanelHarness({
     locale: "en",
     theme: lightTheme,
     entries: [
@@ -630,7 +648,7 @@ test("GlobalActionInbox 渲染 review 条目：类型徽标、证据副行、与
 
 test("点击验收通过调用 boardAcceptDeliverableRpc、防连点锁及成功/stale/actionFailed/异常提示", async () => {
   const stopProp = { stopPropagation() {} };
-  const harness = createSidebarHarness({
+  const harness = createGlobalInboxPanelHarness({
     locale: "zh-CN",
     theme: lightTheme,
     compact: true,
@@ -741,7 +759,7 @@ test("点击验收通过调用 boardAcceptDeliverableRpc、防连点锁及成功
 
 test("isPeerWorkerGroup: true 与未注册 boardAcceptDeliverableRpc 均不渲染一键验收，前往查看与整行点击正常跳转", () => {
   const stopProp = { stopPropagation() {} };
-  const peerHarness = createSidebarHarness({
+  const peerHarness = createGlobalInboxPanelHarness({
     entries: [
       {
         hostId: "h1",
@@ -781,17 +799,17 @@ test("isPeerWorkerGroup: true 与未注册 boardAcceptDeliverableRpc 均不渲�
     peerInspectBtn.props.onPress(stopProp);
     singleRow.props.onPress();
     assert.deepEqual(
-      peerHarness.openedAgents.map((agent) => ({ hostId: agent.hostId, id: agent.id })),
+      peerHarness.openedAgents,
       [
-        { hostId: "h1", id: "agent-peer" },
-        { hostId: "h1", id: "agent-single" },
+        { id: "agent-peer", workspaceId: "ws1" },
+        { id: "agent-single", workspaceId: "ws1" },
       ],
     );
   } finally {
     peerHarness.unmount();
   }
 
-  const degradedHarness = createSidebarHarness({
+  const degradedHarness = createGlobalInboxPanelHarness({
     entries: [
       {
         hostId: "h1",
@@ -822,8 +840,8 @@ test("isPeerWorkerGroup: true 与未注册 boardAcceptDeliverableRpc 均不渲�
     assert.ok(inspectBtn);
     inspectBtn.props.onPress(stopProp);
     assert.deepEqual(
-      degradedHarness.openedAgents.map((agent) => ({ hostId: agent.hostId, id: agent.id })),
-      [{ hostId: "h1", id: "agent-no-rpc" }],
+      degradedHarness.openedAgents,
+      [{ id: "agent-no-rpc", workspaceId: "ws1" }],
     );
   } finally {
     degradedHarness.unmount();

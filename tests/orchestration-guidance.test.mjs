@@ -52,12 +52,15 @@ test("L0 智能分流提示词包含总管控制态、直接执行态及核心�
   assert.match(guidance, /执行态（无活跃子代理）/);
   assert.match(guidance, /1层小事直做/);
   assert.match(guidance, /2层.*role="worker".*matterId.*matterTitle.*聚合/);
+  assert.match(guidance, /②2层单项目并行子任务或单项目中小改动（含单轮 CR）优先直派 `role="worker"`.*不套空壳 L1/);
   assert.match(guidance, /3层.*role="lead".*降噪防火墙/);
+  assert.match(guidance, /③3层仅多项目\/跨仓、多阶段大需求或需多轮自治降噪闭环.*才派常驻 `role="lead"`/);
   assert.match(guidance, /≤500字结论先行/);
   assert.match(guidance, /禁转过程流水账/);
   assert.match(guidance, /轻量纯问答可直回/);
   assert.match(guidance, /matterId.*matter_update.*clearAttention:true/);
   assert.match(guidance, /maxL2Concurrency.*3/);
+  assert.match(guidance, /仅用 `matter_spawn_agent` 派发（禁内置子代理）/);
   assert.match(guidance, /仅不可用时按报错回退 create_agent，禁绕过拒绝或并发上限/);
   assert.doesNotMatch(guidance, /get_agent_status/);
   assert.doesNotMatch(guidance, /inspect_provider/);
@@ -92,6 +95,7 @@ test("L1/L2 与公共事项看板提示词保持角色一致性锁与边界一�
   assert.match(leadGuidance, /禁上抛中间态\/过程流水账/);
   assert.match(leadGuidance, /≤500 字/);
   assert.match(leadGuidance, /maxL2Concurrency.*4/);
+  assert.match(leadGuidance, /仅用 `matter_spawn_agent` 派发（禁内置子代理）/);
   assert.match(leadGuidance, /仅不可用时按报错回退 create_agent，禁绕过拒绝或并发上限/);
   assert.doesNotMatch(leadGuidance, /get_agent_status/);
   assert.doesNotMatch(leadGuidance, /inspect_provider/);
@@ -322,7 +326,15 @@ test("/dispatch 中英文提示词键名与插值对齐，且均包含总管控�
   assert.match(en.dispatchDelegate, /live subagent tree/i);
   assert.match(en.dispatchDelegate, /Direct execution mode when no subagents are running/i);
   assert.match(en.dispatchDelegate, /role="worker".*matterId.*matterTitle/);
+  assert.match(
+    en.dispatchDelegate,
+    /single-project parallel subtasks or small\/medium changes \(including single-round CR\), prefer direct `role="worker"`.*no empty L1 shell/i,
+  );
   assert.match(en.dispatchDelegate, /role="lead".*noise firewall/i);
+  assert.match(
+    en.dispatchDelegate,
+    /only for multi-project\/cross-repo work, multi-phase large initiatives, or autonomous multi-round.*role="lead"/i,
+  );
   assert.match(en.dispatchDelegate, /lightweight Q&A/i);
   assert.match(en.dispatchDelegate, /matter_spawn_agent/);
   assert.match(en.dispatchDelegate, /matterId.*matterTitle/);
@@ -342,7 +354,15 @@ test("/dispatch 中英文提示词键名与插值对齐，且均包含总管控�
   assert.match(zh.dispatchDelegate, /直接执行态.*无活跃子代理/);
   assert.match(zh.dispatchDelegate, /小事直做/);
   assert.match(zh.dispatchDelegate, /role="worker".*matterId.*matterTitle/);
+  assert.match(
+    zh.dispatchDelegate,
+    /单项目并行子任务或单项目中小改动（含单轮 CR）优先直派 `role="worker"`.*不套空壳 L1/,
+  );
   assert.match(zh.dispatchDelegate, /role="lead".*自治降噪防火墙/);
+  assert.match(
+    zh.dispatchDelegate,
+    /仅多项目\/跨仓、多阶段大需求或需多轮.*自治闭环时，才派 1 个常驻 `role="lead"`/,
+  );
   assert.match(zh.dispatchDelegate, /轻量纯问答.*直接回复/);
   assert.match(zh.dispatchDelegate, /matter_spawn_agent/);
   assert.match(zh.dispatchDelegate, /matterId.*matterTitle/);

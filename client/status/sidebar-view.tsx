@@ -6,13 +6,11 @@ import {
   usePaseo,
   useProject,
   useProjects,
-  useRpc,
   useSettings,
   useTranslation,
   useWorkspace,
   useWorkspaceLayout,
   useWorkspaces,
-  type AgentRef,
   type PluginSidebarViewProps,
   type ProjectRef,
   type WorkspaceRef,
@@ -52,11 +50,6 @@ import {
   type LiveStatusKey,
 } from "./model";
 import {
-  boardAcceptDeliverableRpc,
-  boardRespondPermissionRpc,
-  boardSendMessageRpc,
-} from "../../shared/matter-contracts";
-import {
   getCachedWorkspaceBoardSnapshot,
   useCachedWorkspaceBoardSnapshot,
 } from "../matter/board-store";
@@ -65,15 +58,10 @@ import {
   getGlobalWorkspaceSignal,
   summarizeGlobalWorkspaceSignal,
   useGlobalWorkspaceSignal,
+  useKnownSurfaceHostId,
   useMultiHostGlobalInbox,
-  type GlobalInboxEntry,
 } from "../matter/global-inbox-store";
 import { summarizeBoardSnapshotSignal } from "../matter/model";
-import {
-  respondPermissionViaBoardRpc,
-  type BoardRespondPermissionInput,
-  type BoardRespondPermissionOutput,
-} from "../matter/permission-rpc";
 import { useCompanionPreferences } from "../settings";
 import { formatWorkspaceChecks, formatWorkspacePr, formatWorkspaceServices } from "./runtime-parser";
 import { explorerAgentId, isSideChatUnread, markSideChatViewed, useSideChatObservations, useSideChatUnreadVersion } from "./unread-tracker";
@@ -85,7 +73,6 @@ import {
 export { sidebarDisplaySettings };
 
 const COMPACT_HIT_SLOP = { top: 6, bottom: 6, left: 6, right: 6 } as const;
-const INBOX_DEFAULT_VISIBLE_COUNT = 4;
 const MONO_FONT_FAMILY = Platform.select({ ios: "Menlo", default: "monospace" });
 const WORKSPACE_PIN_KEY = "pin:";
 const WORKSPACE_GROUP_PREFIX = "grp:";
@@ -252,37 +239,6 @@ interface ArchiveTargetState extends WorkspaceActionTarget {
   readonly requireForce: boolean;
 }
 
-function useOptionalRpc<TInput, TOutput>(
-  contract: Parameters<typeof useRpc>[0] | undefined,
-): ((input: TInput) => Promise<TOutput>) | null {
-  if (typeof useRpc !== "function" || !contract) return null;
-  try {
-    const rpc = useRpc(contract as never);
-    return typeof rpc === "function" ? (rpc as (input: TInput) => Promise<TOutput>) : null;
-  } catch {
-    return null;
-  }
-}
-
-function withAlpha(color: string | undefined, alpha: number, fallback: string): string {
-  if (!color) return fallback;
-  const trimmed = color.trim();
-  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(trimmed);
-  if (hexMatch) {
-    const raw = hexMatch[1];
-    const full = raw.length === 3 ? raw.split("").map((char) => char + char).join("") : raw;
-    const red = Number.parseInt(full.slice(0, 2), 16);
-    const green = Number.parseInt(full.slice(2, 4), 16);
-    const blue = Number.parseInt(full.slice(4, 6), 16);
-    return `rgba(${red}, ${green}, ${blue}, ${alpha})`;
-  }
-  const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(trimmed);
-  if (rgbMatch) {
-    return `rgba(${rgbMatch[1]}, ${rgbMatch[2]}, ${rgbMatch[3]}, ${alpha})`;
-  }
-  return fallback;
-}
-
 function badgeToneToLiveStatus(tone: "warning" | "danger" | "info" | "success"): LiveStatusKey {
   switch (tone) {
     case "warning":
@@ -295,688 +251,6 @@ function badgeToneToLiveStatus(tone: "warning" | "danger" | "info" | "success"):
       return "unread";
   }
 }
-
-const GlobalInboxRow = memo(function GlobalInboxRow({
-  entry,
-  titleMode,
-  theme,
-  compact,
-  pending,
-  canAccept,
-  onOpenAgent,
-  onRespondPermission,
-  onAdoptRecommendation,
-  onAcceptDeliverable,
-}: {
-  entry: GlobalInboxEntry;
-  titleMode: SidebarDisplayPrefs["titleMode"];
-  theme: PluginSidebarViewProps["theme"];
-  compact: boolean;
-  pending: boolean;
-  canAccept: boolean;
-  onOpenAgent(entry: GlobalInboxEntry): void;
-  onRespondPermission(entry: GlobalInboxEntry, behavior: "allow" | "deny"): void;
-  onAdoptRecommendation(entry: GlobalInboxEntry, recommendation: string): void;
-  onAcceptDeliverable(entry: GlobalInboxEntry): void;
-}) {
-  const { t } = useTranslation(statusMessages);
-  const { item, hostId } = entry;
-  const wsRef = useMemo<WorkspaceRef>(
-    () => ({
-      kind: "workspace",
-      hostId,
-      id: item.workspaceId,
-      key: `${hostId}:${item.workspaceId}`,
-    }),
-    [hostId, item.workspaceId],
-  );
-  const resolvedWorkspaceName =
-    typeof useWorkspace === "function"
-      ? useWorkspace(wsRef, (w) => (titleMode === "title" ? w.title?.trim() || w.name : w.name))
-      : null;
-  const workspaceName = resolvedWorkspaceName || item.workspaceId;
-  const subjectName =
-    item.matterTitle && item.agentTitle && item.matterTitle !== item.agentTitle
-      ? `${item.matterTitle} · ${item.agentTitle}`
-      : item.matterTitle || item.agentTitle;
-  const recommendation = item.recommendation?.trim() || "";
-  const summaryText =
-    item.kind === "approval"
-      ? item.permissionLabel && item.summary && !item.summary.includes(item.permissionLabel)
-        ? `${item.permissionLabel}: ${item.summary}`
-        : item.summary || item.permissionLabel || t("inbox.approvalFallback")
-      : item.kind === "error"
-        ? item.summary || item.detail || t("inbox.errorFallback")
-        : item.kind === "review"
-          ? item.summary || item.detail || t("inbox.reviewFallback")
-          : item.summary || item.detail || "";
-
-  const dark = isDarkTheme(theme);
-  const kindColor =
-    item.kind === "error"
-      ? theme.colors.statusDanger
-      : item.kind === "review"
-        ? theme.colors.statusSuccess
-        : item.kind === "decision"
-          ? theme.colors.accent
-          : theme.colors.statusWarning;
-  const kindIcon =
-    item.kind === "error"
-      ? companionIcons.xCircle
-      : item.kind === "review"
-        ? companionIcons.checkCircle
-        : companionIcons.alert;
-  const kindLabel =
-    item.kind === "error"
-      ? t("inbox.kindError")
-      : item.kind === "review"
-        ? t("inbox.kindReview")
-        : item.kind === "decision"
-          ? t("inbox.kindDecision")
-          : t("inbox.kindApproval");
-  const kindBadgeBg = withAlpha(kindColor, dark ? 0.16 : 0.1, theme.colors.surface1);
-  const kindBadgeBorder = withAlpha(kindColor, dark ? 0.34 : 0.24, theme.colors.border);
-  const rowBorderColor =
-    item.kind === "review"
-      ? withAlpha(theme.colors.statusSuccess, dark ? 0.34 : 0.26, theme.colors.border)
-      : theme.colors.border;
-  const allowBg = withAlpha(
-    theme.colors.statusSuccess,
-    dark ? 0.14 : 0.08,
-    dark ? "rgba(34, 197, 94, 0.14)" : "rgba(22, 163, 74, 0.08)",
-  );
-  const denyBg = withAlpha(
-    theme.colors.statusDanger,
-    dark ? 0.14 : 0.08,
-    dark ? "rgba(239, 68, 68, 0.14)" : "rgba(220, 38, 38, 0.08)",
-  );
-  const adoptBg = withAlpha(
-    theme.colors.accent,
-    dark ? 0.14 : 0.08,
-    dark ? "rgba(56, 189, 248, 0.14)" : "rgba(37, 99, 235, 0.08)",
-  );
-
-  const evidenceParts: string[] = [];
-  if (item.kind === "review") {
-    if (item.verificationStatus === "passed") {
-      evidenceParts.push(t("inbox.verifiedPassed"));
-    } else if (item.verificationStatus === "failed") {
-      evidenceParts.push(t("inbox.verifiedFailed"));
-    } else if (item.verificationStatus === "unverified") {
-      evidenceParts.push(t("inbox.verifiedUnverified"));
-    }
-    if (
-      typeof item.changedFileCount === "number" &&
-      Number.isFinite(item.changedFileCount) &&
-      item.changedFileCount > 0
-    ) {
-      evidenceParts.push(t("inbox.changedFiles", { count: item.changedFileCount }));
-    }
-    const cleanTestSummary = item.testSummary?.trim() || "";
-    if (cleanTestSummary) {
-      evidenceParts.push(cleanTestSummary);
-    }
-  }
-  const evidenceLine = evidenceParts.join(" · ");
-  const evidenceColor =
-    item.verificationStatus === "passed"
-      ? theme.colors.statusSuccess
-      : item.verificationStatus === "failed"
-        ? theme.colors.statusDanger
-        : theme.colors.foregroundMuted;
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={() => onOpenAgent(entry)}
-      style={({ pressed }) => [
-        styles.inboxRow,
-        {
-          borderColor: rowBorderColor,
-          backgroundColor: theme.colors.surface0,
-          opacity: pressed ? 0.85 : 1,
-        },
-      ]}
-      testID={`global-inbox-item-${item.itemId}`}
-    >
-      <View style={styles.inboxRowHeader}>
-        <Icon icon={kindIcon} size={11} color={kindColor} />
-        <Text numberOfLines={1} style={[styles.inboxRowTitle, { color: theme.colors.foreground }]}>
-          {workspaceName}
-          {subjectName ? ` · ${subjectName}` : ""}
-        </Text>
-        <View
-          style={[
-            styles.inboxKindBadge,
-            {
-              backgroundColor: kindBadgeBg,
-              borderColor: kindBadgeBorder,
-            },
-          ]}
-          testID={`global-inbox-kind-${item.itemId}`}
-        >
-          <Text numberOfLines={1} style={[styles.inboxKindBadgeText, { color: kindColor }]}>
-            {kindLabel}
-          </Text>
-        </View>
-      </View>
-
-      {summaryText ? (
-        <Text numberOfLines={2} style={[styles.inboxRowSummary, { color: theme.colors.foregroundMuted }]}>
-          {summaryText}
-        </Text>
-      ) : null}
-
-      {item.kind === "review" && evidenceLine ? (
-        <Text
-          numberOfLines={1}
-          style={[styles.inboxRowEvidence, { color: evidenceColor }]}
-          testID={`global-inbox-evidence-${item.itemId}`}
-        >
-          {evidenceLine}
-        </Text>
-      ) : null}
-
-      {item.kind === "decision" && recommendation ? (
-        <Text numberOfLines={2} style={[styles.inboxRowRecommendation, { color: theme.colors.accent }]}>
-          {t("inbox.recommendationPrefix", { recommendation })}
-        </Text>
-      ) : null}
-
-      <View style={styles.inboxActionsRow}>
-        {item.kind === "approval" ? (
-          item.permissionId ? (
-            <>
-              <Pressable
-                accessibilityRole="button"
-                disabled={pending}
-                hitSlop={COMPACT_HIT_SLOP}
-                onPress={(e) => {
-                  e?.stopPropagation?.();
-                  onRespondPermission(entry, "allow");
-                }}
-                style={({ pressed }) => [
-                  compact ? styles.inboxBtnCompact : styles.inboxBtn,
-                  {
-                    borderColor: theme.colors.statusSuccess,
-                    backgroundColor: allowBg,
-                    opacity: pending || pressed ? 0.65 : 1,
-                  },
-                ]}
-                testID={`global-inbox-allow-${item.itemId}`}
-              >
-                <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.statusSuccess }]}>
-                  {t("inbox.allow")}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                disabled={pending}
-                hitSlop={COMPACT_HIT_SLOP}
-                onPress={(e) => {
-                  e?.stopPropagation?.();
-                  onRespondPermission(entry, "deny");
-                }}
-                style={({ pressed }) => [
-                  compact ? styles.inboxBtnCompact : styles.inboxBtn,
-                  {
-                    borderColor: theme.colors.statusDanger,
-                    backgroundColor: denyBg,
-                    opacity: pending || pressed ? 0.65 : 1,
-                  },
-                ]}
-                testID={`global-inbox-deny-${item.itemId}`}
-              >
-                <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.statusDanger }]}>
-                  {t("inbox.deny")}
-                </Text>
-              </Pressable>
-            </>
-          ) : (
-            <Pressable
-              accessibilityRole="button"
-              hitSlop={COMPACT_HIT_SLOP}
-              onPress={(e) => {
-                e?.stopPropagation?.();
-                onOpenAgent(entry);
-              }}
-              style={({ pressed }) => [
-                compact ? styles.inboxBtnCompact : styles.inboxBtn,
-                {
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                  opacity: pressed ? 0.72 : 1,
-                },
-              ]}
-              testID={`global-inbox-open-${item.itemId}`}
-            >
-              <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.foreground }]}>
-                {t("inbox.open")}
-              </Text>
-            </Pressable>
-          )
-        ) : item.kind === "decision" ? (
-          <>
-            {recommendation ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={pending}
-                hitSlop={COMPACT_HIT_SLOP}
-                onPress={(e) => {
-                  e?.stopPropagation?.();
-                  onAdoptRecommendation(entry, recommendation);
-                }}
-                style={({ pressed }) => [
-                  compact ? styles.inboxBtnCompact : styles.inboxBtn,
-                  {
-                    borderColor: theme.colors.accent,
-                    backgroundColor: adoptBg,
-                    opacity: pending || pressed ? 0.65 : 1,
-                  },
-                ]}
-                testID={`global-inbox-adopt-${item.itemId}`}
-              >
-                <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.accent }]}>
-                  {t("inbox.adopt")}
-                </Text>
-              </Pressable>
-            ) : null}
-            <Pressable
-              accessibilityRole="button"
-              hitSlop={COMPACT_HIT_SLOP}
-              onPress={(e) => {
-                e?.stopPropagation?.();
-                onOpenAgent(entry);
-              }}
-              style={({ pressed }) => [
-                compact ? styles.inboxBtnCompact : styles.inboxBtn,
-                {
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                  opacity: pressed ? 0.72 : 1,
-                },
-              ]}
-              testID={`global-inbox-open-${item.itemId}`}
-            >
-              <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.foreground }]}>
-                {t("inbox.open")}
-              </Text>
-            </Pressable>
-          </>
-        ) : item.kind === "review" ? (
-          <>
-            {!item.isPeerWorkerGroup && canAccept ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={pending}
-                hitSlop={COMPACT_HIT_SLOP}
-                onPress={(event) => {
-                  event?.stopPropagation?.();
-                  onAcceptDeliverable(entry);
-                }}
-                style={({ pressed }) => [
-                  compact ? styles.inboxBtnCompact : styles.inboxBtn,
-                  {
-                    borderColor: theme.colors.statusSuccess,
-                    backgroundColor: allowBg,
-                    opacity: pending || pressed ? 0.65 : 1,
-                  },
-                ]}
-                testID={`global-inbox-accept-${item.itemId}`}
-              >
-                <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.statusSuccess }]}>
-                  {t("inbox.accept")}
-                </Text>
-              </Pressable>
-            ) : null}
-            <Pressable
-              accessibilityRole="button"
-              hitSlop={COMPACT_HIT_SLOP}
-              onPress={(event) => {
-                event?.stopPropagation?.();
-                onOpenAgent(entry);
-              }}
-              style={({ pressed }) => [
-                compact ? styles.inboxBtnCompact : styles.inboxBtn,
-                {
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                  opacity: pressed ? 0.72 : 1,
-                },
-              ]}
-              testID={`global-inbox-inspect-${item.itemId}`}
-            >
-              <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.foreground }]}>
-                {t("inbox.inspect")}
-              </Text>
-            </Pressable>
-          </>
-        ) : (
-          <Pressable
-            accessibilityRole="button"
-            hitSlop={COMPACT_HIT_SLOP}
-            onPress={(e) => {
-              e?.stopPropagation?.();
-              onOpenAgent(entry);
-            }}
-            style={({ pressed }) => [
-              compact ? styles.inboxBtnCompact : styles.inboxBtn,
-              {
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                opacity: pressed ? 0.72 : 1,
-              },
-            ]}
-            testID={`global-inbox-inspect-${item.itemId}`}
-          >
-            <Text numberOfLines={1} style={[styles.inboxBtnText, { color: theme.colors.foreground }]}>
-              {t("inbox.inspect")}
-            </Text>
-          </Pressable>
-        )}
-      </View>
-    </Pressable>
-  );
-});
-
-const GlobalActionInbox = memo(function GlobalActionInbox({
-  entries,
-  titleMode,
-  theme,
-  compact,
-  onOpenAgent,
-}: {
-  entries: readonly GlobalInboxEntry[];
-  titleMode: SidebarDisplayPrefs["titleMode"];
-  theme: PluginSidebarViewProps["theme"];
-  compact: boolean;
-  onOpenAgent(entry: GlobalInboxEntry): void;
-}) {
-  const { t } = useTranslation(statusMessages);
-  const toast = useToast();
-  const respondPermissionRpc = useOptionalRpc<
-    BoardRespondPermissionInput,
-    BoardRespondPermissionOutput
-  >(boardRespondPermissionRpc);
-  const sendMessageRpc = useOptionalRpc<
-    { workspaceId: string; agentId: string; message: string },
-    { ok: boolean; deliveryMode: "queue" | "default"; error: string | null }
-  >(boardSendMessageRpc);
-  const acceptDeliverableRpc = useOptionalRpc<
-    {
-      workspaceId: string;
-      agentId: string;
-      matterId?: string;
-      decision: "accepted" | "returned";
-      completeMatter?: boolean;
-      expectedResolutionToken?: string;
-    },
-    { issue?: "stale" | "actionFailed"; error?: string | null } & Record<string, unknown>
-  >(boardAcceptDeliverableRpc);
-
-  const [collapsed, setCollapsed] = useState(false);
-  const [showAll, setShowAll] = useState(false);
-  const [pendingKeys, setPendingKeys] = useState<Record<string, boolean>>({});
-  const inFlightRef = useRef<Set<string>>(new Set());
-
-  const setLock = useStableCallback((lockKey: string, locked: boolean) => {
-    if (locked) {
-      inFlightRef.current.add(lockKey);
-    } else {
-      inFlightRef.current.delete(lockKey);
-    }
-    setPendingKeys((prev) => {
-      if (locked) {
-        if (prev[lockKey]) return prev;
-        return { ...prev, [lockKey]: true };
-      }
-      if (!prev[lockKey]) return prev;
-      const next = { ...prev };
-      delete next[lockKey];
-      return next;
-    });
-  });
-
-  const handleRespondPermission = useStableCallback(
-    async (entry: GlobalInboxEntry, behavior: "allow" | "deny") => {
-      const requestId = entry.item.permissionId;
-      if (!requestId) return;
-      const lockKey = `${entry.hostId}:${entry.item.itemId}`;
-      if (inFlightRef.current.has(lockKey)) return;
-      if (!respondPermissionRpc) {
-        toast.error(t("inbox.permissionFailed"));
-        return;
-      }
-      setLock(lockKey, true);
-      try {
-        const input: BoardRespondPermissionInput = {
-          workspaceId: entry.item.targetWorkspaceId || entry.item.workspaceId,
-          agentId: entry.item.agentId,
-          requestId,
-          behavior,
-          ...(entry.item.permissionLabel ? { expectedLabel: entry.item.permissionLabel } : {}),
-        };
-        const outcome =
-          typeof respondPermissionViaBoardRpc === "function"
-            ? await respondPermissionViaBoardRpc({ rpc: respondPermissionRpc, input })
-            : await respondPermissionRpc(input).then(
-                (res) =>
-                  res?.ok
-                    ? { ok: true as const, usedFallback: false }
-                    : {
-                        ok: false as const,
-                        issue:
-                          res?.issue === "stale" || res?.issue === "sessionMissing"
-                            ? res.issue
-                            : ("actionFailed" as const),
-                        error: res?.error ?? null,
-                        usedFallback: false,
-                      },
-                () => ({ ok: false as const, issue: "actionFailed" as const, error: null, usedFallback: false }),
-              );
-        if (outcome.ok) {
-          toast.show(
-            t(behavior === "allow" ? "inbox.permissionAllowed" : "inbox.permissionDenied"),
-            { variant: "success" },
-          );
-        } else if (outcome.issue === "stale") {
-          toast.show(t("inbox.permissionStale"), { variant: "info" });
-        } else {
-          toast.error(outcome.error || t("inbox.permissionFailed"));
-        }
-      } catch {
-        toast.error(t("inbox.permissionFailed"));
-      } finally {
-        setLock(lockKey, false);
-      }
-    },
-  );
-
-  const handleAdoptRecommendation = useStableCallback(
-    async (entry: GlobalInboxEntry, recommendation: string) => {
-      const clean = recommendation.trim();
-      if (!clean) return;
-      const lockKey = `${entry.hostId}:${entry.item.itemId}`;
-      if (inFlightRef.current.has(lockKey)) return;
-      if (!sendMessageRpc) {
-        toast.error(t("inbox.adoptFailed"));
-        return;
-      }
-      setLock(lockKey, true);
-      try {
-        const res = await sendMessageRpc({
-          workspaceId: entry.item.targetWorkspaceId || entry.item.workspaceId,
-          agentId: entry.item.agentId,
-          message: t("inbox.adoptMessage", { recommendation: clean }),
-        });
-        if (res?.ok) {
-          toast.show(t("inbox.adopted"), { variant: "success" });
-        } else {
-          toast.error(res?.error || t("inbox.adoptFailed"));
-        }
-      } catch {
-        toast.error(t("inbox.adoptFailed"));
-      } finally {
-        setLock(lockKey, false);
-      }
-    },
-  );
-
-  const handleAcceptDeliverable = useStableCallback(async (entry: GlobalInboxEntry) => {
-    if (entry.item.isPeerWorkerGroup) return;
-    const lockKey = `${entry.hostId}:${entry.item.itemId}`;
-    if (inFlightRef.current.has(lockKey)) return;
-    if (!acceptDeliverableRpc) {
-      toast.error(t("inbox.acceptFailed"));
-      return;
-    }
-    setLock(lockKey, true);
-    try {
-      const res = await acceptDeliverableRpc({
-        workspaceId: entry.item.workspaceId,
-        agentId: entry.item.agentId,
-        ...(entry.item.matterId ? { matterId: entry.item.matterId } : {}),
-        decision: "accepted",
-        completeMatter: true,
-        ...(entry.item.resolutionToken ? { expectedResolutionToken: entry.item.resolutionToken } : {}),
-      });
-      if (res && typeof res === "object" && "issue" in res && res.issue === "stale") {
-        toast.show(t("inbox.acceptStale"), { variant: "info" });
-      } else if (res && typeof res === "object" && "issue" in res && res.issue) {
-        toast.error((typeof res.error === "string" && res.error) || t("inbox.acceptFailed"));
-      } else if (res && typeof res === "object") {
-        toast.show(t("inbox.accepted"), { variant: "success" });
-      } else {
-        toast.error(t("inbox.acceptFailed"));
-      }
-    } catch {
-      toast.error(t("inbox.acceptFailed"));
-    } finally {
-      setLock(lockKey, false);
-    }
-  });
-
-  if (entries.length === 0) return null;
-
-  const dark = isDarkTheme(theme);
-  const hasWarning = entries.some(
-    (entry) => entry.item.kind === "approval" || entry.item.kind === "decision",
-  );
-  const hasError = entries.some((entry) => entry.item.kind === "error");
-  const accentColor = hasWarning
-    ? theme.colors.statusWarning
-    : hasError
-      ? theme.colors.statusDanger
-      : theme.colors.statusSuccess;
-  const headerIcon = hasWarning
-    ? companionIcons.alert
-    : hasError
-      ? companionIcons.xCircle
-      : companionIcons.checkCircle;
-  const cardBg = withAlpha(
-    accentColor,
-    dark ? 0.1 : hasWarning || !hasError ? 0.06 : 0.05,
-    hasWarning
-      ? dark
-        ? "rgba(245, 158, 11, 0.10)"
-        : "rgba(245, 158, 11, 0.06)"
-      : hasError
-        ? dark
-          ? "rgba(239, 68, 68, 0.10)"
-          : "rgba(220, 38, 38, 0.05)"
-        : dark
-          ? "rgba(34, 197, 94, 0.10)"
-          : "rgba(22, 163, 74, 0.06)",
-  );
-  const cardBorder = withAlpha(
-    accentColor,
-    dark ? 0.3 : hasWarning ? 0.25 : hasError ? 0.22 : 0.24,
-    hasWarning
-      ? dark
-        ? "rgba(245, 158, 11, 0.30)"
-        : "rgba(217, 119, 6, 0.25)"
-      : hasError
-        ? dark
-          ? "rgba(239, 68, 68, 0.30)"
-          : "rgba(220, 38, 38, 0.22)"
-        : dark
-          ? "rgba(34, 197, 94, 0.30)"
-          : "rgba(22, 163, 74, 0.24)",
-  );
-  const visibleEntries = showAll ? entries : entries.slice(0, INBOX_DEFAULT_VISIBLE_COUNT);
-  const hasOverflow = entries.length > INBOX_DEFAULT_VISIBLE_COUNT;
-  const canAccept = Boolean(acceptDeliverableRpc);
-
-  return (
-    <View
-      style={[
-        styles.inboxCard,
-        {
-          backgroundColor: cardBg,
-          borderColor: cardBorder,
-        },
-      ]}
-      testID="status-sidebar-global-inbox"
-    >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ expanded: !collapsed }}
-        hitSlop={COMPACT_HIT_SLOP}
-        onPress={() => setCollapsed((prev) => !prev)}
-        style={styles.inboxHeader}
-        testID="global-inbox-toggle"
-      >
-        <View style={styles.inboxHeaderLeft}>
-          <Icon icon={headerIcon} size={12} color={accentColor} />
-          <Text numberOfLines={1} style={[styles.inboxHeaderTitle, { color: accentColor }]}>
-            {t("inbox.title", { count: entries.length })}
-          </Text>
-        </View>
-        <Icon
-          icon={collapsed ? companionIcons.chevronRight : companionIcons.chevronDown}
-          size={13}
-          color={theme.colors.foregroundMuted}
-        />
-      </Pressable>
-
-      {!collapsed ? (
-        <View style={styles.inboxList}>
-          {visibleEntries.map((entry) => {
-            const lockKey = `${entry.hostId}:${entry.item.itemId}`;
-            return (
-              <GlobalInboxRow
-                key={lockKey}
-                entry={entry}
-                titleMode={titleMode}
-                theme={theme}
-                compact={compact}
-                pending={Boolean(pendingKeys[lockKey])}
-                canAccept={canAccept}
-                onOpenAgent={onOpenAgent}
-                onRespondPermission={handleRespondPermission}
-                onAdoptRecommendation={handleAdoptRecommendation}
-                onAcceptDeliverable={handleAcceptDeliverable}
-              />
-            );
-          })}
-          {hasOverflow ? (
-            <Pressable
-              accessibilityRole="button"
-              hitSlop={COMPACT_HIT_SLOP}
-              onPress={() => setShowAll((prev) => !prev)}
-              style={styles.inboxShowAllBtn}
-              testID="global-inbox-expand-all"
-            >
-              <Text style={[styles.inboxShowAllText, { color: accentColor }]}>
-                {showAll ? t("inbox.showLess") : t("inbox.showAll", { count: entries.length })}
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
-    </View>
-  );
-});
 
 const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
   reference,
@@ -1537,25 +811,6 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
     const openWorkspace = useStableCallback((ref: WorkspaceRef) => {
       view.navigation?.openWorkspace(ref);
     });
-    const openInboxAgent = useStableCallback((entry: GlobalInboxEntry) => {
-      const agentRef: AgentRef = {
-        kind: "agent",
-        hostId: entry.hostId,
-        id: entry.item.agentId,
-        key: `${entry.hostId}:${entry.item.agentId}`,
-      };
-      if (typeof view.navigation?.openAgent === "function") {
-        view.navigation.openAgent(agentRef);
-      } else {
-        const targetWorkspaceId = entry.item.targetWorkspaceId || entry.item.workspaceId;
-        view.navigation?.openWorkspace({
-          kind: "workspace",
-          hostId: entry.hostId,
-          id: targetWorkspaceId,
-          key: `${entry.hostId}:${targetWorkspaceId}`,
-        });
-      }
-    });
     const openProject = useStableCallback((projectRef: ProjectRef) => {
       view.navigation?.openProject(projectRef);
     });
@@ -1629,15 +884,29 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
           .filter(Boolean),
       [hosts],
     );
+    const knownSurfaceHostId =
+      typeof useKnownSurfaceHostId === "function" ? useKnownSurfaceHostId() : null;
+    const activeWorkspaceHostId = view.active.workspace?.hostId ?? null;
+    const currentInboxHostId = useMemo(
+      () =>
+        (knownSurfaceHostId && onlineHostIds.includes(knownSurfaceHostId)
+          ? knownSurfaceHostId
+          : null) ??
+        (activeWorkspaceHostId && onlineHostIds.includes(activeWorkspaceHostId)
+          ? activeWorkspaceHostId
+          : null) ??
+        onlineHostIds[0] ??
+        null,
+      [activeWorkspaceHostId, knownSurfaceHostId, onlineHostIds],
+    );
     const activeInboxHostIds = useMemo(
-      () => (matterBoardEnabled ? onlineHostIds : []),
-      [matterBoardEnabled, onlineHostIds],
+      () => (matterBoardEnabled && currentInboxHostId ? [currentInboxHostId] : []),
+      [currentInboxHostId, matterBoardEnabled],
     );
     const multiHostInbox =
       typeof useMultiHostGlobalInbox === "function"
-        ? useMultiHostGlobalInbox(activeInboxHostIds)
-        : { entries: [] as readonly GlobalInboxEntry[], signalVersion: 0 };
-    const globalInboxEntries = matterBoardEnabled ? multiHostInbox.entries : [];
+        ? useMultiHostGlobalInbox(activeInboxHostIds, { preferredHostId: currentInboxHostId })
+        : { entries: [], signalVersion: 0 };
 
     const allProjects = useProjects();
     const projectRefLookup = useMemo(
@@ -1871,11 +1140,9 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
         {prefs.companionStatus && view.active.workspace ? (
           <ActiveExplorerReadMarker workspace={view.active.workspace} />
         ) : null}
-        {matterBoardEnabled && typeof GlobalInboxDriver === "function"
-          ? onlineHostIds.map((hostId) => (
-              <GlobalInboxDriver key={`global-inbox:${hostId}`} hostId={hostId} />
-            ))
-          : null}
+        {matterBoardEnabled && currentInboxHostId && GlobalInboxDriver ? (
+          <GlobalInboxDriver key={`global-inbox:${currentInboxHostId}`} hostId={currentInboxHostId} />
+        ) : null}
         {statusWatchedRefs.map((ref) => (
           <StatusGroupBoardSignalWatcher
             key={`sig:${ref.key}`}
@@ -1926,15 +1193,6 @@ export function createStatusFlowSidebarView(onSwitchDefault: () => void | Promis
           style={styles.grow}
           contentContainerStyle={layout.compact ? styles.listCompact : styles.list}
         >
-          {matterBoardEnabled && globalInboxEntries.length > 0 ? (
-            <GlobalActionInbox
-              entries={globalInboxEntries}
-              titleMode={prefs.titleMode}
-              theme={theme}
-              compact={layout.compact}
-              onOpenAgent={openInboxAgent}
-            />
-          ) : null}
           {isEmpty ? (
             <View style={styles.emptyState}>
               <Icon icon={companionIcons.folder} size={20} color={theme.colors.foregroundMuted} />
@@ -2650,118 +1908,6 @@ const styles = StyleSheet.create({
   topBarActions: { flexDirection: "row", alignItems: "center", gap: 4 },
   list: { paddingHorizontal: 6, paddingVertical: 5, gap: 5 },
   listCompact: { paddingHorizontal: 8, paddingVertical: 4, gap: 4 },
-  inboxCard: {
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 9,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-    gap: 5,
-  },
-  inboxHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 6,
-    minHeight: 20,
-  },
-  inboxHeaderLeft: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-  },
-  inboxHeaderTitle: {
-    flexShrink: 1,
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  inboxList: {
-    gap: 5,
-  },
-  inboxRow: {
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 7,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-    gap: 3,
-  },
-  inboxRowHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-  },
-  inboxRowTitle: {
-    flex: 1,
-    minWidth: 0,
-    fontSize: 12,
-    fontWeight: "500",
-    lineHeight: 16,
-  },
-  inboxKindBadge: {
-    flexShrink: 0,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 4,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-  },
-  inboxKindBadgeText: {
-    fontSize: 10,
-    fontWeight: "600",
-    lineHeight: 13,
-  },
-  inboxRowSummary: {
-    fontSize: 11.5,
-    lineHeight: 15.5,
-  },
-  inboxRowEvidence: {
-    fontSize: 11,
-    lineHeight: 14.5,
-    fontWeight: "500",
-  },
-  inboxRowRecommendation: {
-    fontSize: 11,
-    lineHeight: 15,
-    fontWeight: "500",
-  },
-  inboxActionsRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 6,
-    paddingTop: 2,
-  },
-  inboxBtn: {
-    minHeight: 24,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 5,
-    borderWidth: StyleSheet.hairlineWidth,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  inboxBtnCompact: {
-    minHeight: 28,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 6,
-    borderWidth: StyleSheet.hairlineWidth,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  inboxBtnText: {
-    fontSize: 11.5,
-    fontWeight: "600",
-  },
-  inboxShowAllBtn: {
-    alignSelf: "flex-start",
-    paddingHorizontal: 4,
-    paddingVertical: 2,
-  },
-  inboxShowAllText: {
-    fontSize: 11.5,
-    fontWeight: "600",
-  },
   groupBlock: { gap: 3 },
   sectionTitleRow: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 4, paddingTop: 2 },
   projectHeader: {

@@ -1,4 +1,13 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  Component,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import {
   boardGlobalInboxRpc,
@@ -75,11 +84,44 @@ interface GlobalInboxBucket {
 }
 
 const buckets = new Map<string, GlobalInboxBucket>();
+let knownSurfaceHostId: string | null = null;
+const surfaceHostListeners = new Set<() => void>();
 
 function normalizeHostId(hostId: string | null | undefined): string {
   if (typeof hostId !== "string") return "";
   const trimmed = hostId.trim();
   return trimmed.length > 0 ? trimmed : "";
+}
+
+export function recordSurfaceHostId(hostId: string | null | undefined): void {
+  const normalized = normalizeHostId(hostId);
+  if (!normalized || knownSurfaceHostId === normalized) return;
+  knownSurfaceHostId = normalized;
+  for (const listener of [...surfaceHostListeners]) listener();
+}
+
+export function getKnownSurfaceHostId(): string | null {
+  return knownSurfaceHostId;
+}
+
+export function useKnownSurfaceHostId(): string | null {
+  const [, setVersion] = useState(0);
+  const current = knownSurfaceHostId;
+  const renderedRef = useRef<string | null>(current);
+  renderedRef.current = current;
+
+  useEffect(() => {
+    const bump = () => setVersion((v) => v + 1);
+    surfaceHostListeners.add(bump);
+    if (knownSurfaceHostId !== renderedRef.current) {
+      bump();
+    }
+    return () => {
+      surfaceHostListeners.delete(bump);
+    };
+  }, []);
+
+  return current;
 }
 
 function isSameGlobalWorkspaceSignal(
@@ -281,6 +323,27 @@ function canUseGlobalInboxContracts(): boolean {
   );
 }
 
+const GlobalInboxRpcErrorBoundary: ComponentType<{ children: ReactNode }> | null =
+  typeof Component === "function"
+    ? class GlobalInboxRpcBoundary extends Component<
+        { children: ReactNode },
+        { hasError: boolean }
+      > {
+        override state = { hasError: false };
+
+        static getDerivedStateFromError(): { hasError: boolean } {
+          return { hasError: true };
+        }
+
+        override componentDidCatch(): void {
+        }
+
+        override render(): ReactNode {
+          return this.state.hasError ? null : this.props.children;
+        }
+      }
+    : null;
+
 function GlobalInboxSubscriptionRunner({
   hostId,
   bucket,
@@ -290,36 +353,18 @@ function GlobalInboxSubscriptionRunner({
 }) {
   const input = useMemo(() => ({}), []);
   const retryToken = bucket.retryToken;
-
-  let getGlobalInbox: ((input?: Record<string, never>) => Promise<GlobalInboxSnapshot>) | null = null;
-  let rpcAvailable = true;
-  try {
-    getGlobalInbox = useRpc(boardGlobalInboxRpc) as (
-      input?: Record<string, never>,
-    ) => Promise<GlobalInboxSnapshot>;
-  } catch {
-    rpcAvailable = false;
-  }
-
-  let subState: { status: "connecting" | "live" | "closed" | "error"; error?: Error } = {
-    status: "closed",
-  };
-  if (rpcAvailable) {
-    try {
-      subState = useSubscription(boardGlobalInboxSubscribeContract, input, (data) => {
-        if (buckets.get(hostId) === bucket && bucket.retryToken === retryToken) {
-          bucket.pushGeneration += 1;
-          clearBootstrapTimer(bucket);
-          publishSnapshotIfCurrent(hostId, bucket, data);
-        }
-      });
-    } catch {
-      rpcAvailable = false;
+  const getGlobalInbox = useRpc(boardGlobalInboxRpc) as (
+    input?: Record<string, never>,
+  ) => Promise<GlobalInboxSnapshot>;
+  const subState = useSubscription(boardGlobalInboxSubscribeContract, input, (data) => {
+    if (buckets.get(hostId) === bucket && bucket.retryToken === retryToken) {
+      bucket.pushGeneration += 1;
+      clearBootstrapTimer(bucket);
+      publishSnapshotIfCurrent(hostId, bucket, data);
     }
-  }
+  });
 
   useEffect(() => {
-    if (!rpcAvailable) return;
     if (subState.status === "closed" || subState.status === "error") {
       disconnectBucket(bucket);
       return;
@@ -339,10 +384,10 @@ function GlobalInboxSubscriptionRunner({
       }
     }, SYNC_TIMEOUT_MS);
     return () => clearTimeout(timeout);
-  }, [bucket, hostId, retryToken, rpcAvailable, subState.status]);
+  }, [bucket, hostId, retryToken, subState.status]);
 
   useEffect(() => {
-    if (!rpcAvailable || !getGlobalInbox) return;
+    if (!getGlobalInbox) return;
     if (bucket.snapshot) return;
     let cancelled = false;
     const generation = bucket.pushGeneration;
@@ -386,7 +431,7 @@ function GlobalInboxSubscriptionRunner({
       clearTimeout(timeout);
       clearBootstrapTimer(bucket);
     };
-  }, [bucket, getGlobalInbox, hostId, input, retryToken, rpcAvailable, subState.status]);
+  }, [bucket, getGlobalInbox, hostId, input, retryToken, subState.status]);
 
   return null;
 }
@@ -432,12 +477,18 @@ export function GlobalInboxDriver({ hostId }: { hostId: string }) {
   const bucket = buckets.get(normalizedHostId);
   if (!bucket || bucket.driverIds[0] !== instanceId) return null;
 
-  return (
+  const runnerKey = `${normalizedHostId}:${bucket.retryToken}`;
+  const runner = (
     <GlobalInboxSubscriptionRunner
-      key={`${normalizedHostId}:${bucket.retryToken}`}
+      key={runnerKey}
       hostId={normalizedHostId}
       bucket={bucket}
     />
+  );
+  return GlobalInboxRpcErrorBoundary ? (
+    <GlobalInboxRpcErrorBoundary key={runnerKey}>{runner}</GlobalInboxRpcErrorBoundary>
+  ) : (
+    runner
   );
 }
 
@@ -542,13 +593,71 @@ export function compareGlobalInboxEntries(a: GlobalInboxEntry, b: GlobalInboxEnt
   return a.item.itemId.localeCompare(b.item.itemId);
 }
 
+export interface MultiHostGlobalInboxOptions {
+  readonly preferredHostId?: string | null;
+  readonly isWorkspaceKnown?: (hostId: string, workspaceId: string) => boolean;
+}
+
+function compareDuplicateGlobalInboxEntries(
+  candidate: GlobalInboxEntry,
+  existing: GlobalInboxEntry,
+  preferredHostId: string,
+  isWorkspaceKnown?: (hostId: string, workspaceId: string) => boolean,
+): number {
+  if (preferredHostId) {
+    const candidatePreferred = candidate.hostId === preferredHostId ? 1 : 0;
+    const existingPreferred = existing.hostId === preferredHostId ? 1 : 0;
+    if (candidatePreferred !== existingPreferred) {
+      return existingPreferred - candidatePreferred;
+    }
+  }
+  if (typeof isWorkspaceKnown === "function") {
+    const candidateKnown =
+      isWorkspaceKnown(candidate.hostId, candidate.item.workspaceId) ||
+      (Boolean(candidate.item.targetWorkspaceId) &&
+        isWorkspaceKnown(candidate.hostId, candidate.item.targetWorkspaceId))
+        ? 1
+        : 0;
+    const existingKnown =
+      isWorkspaceKnown(existing.hostId, existing.item.workspaceId) ||
+      (Boolean(existing.item.targetWorkspaceId) &&
+        isWorkspaceKnown(existing.hostId, existing.item.targetWorkspaceId))
+        ? 1
+        : 0;
+    if (candidateKnown !== existingKnown) {
+      return existingKnown - candidateKnown;
+    }
+  }
+  const candidateNative = candidate.item.workspaceId === candidate.item.targetWorkspaceId ? 1 : 0;
+  const existingNative = existing.item.workspaceId === existing.item.targetWorkspaceId ? 1 : 0;
+  if (candidateNative !== existingNative) {
+    return existingNative - candidateNative;
+  }
+  const candidateTs = Date.parse(candidate.item.updatedAt);
+  const existingTs = Date.parse(existing.item.updatedAt);
+  const candidateValid = Number.isFinite(candidateTs);
+  const existingValid = Number.isFinite(existingTs);
+  if (candidateValid && existingValid && candidateTs !== existingTs) {
+    return existingTs - candidateTs;
+  }
+  if (candidateValid !== existingValid) {
+    return candidateValid ? -1 : 1;
+  }
+  return candidate.hostId.localeCompare(existing.hostId);
+}
+
 /**
- * Multi-host reactive reader for the sidebar top Action Inbox & status-grouping invalidation.
+ * Reactive reader for Global Inbox & status-grouping invalidation with itemId-level dedup.
  */
-export function useMultiHostGlobalInbox(hostIds: readonly string[]): {
+export function useMultiHostGlobalInbox(
+  hostIds: readonly string[],
+  options?: MultiHostGlobalInboxOptions,
+): {
   readonly entries: readonly GlobalInboxEntry[];
   readonly signalVersion: number;
 } {
+  const preferredHostId = normalizeHostId(options?.preferredHostId);
+  const isWorkspaceKnown = options?.isWorkspaceKnown;
   const normalizedKey = useMemo(() => {
     const unique = Array.from(new Set(hostIds.map(normalizeHostId).filter(Boolean))).sort();
     return JSON.stringify(unique);
@@ -586,8 +695,7 @@ export function useMultiHostGlobalInbox(hostIds: readonly string[]): {
       snapshotStampRef.current = "";
       return { entries: [], signalVersion: 0 };
     }
-    const entries: GlobalInboxEntry[] = [];
-    const seen = new Set<string>();
+    const dedupedByItemId = new Map<string, GlobalInboxEntry>();
     let signalVersion = 0;
     const stampParts: string[] = [];
     for (const id of ids) {
@@ -599,16 +707,21 @@ export function useMultiHostGlobalInbox(hostIds: readonly string[]): {
       stampParts.push(`${id}:${bucket.signalVersion}:${bucket.snapshot?.revision ?? -1}:${bucket.connected ? 1 : 0}`);
       signalVersion += bucket.signalVersion;
       for (const item of bucket.state.items) {
-        const dedupeKey = `${id}:${item.itemId}`;
-        if (seen.has(dedupeKey)) continue;
-        seen.add(dedupeKey);
-        entries.push({ hostId: id, item });
+        const candidate: GlobalInboxEntry = { hostId: id, item };
+        const existing = dedupedByItemId.get(item.itemId);
+        if (
+          !existing ||
+          compareDuplicateGlobalInboxEntries(candidate, existing, preferredHostId, isWorkspaceKnown) < 0
+        ) {
+          dedupedByItemId.set(item.itemId, candidate);
+        }
       }
     }
     snapshotStampRef.current = stampParts.join("|");
+    const entries = Array.from(dedupedByItemId.values());
     entries.sort(compareGlobalInboxEntries);
     return { entries, signalVersion };
-  }, [normalizedKey, version]);
+  }, [isWorkspaceKnown, normalizedKey, preferredHostId, version]);
 }
 
 export function summarizeGlobalWorkspaceSignal(
@@ -653,4 +766,6 @@ export function resetGlobalInboxStoreForTests(): void {
     clearBootstrapTimer(bucket);
   }
   buckets.clear();
+  knownSurfaceHostId = null;
+  surfaceHostListeners.clear();
 }

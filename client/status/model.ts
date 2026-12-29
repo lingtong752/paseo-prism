@@ -23,11 +23,14 @@ export function classifyAgentLiveStatus(
   isLocallyUnread = false,
 ): LiveStatusKey {
   if (agent.attentionReason === "permission") return "permission";
-  if (agent.status === "error" || (agent.requiresAttention && agent.attentionReason === "error")) {
+  if (agent.status === "error") {
     return "error";
   }
   if (agent.status === "initializing" || agent.status === "running" || agent.backgroundWork.count > 0) {
     return "running";
+  }
+  if (agent.requiresAttention && agent.attentionReason === "error") {
+    return "error";
   }
   if (isLocallyUnread || (agent.requiresAttention && agent.attentionReason === "finished")) {
     return "unread";

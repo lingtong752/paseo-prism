@@ -12,19 +12,24 @@ import { batchDurationMs } from "../../shared/matter-timing.ts";
 import { completionDigest } from "../../shared/matter-summary.ts";
 import {
   subagentResultKind, subagentResultVersion, type SubagentBatchEntry, type MatterGeneratedMessage,
-  type TurnOutcome,
+  type MatterReportStatus, type TurnOutcome,
 } from "../../shared/matter-contracts.ts";
-import { MATTER_ID_LABEL, type DeliverableEvidence } from "../../shared/matter-domain.ts";
+import {
+  MATTER_ID_LABEL,
+  mergeTimedDeliverableEvidence,
+  type DeliverableEvidence,
+  type TimedDeliverableEvidenceInput,
+} from "../../shared/matter-domain.ts";
 import { extractCompletionConclusion } from "./activity-probe.ts";
 import {
   extractDeliverableEvidence,
-  mergeDeliverableEvidence,
   type TimelineEntryLike,
 } from "./deliverable-evidence.ts";
 import {
   extractParentId,
   fetchHostAgents,
   hasActiveSiblingSubagents,
+  isAgentRunning,
   isCompanionHelperAgent,
   shouldSuppressCompletionCard,
 } from "./board-engine.ts";
@@ -42,6 +47,13 @@ const DEFAULT_EVIDENCE_BUDGET_MS = 3000;
 const DEFAULT_MAX_RETRIES = 5;
 const DEFAULT_RETRY_BACKOFF_MS = 1000;
 const MAX_RETRY_BACKOFF_MS = 60_000;
+const DEFAULT_MULTIWAVE_GRACE_MS = 15_000;
+const EXPLICIT_CLOSE_STATUSES: ReadonlySet<MatterReportStatus> = new Set([
+  "review",
+  "done",
+  "waiting_user",
+  "blocked",
+]);
 
 export interface BatchSettledEvent {
   readonly batchId: string;
@@ -76,6 +88,8 @@ export interface CompletionBatchesOptions {
   readonly evidenceLookbackMs?: number;
   readonly maxRetries?: number;
   readonly retryBackoffMs?: number;
+  readonly multiwaveGraceMs?: number;
+  readonly onDeferredFlushDue?: (parentAgentId: string, batchId: string) => void;
   readonly onBatchSettled?: (event: BatchSettledEvent) => void | Promise<void>;
 }
 
@@ -88,6 +102,10 @@ export interface PersistedPendingBatch {
   readonly revision: number;
   readonly accepting: boolean;
   readonly sealed: boolean;
+  readonly waveIndex?: number;
+  readonly entryWaves?: Readonly<Record<string, string>>;
+  readonly deferredIdleSinceMs?: number;
+  readonly parentSettledAfterEntries?: boolean;
   readonly retryCount?: number;
   readonly nextRetryAt?: number;
   readonly active: ReadonlyArray<readonly [string, string]>;
@@ -113,13 +131,18 @@ interface Batch {
   startedAt: number;
   updated: number;
   revision: number;
+  waveIndex: number;
   active: Map<string, string>;
   preparing: Set<string>;
   terminated: Set<string>;
   accepting: boolean;
   entries: Map<string, SubagentBatchEntry>;
+  entryWaves: Map<string, string>;
   resultIds: Map<string, string>;
   sealed: boolean;
+  deferredIdleSinceMs?: number;
+  parentSettledAfterEntries: boolean;
+  explicitlyClosed: boolean;
   retryCount: number;
   nextRetryAt: number;
   recovered?: boolean;
@@ -298,6 +321,25 @@ function parsePersistedBatch(raw: unknown, forceSealed: boolean): PersistedPendi
       if (typeof value === "string" && value.trim()) resultIds[key] = value;
     }
   }
+  const entryWaves: Record<string, string> = {};
+  if (isObjectRecord(raw.entryWaves)) {
+    for (const [key, value] of Object.entries(raw.entryWaves)) {
+      if (typeof value === "string" && value.trim()) entryWaves[key] = value.trim();
+    }
+  }
+  const waveIndex =
+    typeof raw.waveIndex === "number" && Number.isFinite(raw.waveIndex) && raw.waveIndex >= 1
+      ? Math.floor(raw.waveIndex)
+      : undefined;
+  const deferredIdleSinceMs =
+    !forceSealed &&
+    typeof raw.deferredIdleSinceMs === "number" &&
+    Number.isFinite(raw.deferredIdleSinceMs) &&
+    raw.deferredIdleSinceMs > 0
+      ? raw.deferredIdleSinceMs
+      : undefined;
+  const parentSettledAfterEntries =
+    !forceSealed && raw.parentSettledAfterEntries === true ? true : undefined;
   const parsedMatterId =
     typeof raw.matterId === "string" && raw.matterId.trim()
       ? raw.matterId.trim()
@@ -314,6 +356,10 @@ function parsePersistedBatch(raw: unknown, forceSealed: boolean): PersistedPendi
     revision: typeof raw.revision === "number" && Number.isFinite(raw.revision) ? raw.revision : 0,
     accepting: forceSealed ? false : raw.accepting === true,
     sealed: forceSealed || raw.sealed === true,
+    ...(waveIndex !== undefined && waveIndex > 1 ? { waveIndex } : {}),
+    ...(Object.keys(entryWaves).length > 0 ? { entryWaves } : {}),
+    ...(deferredIdleSinceMs !== undefined ? { deferredIdleSinceMs } : {}),
+    ...(parentSettledAfterEntries ? { parentSettledAfterEntries } : {}),
     ...(typeof raw.retryCount === "number" && Number.isFinite(raw.retryCount) && raw.retryCount >= 0
       ? { retryCount: Math.floor(raw.retryCount) }
       : {}),
@@ -349,6 +395,8 @@ export class CompletionBatches {
   private readonly evidenceBudgetMs: number;
   private readonly maxRetries: number;
   private readonly retryBackoffMs: number;
+  private readonly multiwaveGraceMs: number;
+  private readonly onDeferredFlushDue?: (parentAgentId: string, batchId: string) => void;
   private readonly onBatchSettled?: (event: BatchSettledEvent) => void | Promise<void>;
   private readonly persistToDisk: boolean;
   private readonly filePath: string;
@@ -357,6 +405,7 @@ export class CompletionBatches {
   private readonly delivered = new Map<string, number>();
   private readonly deliveredBatchIds = new Map<string, number>();
   private readonly chains = new Map<string, Promise<void>>();
+  private readonly deferredTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private paseo: PaseoApi | null = null;
   private hydrated = false;
   private hydratePromise: Promise<number> | null = null;
@@ -380,6 +429,8 @@ export class CompletionBatches {
     );
     this.maxRetries = Math.max(1, Math.floor(options.maxRetries ?? DEFAULT_MAX_RETRIES));
     this.retryBackoffMs = Math.max(0, options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS);
+    this.multiwaveGraceMs = Math.max(0, options.multiwaveGraceMs ?? DEFAULT_MULTIWAVE_GRACE_MS);
+    this.onDeferredFlushDue = options.onDeferredFlushDue;
     this.onBatchSettled = options.onBatchSettled;
     this.persistToDisk = options.persist ?? (Boolean(options.filePath) || store.isPersistenceEnabled());
     this.filePath = options.filePath ?? pendingCompletionBatchesFilePath();
@@ -409,7 +460,7 @@ export class CompletionBatches {
     this.paseo = paseo;
     let hasReadyPending = false;
     for (const batch of this.batches.values()) {
-      if (!batch.paseo) batch.paseo = paseo;
+      batch.paseo = paseo;
       if (!batch.active.size && batch.entries.size > 0) hasReadyPending = true;
     }
     return hasReadyPending;
@@ -417,6 +468,7 @@ export class CompletionBatches {
 
   private serializeBatch(batch: Batch): PersistedPendingBatch {
     const resultIds = Object.fromEntries(batch.resultIds.entries());
+    const entryWaves = Object.fromEntries(batch.entryWaves.entries());
     return {
       id: batch.id,
       parent: batch.parent,
@@ -426,6 +478,14 @@ export class CompletionBatches {
       revision: batch.revision,
       accepting: batch.accepting,
       sealed: batch.sealed,
+      ...(batch.waveIndex > 1 ? { waveIndex: batch.waveIndex } : {}),
+      ...(Object.keys(entryWaves).length > 0 ? { entryWaves } : {}),
+      ...(!batch.sealed && batch.deferredIdleSinceMs !== undefined
+        ? { deferredIdleSinceMs: batch.deferredIdleSinceMs }
+        : {}),
+      ...(!batch.sealed && batch.parentSettledAfterEntries
+        ? { parentSettledAfterEntries: true }
+        : {}),
       ...(batch.retryCount > 0 ? { retryCount: batch.retryCount } : {}),
       ...(batch.nextRetryAt > 0 ? { nextRetryAt: batch.nextRetryAt } : {}),
       active: [...batch.active.entries()],
@@ -589,6 +649,7 @@ export class CompletionBatches {
         continue;
       }
       const remainingEntries = new Map<string, SubagentBatchEntry>();
+      const remainingEntryWaves = new Map<string, string>();
       const remainingResultIds = new Map<string, string>();
       for (const [key, entry] of candidate.entries) {
         const runtime = this.store.getRuntime(entry.agentId);
@@ -600,6 +661,8 @@ export class CompletionBatches {
           continue;
         }
         remainingEntries.set(key, entry);
+        const savedWaveKey = candidate.entryWaves?.[key];
+        if (savedWaveKey) remainingEntryWaves.set(key, savedWaveKey);
         const savedResultId = candidate.resultIds?.[key];
         if (savedResultId) remainingResultIds.set(key, savedResultId);
       }
@@ -616,13 +679,20 @@ export class CompletionBatches {
         startedAt: candidate.startedAt ?? candidate.updated,
         updated: candidate.updated,
         revision: candidate.revision,
+        waveIndex: candidate.waveIndex ?? 1,
         active: new Map(candidate.active),
         preparing: new Set(),
         terminated: new Set(candidate.terminated),
         accepting: candidate.accepting,
         entries: remainingEntries,
+        entryWaves: remainingEntryWaves,
         resultIds: remainingResultIds,
         sealed: candidate.sealed,
+        ...(candidate.deferredIdleSinceMs !== undefined
+          ? { deferredIdleSinceMs: candidate.deferredIdleSinceMs }
+          : {}),
+        parentSettledAfterEntries: candidate.parentSettledAfterEntries === true,
+        explicitlyClosed: false,
         retryCount: candidate.retryCount ?? 0,
         nextRetryAt: 0,
         recovered: true,
@@ -643,6 +713,10 @@ export class CompletionBatches {
       return;
     }
     this.disposed = true;
+    for (const timer of this.deferredTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.deferredTimers.clear();
     if (!this.persistToDisk || !this.writer) return;
     const hasData =
       this.dirty ||
@@ -663,6 +737,166 @@ export class CompletionBatches {
     const meta = this.store.getAgentSessionMeta(parentAgentId);
     const role = (meta?.role ?? meta?.labels?.["matter.role"])?.trim().toLowerCase();
     return role === "lead";
+  }
+
+  private clearDeferredFlushTimer(batchId: string): void {
+    const existing = this.deferredTimers.get(batchId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.deferredTimers.delete(batchId);
+    }
+  }
+
+  private scheduleDeferredFlushTimer(batch: Batch, delayMs: number): void {
+    if (this.disposed) return;
+    this.clearDeferredFlushTimer(batch.id);
+    const waitMs = Math.max(1, Math.ceil(delayMs));
+    const timer = setTimeout(() => {
+      this.deferredTimers.delete(batch.id);
+      if (this.disposed) return;
+      const current = this.batches.get(batch.id);
+      if (!current || current.sealed || current.active.size > 0 || current.entries.size === 0) {
+        return;
+      }
+      this.onDeferredFlushDue?.(current.parent, current.id);
+      void this.enqueue(current.parent, { respectBackoff: true }).catch((error) => {
+        console.error("[matter-board] deferred multiwave flush failed", current.id, error);
+      });
+    }, waitMs);
+    if (typeof (timer as { unref?: () => void }).unref === "function") {
+      (timer as { unref: () => void }).unref();
+    }
+    this.deferredTimers.set(batch.id, timer);
+  }
+
+  private waveBatchIdFor(batch: Batch): string {
+    return batch.waveIndex <= 1 ? batch.id : `${batch.id}:w${batch.waveIndex}`;
+  }
+
+  private parseWaveNum(batch: Batch, waveKey: string): number {
+    if (waveKey === batch.id) return 1;
+    const match = /:w(\d+)$/.exec(waveKey);
+    return match ? Math.max(1, Number(match[1])) : 1;
+  }
+
+  private isExplicitTerminalMatter(
+    matter: ReturnType<MatterBoardStore["getMatter"]>,
+  ): boolean {
+    if (!matter) return false;
+    if (matter.reportedStatus && EXPLICIT_CLOSE_STATUSES.has(matter.reportedStatus)) {
+      return true;
+    }
+    return Boolean(matter.archived || matter.archivedAt || matter.completedAt);
+  }
+
+  private mergeBatchEvidence(
+    batch: Batch,
+    enrichedPairs: ReadonlyArray<{ readonly key: string; readonly entry: SubagentBatchEntry }>,
+  ): DeliverableEvidence {
+    if (enrichedPairs.length === 1) {
+      return enrichedPairs[0].entry.evidence!;
+    }
+    const waveItems = enrichedPairs.map(({ key, entry }) => {
+      const waveKey = batch.entryWaves.get(key) ?? batch.id;
+      return {
+        entry,
+        waveKey,
+        waveNum: this.parseWaveNum(batch, waveKey),
+      };
+    });
+    const distinctWaves = [...new Set(waveItems.map((item) => item.waveNum))].sort(
+      (left, right) => left - right,
+    );
+    if (distinctWaves.length <= 1) {
+      const singleWaveInputs: TimedDeliverableEvidenceInput[] = waveItems.map(({ entry, waveKey }) => ({
+        agentId: entry.agentId,
+        batchId: waveKey,
+        finishedAt: entry.finishedAt,
+        evidence: entry.evidence,
+      }));
+      return mergeTimedDeliverableEvidence(singleWaveInputs);
+    }
+    let prevWaveMaxMs = -Infinity;
+    const effectiveFinishedAtByEntry = new Map<SubagentBatchEntry, string>();
+    for (const waveNum of distinctWaves) {
+      let waveMaxMs = prevWaveMaxMs;
+      for (const item of waveItems) {
+        if (item.waveNum !== waveNum) continue;
+        const parsedMs = Date.parse(item.entry.finishedAt);
+        const baseMs = Number.isFinite(parsedMs) ? parsedMs : this.now();
+        const adjustedMs = baseMs > prevWaveMaxMs ? baseMs : prevWaveMaxMs + 1;
+        effectiveFinishedAtByEntry.set(item.entry, new Date(adjustedMs).toISOString());
+        if (adjustedMs > waveMaxMs) waveMaxMs = adjustedMs;
+      }
+      prevWaveMaxMs = waveMaxMs;
+    }
+    const multiWaveInputs: TimedDeliverableEvidenceInput[] = waveItems.map(({ entry, waveKey }) => ({
+      agentId: entry.agentId,
+      batchId: waveKey,
+      finishedAt: effectiveFinishedAtByEntry.get(entry) ?? entry.finishedAt,
+      evidence: entry.evidence,
+    }));
+    return mergeTimedDeliverableEvidence(multiWaveInputs);
+  }
+
+  async onMatterStatusChanged(
+    matterId: string,
+    status: MatterReportStatus | null | undefined,
+    paseo?: PaseoApi,
+  ): Promise<void> {
+    const trimmedMatterId = typeof matterId === "string" ? matterId.trim() : "";
+    if (!trimmedMatterId || !status || !EXPLICIT_CLOSE_STATUSES.has(status)) return;
+    if (paseo) this.attachPaseo(paseo);
+    await this.ensureHydrated();
+    const parents = new Set<string>();
+    for (const batch of this.batches.values()) {
+      if (batch.sealed || batch.active.size > 0 || batch.entries.size === 0) continue;
+      if (batch.matterId !== trimmedMatterId) continue;
+      batch.explicitlyClosed = true;
+      batch.deferredIdleSinceMs = undefined;
+      this.clearDeferredFlushTimer(batch.id);
+      parents.add(batch.parent);
+    }
+    if (!parents.size) return;
+    await Promise.all(
+      [...parents].map((parent) => this.enqueue(parent, { respectBackoff: true })),
+    );
+  }
+
+  async onParentTurnAfter(parentAgentId: string, paseo?: PaseoApi): Promise<void> {
+    const trimmedParentId = typeof parentAgentId === "string" ? parentAgentId.trim() : "";
+    if (!trimmedParentId) return;
+    if (paseo) this.attachPaseo(paseo);
+    await this.ensureHydrated();
+    if (this.isParentLead(trimmedParentId)) return;
+    let matched = false;
+    let shouldEnqueue = false;
+    for (const batch of this.batches.values()) {
+      const readyWithEntries = batch.active.size === 0 && batch.entries.size > 0;
+      const allActivePreparing =
+        batch.active.size > 0 &&
+        [...batch.active.values()].every((entryKey) => batch.preparing.has(entryKey));
+      if (
+        batch.parent !== trimmedParentId ||
+        batch.sealed ||
+        !batch.matterId ||
+        (!readyWithEntries && !allActivePreparing)
+      ) {
+        continue;
+      }
+      batch.parentSettledAfterEntries = true;
+      batch.deferredIdleSinceMs = undefined;
+      this.clearDeferredFlushTimer(batch.id);
+      matched = true;
+      if (readyWithEntries) {
+        shouldEnqueue = true;
+      }
+    }
+    if (!matched) return;
+    this.schedulePersist();
+    if (shouldEnqueue) {
+      await this.enqueue(trimmedParentId, { respectBackoff: true });
+    }
   }
 
   private shouldWriteStandaloneAutoSummary(agent: PluginHookAgent): boolean {
@@ -773,7 +1007,7 @@ export class CompletionBatches {
       batchId: batch.id,
       matterId,
       parentAgentId: batch.parent,
-      waveIndex: 1,
+      waveIndex: batch.waveIndex,
       agentIds: memberIds,
       status,
       startedAt: startedCandidates[0] ?? null,
@@ -800,8 +1034,10 @@ export class CompletionBatches {
     }
     const batch: Batch = {
       id: randomUUID(), parent, matterId, paseo, startedAt: this.now(), updated: this.now(), revision: 0,
+      waveIndex: 1,
       active: new Map(), preparing: new Set(), terminated: new Set(),
-      accepting: true, entries: new Map(), resultIds: new Map(), sealed: false,
+      accepting: true, entries: new Map(), entryWaves: new Map(), resultIds: new Map(), sealed: false,
+      parentSettledAfterEntries: false, explicitlyClosed: false,
       retryCount: 0, nextRetryAt: 0,
     };
     this.batches.set(batch.id, batch);
@@ -817,10 +1053,19 @@ export class CompletionBatches {
     if (!agent.parentAgentId || !agent.workspaceId || isCompanionHelperAgent(agent)) return;
     this.paseo = paseo;
     const batch = this.open(agent, paseo);
+    if (batch.active.size === 0 && batch.entries.size > 0) {
+      batch.waveIndex += 1;
+    }
+    batch.deferredIdleSinceMs = undefined;
+    batch.parentSettledAfterEntries = false;
+    batch.explicitlyClosed = false;
+    this.clearDeferredFlushTimer(batch.id);
     batch.terminated.delete(agent.id);
     const runtime = this.store.ensureRuntime(agent.id, agent.workspaceId);
     runtime.batchId = batch.id;
-    batch.active.set(agent.id, this.key(agent));
+    const entryKey = this.key(agent);
+    batch.active.set(agent.id, entryKey);
+    batch.entryWaves.set(entryKey, this.waveBatchIdFor(batch));
     batch.revision++;
     batch.updated = this.now();
     this.persistBatchSnapshot(batch, "running");
@@ -974,8 +1219,18 @@ export class CompletionBatches {
     // Reserve synchronously before reading the timeline. A concurrent sibling cannot
     // seal this batch while an entry is still being prepared.
     const batch = prior ?? this.open(agent, paseo);
+    if (!prior && batch.active.size === 0 && batch.entries.size > 0) {
+      batch.waveIndex += 1;
+    }
+    batch.deferredIdleSinceMs = undefined;
+    batch.parentSettledAfterEntries = false;
+    batch.explicitlyClosed = false;
+    this.clearDeferredFlushTimer(batch.id);
     if (runtime) runtime.batchId = batch.id;
     batch.active.set(agent.id, key);
+    if (!batch.entryWaves.has(key)) {
+      batch.entryWaves.set(key, this.waveBatchIdFor(batch));
+    }
     batch.preparing.add(key);
     batch.revision++;
     batch.updated = this.now();
@@ -1080,8 +1335,12 @@ export class CompletionBatches {
     };
     batch.entries.set(key, entry);
     batch.resultIds.set(key, resultId);
-    this.ensureDeliveryResultRecorded(batch.id, resultId, entry, evidence);
+    const waveBatchId = batch.entryWaves.get(key) ?? batch.id;
+    this.ensureDeliveryResultRecorded(waveBatchId, resultId, entry, evidence);
     batch.active.delete(agent.id);
+    batch.deferredIdleSinceMs = undefined;
+    batch.explicitlyClosed = false;
+    this.clearDeferredFlushTimer(batch.id);
     batch.updated = this.now();
     batch.revision++;
     this.persistBatchSnapshot(batch, "running");
@@ -1159,7 +1418,7 @@ export class CompletionBatches {
           continue;
         }
         try {
-          await this.settle(batch);
+          await this.settle(batch, currentNow);
         } catch (error) {
           console.error("[matter-board] batch pending retry", batch.id, error);
           if (!this.disposed) {
@@ -1259,6 +1518,7 @@ export class CompletionBatches {
 
   private dropExhaustedBatch(batch: Batch, error?: unknown): void {
     console.warn("[matter-board] batch dropped after max retries", batch.id, batch.retryCount, error);
+    this.clearDeferredFlushTimer(batch.id);
     const droppedAt = this.now();
     this.deliveredBatchIds.set(batch.id, droppedAt);
     for (const [key, entry] of batch.entries) {
@@ -1266,7 +1526,8 @@ export class CompletionBatches {
       this.store.recordBatchDelivery(entry.agentId, batch.id);
       const resultId =
         entry.resultId ?? batch.resultIds.get(key) ?? `${batch.id}:${entry.agentId}:${entry.finishedAt}`;
-      this.ensureDeliveryResultRecorded(batch.id, resultId, entry, entry.evidence);
+      const waveBatchId = batch.entryWaves.get(key) ?? batch.id;
+      this.ensureDeliveryResultRecorded(waveBatchId, resultId, entry, entry.evidence);
     }
     for (const agentId of batch.active.keys()) {
       this.store.recordBatchDelivery(agentId, batch.id);
@@ -1276,8 +1537,9 @@ export class CompletionBatches {
     this.pruneDelivered(droppedAt);
   }
 
-  private async settle(batch: Batch): Promise<void> {
+  private async settle(batch: Batch, currentNow = this.now()): Promise<void> {
     if (this.deliveredBatchIds.has(batch.id)) {
+      this.clearDeferredFlushTimer(batch.id);
       this.batches.delete(batch.id);
       this.schedulePersist();
       return;
@@ -1289,7 +1551,7 @@ export class CompletionBatches {
       }
       return;
     }
-    const paseo = batch.paseo ?? this.paseo;
+    const paseo = this.paseo ?? batch.paseo;
     if (!paseo) return;
     batch.paseo = paseo;
 
@@ -1315,6 +1577,54 @@ export class CompletionBatches {
           needsUser: this.store.getMatter(entry.agentId)?.needsUser, workspaceAgents: agents,
         })) return;
       }
+      if (
+        !this.isParentLead(batch.parent) &&
+        Boolean(batch.matterId) &&
+        batch.accepting &&
+        !batch.explicitlyClosed
+      ) {
+        const persistedMatter =
+          this.store.getMatterById(batch.matterId!) ?? this.store.getMatter(batch.matterId!);
+        if (!this.isExplicitTerminalMatter(persistedMatter)) {
+          const parentAgent = agents.find((agent) => agent.id === batch.parent);
+          const parentClosedOrArchived = Boolean(
+            parentAgent && (parentAgent.archivedAt || parentAgent.status === "closed"),
+          );
+          const parentIsRunning = Boolean(
+            parentAgent &&
+              !parentClosedOrArchived &&
+              (isAgentRunning(parentAgent) || parentAgent.activeTurn),
+          );
+          if (parentIsRunning && !batch.parentSettledAfterEntries) {
+            if (batch.deferredIdleSinceMs !== undefined) {
+              batch.deferredIdleSinceMs = undefined;
+              this.schedulePersist();
+            }
+            this.clearDeferredFlushTimer(batch.id);
+            return;
+          }
+          if (
+            !parentIsRunning &&
+            !parentClosedOrArchived &&
+            persistedMatter?.reportedStatus === "working" &&
+            !batch.parentSettledAfterEntries
+          ) {
+            if (batch.deferredIdleSinceMs === undefined) {
+              batch.deferredIdleSinceMs = batch.recovered
+                ? Math.min(currentNow, batch.updated)
+                : currentNow;
+              this.schedulePersist();
+            }
+            const elapsedMs = currentNow - batch.deferredIdleSinceMs;
+            if (elapsedMs < this.multiwaveGraceMs) {
+              this.scheduleDeferredFlushTimer(batch, this.multiwaveGraceMs - elapsedMs);
+              return;
+            }
+          }
+        }
+      }
+      this.clearDeferredFlushTimer(batch.id);
+      batch.deferredIdleSinceMs = undefined;
       batch.sealed = true;
       this.schedulePersist();
     }
@@ -1324,6 +1634,7 @@ export class CompletionBatches {
       : false;
 
     const enrichedEntries: SubagentBatchEntry[] = [];
+    const enrichedPairs: Array<{ readonly key: string; readonly entry: SubagentBatchEntry }> = [];
     for (const [key, entry] of batch.entries) {
       const resultId =
         entry.resultId ?? batch.resultIds.get(key) ?? `${batch.id}:${entry.agentId}:${entry.finishedAt}`;
@@ -1339,30 +1650,36 @@ export class CompletionBatches {
       };
       batch.entries.set(key, enriched);
       enrichedEntries.push(enriched);
+      enrichedPairs.push({ key, entry: enriched });
     }
 
     const last = enrichedEntries.reduce((a, b) =>
       Date.parse(a.finishedAt) > Date.parse(b.finishedAt) ? a : b,
     );
     const topResultId = last.resultId ?? `${batch.id}:${last.agentId}:${last.finishedAt}`;
-    const aggregatedEvidence =
-      enrichedEntries.length === 1
-        ? enrichedEntries[0].evidence!
-        : mergeDeliverableEvidence(
-            enrichedEntries
-              .map((item) => item.evidence)
-              .filter((item): item is DeliverableEvidence => Boolean(item)),
-          );
+    const aggregatedEvidence = this.mergeBatchEvidence(batch, enrichedPairs);
     const batchMatterId =
       batch.matterId ??
       last.matterId ??
       enrichedEntries.find((item) => item.matterId)?.matterId ??
       null;
-    const batchOutcome: "completed" | "failed" = enrichedEntries.some(
-      (entry) => entry.outcome === "failed",
-    )
-      ? "failed"
-      : "completed";
+    const batchOutcome: "completed" | "failed" = (() => {
+      if (batch.waveIndex > 1 && enrichedPairs.length > 0) {
+        let maxWaveNum = 1;
+        const pairWaves = enrichedPairs.map(({ key, entry }) => {
+          const waveKey = batch.entryWaves.get(key) ?? batch.id;
+          const waveNum = this.parseWaveNum(batch, waveKey);
+          if (waveNum > maxWaveNum) maxWaveNum = waveNum;
+          return { entry, waveNum };
+        });
+        return pairWaves.some(
+          ({ entry, waveNum }) => waveNum === maxWaveNum && entry.outcome === "failed",
+        )
+          ? "failed"
+          : "completed";
+      }
+      return enrichedEntries.some((entry) => entry.outcome === "failed") ? "failed" : "completed";
+    })();
     const isPeerWorkerGroup = this.computeIsPeerWorkerGroup(batch, enrichedEntries);
     const cardTitle =
       enrichedEntries.length > 1 ? enrichedEntries.length + " 个子智能体" : last.title;
@@ -1421,9 +1738,11 @@ export class CompletionBatches {
       this.store.recordBatchDelivery(entry.agentId, batch.id);
       const resultId =
         entry.resultId ?? batch.resultIds.get(key) ?? `${batch.id}:${entry.agentId}:${entry.finishedAt}`;
-      this.ensureDeliveryResultRecorded(batch.id, resultId, entry, entry.evidence);
+      const waveBatchId = batch.entryWaves.get(key) ?? batch.id;
+      this.ensureDeliveryResultRecorded(waveBatchId, resultId, entry, entry.evidence);
     }
     this.persistBatchSnapshot(batch, "settled");
+    this.clearDeferredFlushTimer(batch.id);
     this.batches.delete(batch.id);
     this.pruneDelivered(deliveredAt);
     if (!this.disposed) {
@@ -1459,6 +1778,7 @@ export class CompletionBatches {
     let stateChanged = this.pruneDelivered(now);
     for (const batch of [...this.batches.values()]) {
       if (this.deliveredBatchIds.has(batch.id)) {
+        this.clearDeferredFlushTimer(batch.id);
         this.batches.delete(batch.id);
         stateChanged = true;
         continue;
@@ -1476,6 +1796,7 @@ export class CompletionBatches {
           stateChanged = true;
         }
         if (!batch.entries.size) {
+          this.clearDeferredFlushTimer(batch.id);
           this.batches.delete(batch.id);
           stateChanged = true;
           continue;

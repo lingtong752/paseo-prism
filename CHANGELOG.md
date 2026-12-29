@@ -1,5 +1,34 @@
 # Changelog
 
+## v1.3.1 (2026-12-29)
+
+### Highlights · 核心升级
+
+- **Global Action Inbox Relocated to Task Board Top Scope Switcher · 全局待处理迁入右侧任务看板顶栏切换视图**：
+  - Restored the left Aurora Status Sidebar to a pure workspace list with row-level aurora borders and live status micro-badges so inbox cards no longer crowd the first-screen viewport.
+  - Added a compact two-option top scope switcher (**Current workspace / Global inbox** · **当前工作区 / 全局待处理**) to the right-hand Task Board header with a live pending-count badge, one-click approve/adopt/accept controls, clean empty-state guidance, and ghost-free live synchronization with the board.
+  - Added a lightweight **Archive** (**归档**) cleanup action alongside **Accept** (**确认验收**) and **Inspect** (**前往查看**) on ready-to-review (`review`) cards in **Global inbox**, reusing server-side `boardArchiveMatterRpc` to clear stale cross-workspace cards directly without sending extra session messages (restorable anytime from **Archived**).
+- **Tightened L0 2-Layer vs. 3-Layer Orchestration Routing · 收紧 L0 二层/三层分流口径**：
+  - Refined L0 dispatch guidance (`server/matter/tools.ts`, `client/messages.ts`) so single-project parallel subtasks and small/medium single-project changes (including single-round CR) prefer 2-layer direct `role="worker"` dispatch (aggregated via shared `matterId`/`matterTitle` without an empty L1 shell), reserving persistent `role="lead"` L1 leads strictly for multi-project/cross-repo tracks, multi-phase large initiatives, or autonomous multi-round noise-firewall loops.
+  - Clarified `DISPATCH_FALLBACK_GUIDANCE` (`server/matter/tools.ts`) to explicitly forbid falling back to built-in subagents (**禁内置子代理**), requiring `matter_spawn_agent` for all orchestration dispatches (falling back to `create_agent` only when `matter_spawn_agent` itself is unavailable).
+- **2-Layer Multi-Wave Batch Merging, Dispatch-Order Alignment & Evidence Convergence · 2 层直派多波合批、子代理正序统一与交付证据按波次收敛**：2-layer direct-dispatched multi-wave `worker` runs now append continuously inside the bottom live card under the active `matterId`, deferring server-side settlement into a single summary completion card with wave-converged deliverable evidence; Task Board subagent lists (`batchMembers` / `subagents`) now follow the same ascending dispatch-time order (`createdAt` ascending) as the bottom live card so later waves append cleanly at the bottom. · 2 层直派多波次 `worker` 在底部活卡片内按未完结 `matterId` 连续追加，服务端延后合批收口落 1 张汇总完成卡并按波次收敛交付证据；右侧任务看板子代理列表（`batchMembers` / `subagents`）与底部活卡片统一为派发时间正序（早派在上、新波次向下追加）。
+- **Two-Layer Completion Auto-Wakeup · 两层完工自动唤醒机制**：Hardened L0/L1 prompts and `matter_spawn_agent` descriptions/returns to require calling `subscribe_agent` immediately after every dispatch for native completion wakeup, and added a server-side 5-second idle-parent auto-wakeup fallback after batch settlement (coalescing multiple batches settled within the same grace window into one wakeup message) to prevent missed-call stalls with zero duplicate wakeups. · 强化 L0/L1 提示词与 `matter_spawn_agent` 描述及返回值，强约束每次派发后立即调用 `subscribe_agent` 建立原生完工唤醒；同时在服务端新增整批落卡后 5 秒空闲父会话自动唤醒兜底（同一宽限窗内落卡的多批次合并为单条唤醒消息），防止漏调卡住且零重复唤醒。
+- **2-Layer Decision Card Routing to Main Session & Instant Working Transition · 2 层待决策卡路由主会话并即时切回运行中**：2-layer peer-worker decision cards in both the Task Board and Global Inbox now route **Adopt → Main** and follow-up replies to the parent L0 main session with the `matterId` reference; once sent, the server marks the matter adopted and immediately transitions it from `waiting_user` back to `working`, removing the pending decision item from Global Inbox without manual refresh. · 任务看板与全局待处理中的 2 层直派待决策卡现会将**按建议执行 → 主会话**及追问路由至父级 L0 主会话并携带 `matterId` 引用；发送成功后服务端立即标记采纳，将事项由 `waiting_user` 切回 `working` 并实时移出全局待处理列表。
+- **Read-Only Sub-Repository & Unborn-HEAD Diff Fallback Panel · 嵌套子仓与无基线工作区只读 Diff 兜底面板**：Added a read-only **Sub-repo Diff** (`subrepo-diff`) main-pane workspace panel and server-side `boardInspectDiffRpc` router for completion cards and Task Board evidence bars; nested sub-repositories and 0-commit (`unborn_head`) workspaces automatically open the bounded read-only diff view with evidence/all scope switching and original file navigation, while standard single-repo workspaces keep opening Paseo's native `paseo/diff` panel unchanged, and relative sub-repository file links in chat streams, Task Board, and completion cards now automatically resolve and jump to the target line via read-only `boardResolveFileRpc`. · 为完成卡与任务看板交付证据条新增主工作区只读**子仓 Diff**（`subrepo-diff`）兜底面板与服务端 `boardInspectDiffRpc` 智能路由；嵌套子仓与 0-commit（`unborn_head`）无基线工作区自动切入有界只读 Diff 视图并支持证据/全部切换与原文件跳转，标准单仓工作区保持原生 `paseo/diff` 面板不变，同时主会话聊天流、任务看板与完成卡中的子仓相对文件路径点击现已通过只读 `boardResolveFileRpc` 自动解析并跳行直达。
+- **Production Bug Fixes · 线上关键缺陷修复**：
+  - **Multi-host duplicate inbox items (2→4) · 多在线 Host 下全局待处理重复（2→4 条）**：Scoped the subscription to the actual host backing the current surface and added `itemId`-keyed fallback deduplication in the multi-host aggregation output layer.
+  - **Raw internal workspace IDs (`wks_...`) in inbox titles · 全局待处理标题露出裸内部 ID（`wks_...`）**：Resolved real workspace names consistently via Paseo's native `WorkspaceRef` and `useWorkspaces()`, falling back cleanly to the matter title when unresolved.
+  - **Stale L2 Worker failures locking "Verification failed" · 早期 L2 Worker 历史失败永久锁死「验证失败」**：Adopted time/batch convergence semantics across deliverable evidence aggregation and acceptance summaries—when the latest valid verification batch passes, the status converges to passed while retaining strict single-veto failure within the same concurrent batch—and hardened multi-turn single-session `extractDeliverableEvidence` parsing.
+  - **Superseded child errors locking matter/tree/pill & `done` cards leaking into "Ready to review" · 历史子代理失败锁死主线/活跃树/底部胶囊与「已完结」混入「待验收」**：Cleared stale error state on resumed/recovered agents (`host-agent-cache`, `board-engine`, `subagent-tree`, `status/model`), automatically superseded historical child failures once the parent/lead recovers via a newer turn, replacement wave, or `matter_update` (while preserving unrecovered, same-wave, and newer failures), and fixed `buildMatterAcceptanceSummary` / `partitionBoardMattersV21` so `done` matters never set `readyForAcceptance: true` or render under the **Ready to review** section.
+
+### Install / Upgrade · 安装与升级
+
+```bash
+paseo plugin install git:lingtong752/paseo-prism --ref v1.3.1
+```
+
+---
+
 ## v1.3.0 (2026-12-29)
 
 ### Highlights · 核心升级

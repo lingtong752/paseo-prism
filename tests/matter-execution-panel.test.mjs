@@ -716,3 +716,48 @@ test("known batch siblings survive a long dispatch gap and a late parent timelin
   const sub = { ...node("child","old","permission",610000),turnBatchId:"nested" };
   assert.deepEqual(sessionBatch("root",[early,sub],empty,"next",base+609000).rows.map(row=>row.id),["old","child"]);
 });
+
+test("buildNestedSubagentBatchTree retains earlier open-matter waves and nested children across long gaps while isolating other or closed matters", () => {
+  const openMatter = { matterId: "m-open", matterOpen: true };
+  const w1 = { ...node("w1", "root", "done", 0), ...openMatter };
+  const w1Child = node("w1-sub", "w1", "done", 500);
+  const w2 = { ...node("w2", "root", "done", 1000), ...openMatter };
+  const w3 = { ...node("w3", "root", "running", 600_000), ...openMatter };
+  const otherMatterRecent = { ...node("other-m", "root", "done", 599_000), matterId: "m-other", matterOpen: true };
+  const closedMatterRecent = { ...node("closed-m", "root", "done", 599_200), matterId: "m-open", matterOpen: false };
+  const unrelatedStandaloneRecent = node("solo-recent", "root", "done", 599_500);
+
+  // Live wave 2 with wave 1 in trackedIds (continuous is false by ID, preserved by open matterId)
+  const trackedTree = buildNestedSubagentBatchTree(
+    "root",
+    [w1, w1Child, w2, w3, otherMatterRecent, closedMatterRecent, unrelatedStandaloneRecent],
+    new Set(["w1", "w1-sub", "w2"]),
+    true,
+  );
+  assert.deepEqual(
+    trackedTree.map(row => [row.id, row.depth, row.tone]),
+    [["w1", 1, "done"], ["w1-sub", 2, "done"], ["w2", 1, "done"], ["w3", 1, "running"]],
+  );
+
+  // Cold mount (empty trackedIds) recovers earlier wave 1 + nested child and excludes unrelated/closed agents
+  const coldTree = buildNestedSubagentBatchTree(
+    "root",
+    [w1, w1Child, w2, w3, otherMatterRecent, closedMatterRecent, unrelatedStandaloneRecent],
+    new Set(),
+    true,
+  );
+  assert.deepEqual(
+    coldTree.map(row => [row.id, row.depth, row.tone]),
+    [["w1", 1, "done"], ["w1-sub", 2, "done"], ["w2", 1, "done"], ["w3", 1, "running"]],
+  );
+
+  // Closed matter does not carry earlier wave even within the 180s window
+  const closedWave2 = { ...node("w4", "root", "running", 2000), matterId: "m-open", matterOpen: false };
+  const closedTree = buildNestedSubagentBatchTree(
+    "root",
+    [{ ...w1, matterOpen: false }, { ...w2, matterOpen: false }, closedWave2],
+    new Set(["w1", "w2"]),
+    true,
+  );
+  assert.deepEqual(closedTree.map(row => row.id), ["w4"]);
+});

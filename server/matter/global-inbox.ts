@@ -8,6 +8,7 @@ import type {
 import {
   MATTER_PARENT_LEAD_ID_LABEL,
   MATTER_ROOT_AGENT_ID_LABEL,
+  mergeTimedDeliverableEvidence,
   type DeliveryResult,
 } from "../../shared/matter-domain.ts";
 import type { PaseoAgent } from "../paseo-types.ts";
@@ -16,7 +17,6 @@ import {
   extractParentId,
   isCompanionHelperAgent,
 } from "./board-engine.ts";
-import { mergeDeliverableEvidence } from "./deliverable-evidence.ts";
 import type { HostAgentDirectoryCache } from "./host-agent-cache.ts";
 import type { MatterBoardStore } from "./store.ts";
 
@@ -96,29 +96,13 @@ function summarizeCardReviewEvidence(card: MatterCard): {
       latestResult: null,
     };
   }
-  const latestByAgent = new Map<string, DeliveryResult>();
   let latestOverall: DeliveryResult | null = null;
   for (const result of results) {
-    const prevAgent = latestByAgent.get(result.agentId);
-    if (!prevAgent || parseIsoMs(result.finishedAt) >= parseIsoMs(prevAgent.finishedAt)) {
-      latestByAgent.set(result.agentId, result);
-    }
     if (!latestOverall || parseIsoMs(result.finishedAt) >= parseIsoMs(latestOverall.finishedAt)) {
       latestOverall = result;
     }
   }
-  const latestEvidences = [...latestByAgent.values()]
-    .map((result) => result.evidence)
-    .filter((evidence): evidence is NonNullable<DeliveryResult["evidence"]> => Boolean(evidence));
-  if (latestEvidences.length === 0) {
-    return {
-      verificationStatus: "unverified",
-      changedFileCount: 0,
-      testSummary: null,
-      latestResult: latestOverall,
-    };
-  }
-  const merged = mergeDeliverableEvidence(latestEvidences);
+  const merged = mergeTimedDeliverableEvidence(results);
   return {
     verificationStatus: merged.verificationStatus,
     changedFileCount: merged.changedFiles.length,
@@ -336,22 +320,46 @@ export function buildGlobalInboxSnapshot(
               ? `error:${attention.agentId}`
               : `decision:${card.matterId || attention.agentId}`;
 
+        const cardParentAgentId = nonEmptyString(card.parentAgentId);
+        const routeDecisionToParent =
+          kind === "decision" && Boolean(card.isPeerWorkerGroup) && Boolean(cardParentAgentId);
+        const parentAgent = routeDecisionToParent ? agentsById.get(cardParentAgentId!) : undefined;
+        const parentMeta =
+          routeDecisionToParent && !parentAgent
+            ? store.getAgentSessionMeta(cardParentAgentId!)
+            : undefined;
+        const effectiveAgentId = routeDecisionToParent ? cardParentAgentId! : attention.agentId;
+        const effectiveTargetWorkspaceId = routeDecisionToParent
+          ? (nonEmptyString(card.parentWorkspaceId) ??
+              nonEmptyString(parentAgent?.workspaceId) ??
+              nonEmptyString(parentMeta?.workspaceId) ??
+              card.workspaceId)
+          : targetWorkspaceId;
+
         const itemUpdatedAt =
           nonEmptyString(attention.timestamp) ?? nonEmptyString(card.lastActivityAt) ?? nowIso;
         const candidate: GlobalInboxItem = {
           itemId,
           kind,
           workspaceId: card.workspaceId,
-          targetWorkspaceId,
-          agentId: attention.agentId,
+          targetWorkspaceId: effectiveTargetWorkspaceId,
+          agentId: effectiveAgentId,
           matterId: nonEmptyString(card.matterId),
           matterTitle: card.title,
-          agentTitle: attention.agentTitle || card.title,
+          agentTitle: routeDecisionToParent
+            ? nonEmptyString(parentAgent?.title) ?? (attention.agentTitle || card.title)
+            : attention.agentTitle || card.title,
           summary: attention.summary,
           detail,
           recommendation: attention.recommendation ?? null,
           permissionId,
           permissionLabel,
+          ...(kind === "decision"
+            ? {
+                isPeerWorkerGroup: Boolean(card.isPeerWorkerGroup),
+                parentAgentId: cardParentAgentId,
+              }
+            : {}),
           updatedAt: itemUpdatedAt,
         };
 

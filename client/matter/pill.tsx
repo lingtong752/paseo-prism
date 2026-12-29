@@ -16,6 +16,7 @@ import { useSidebarDisplayPrefs } from "../status/display-prefs";
 import { classifyAgentLiveStatus, type LiveStatusKey } from "../status/model";
 import { StatusComposerPill } from "../status/status-pill";
 import { useSharedWorkspaceBoard } from "./board-store";
+import { recordSurfaceHostId } from "./global-inbox-store";
 import { matterMessages } from "./messages";
 import { formatMatterPillPresentation } from "./model";
 import { attachLegacyCompanionTabHealer, healLegacyCompanionTabs } from "./open-agent";
@@ -35,6 +36,8 @@ function cardPillSignal(card: WorkspaceBoardSnapshot["matters"][number]): BoardP
   return "idle";
 }
 
+type PillGroupKey = LiveStatusKey | "error_stale_reason";
+
 function countBoardAgents(
   snapshot: WorkspaceBoardSnapshot | null,
   groups: readonly { key: string; items: readonly { id: string }[] }[],
@@ -51,11 +54,48 @@ function countBoardAgents(
   const signals = new Map<string, BoardPillSignal>();
   const excluded = new Set<string>();
   const agentToCardKey = new Map<string, string>();
+  const activeErrorIds = new Set<string>();
+  const supersededErrorIds = new Set<string>();
+  const selfRecoveredIds = new Set<string>();
   for (const card of snapshot?.matters ?? []) {
     const cardKey = card.matterId || card.agentId;
     agentToCardKey.set(card.agentId, cardKey);
     for (const executorId of card.executorIds ?? []) {
       agentToCardKey.set(executorId, cardKey);
+    }
+    for (const item of card.attentions ?? []) {
+      if (item.source === "error" || item.source === "subagent_error") {
+        activeErrorIds.add(item.agentId);
+      }
+    }
+    if (
+      card.agentStatus !== "error" &&
+      (card.turnOutcome === "completed" || card.turnOutcome === "canceled")
+    ) {
+      selfRecoveredIds.add(card.agentId);
+    }
+    for (const exec of card.executors ?? []) {
+      if (exec.errorSuperseded) {
+        supersededErrorIds.add(exec.agentId);
+      } else if (
+        exec.runtimeStatus !== "error" &&
+        exec.executionState !== "error" &&
+        !exec.lastError &&
+        (exec.currentTurn?.outcome === "completed" || exec.currentTurn?.outcome === "canceled")
+      ) {
+        selfRecoveredIds.add(exec.agentId);
+      }
+    }
+    for (const member of [...(card.batchMembers ?? []), ...(card.subagents ?? [])]) {
+      if (member.errorSuperseded) {
+        supersededErrorIds.add(member.agentId);
+      } else if (
+        member.status !== "error" &&
+        !member.lastError &&
+        (member.turnOutcome === "completed" || member.turnOutcome === "canceled")
+      ) {
+        selfRecoveredIds.add(member.agentId);
+      }
     }
     if (card.archived || card.hidden || (snapshot?.hideDone && card.status === "done")) {
       excluded.add(cardKey);
@@ -65,11 +105,17 @@ function countBoardAgents(
     }
   }
   for (const group of groups) {
-    const tone = group.key as LiveStatusKey;
+    const rawKey = group.key as PillGroupKey;
+    const isStaleErrorReason = rawKey === "error_stale_reason";
+    const tone: LiveStatusKey = isStaleErrorReason ? "error" : rawKey;
     for (const { id } of group.items) {
       const cardKey = agentToCardKey.get(id) ?? id;
       if (excluded.has(id) || excluded.has(cardKey)) continue;
       const prior = signals.get(cardKey);
+      if (tone === "error" && !activeErrorIds.has(id)) {
+        if (supersededErrorIds.has(id)) continue;
+        if (isStaleErrorReason && selfRecoveredIds.has(id)) continue;
+      }
       if (!prior || rank[tone] > rank[prior]) signals.set(cardKey, tone);
     }
   }
@@ -118,7 +164,13 @@ function ActiveMatterBoardPill({
     };
   }, [host.id, rootId, topLevel]);
   const groupBy = useMemo(
-    () => (candidate: PillAgentSnapshot) => classifyAgentLiveStatus(candidate),
+    () => (candidate: PillAgentSnapshot): PillGroupKey => {
+      const live = classifyAgentLiveStatus(candidate);
+      if (live === "error" && candidate.status !== "error" && candidate.attentionReason === "error") {
+        return "error_stale_reason";
+      }
+      return live;
+    },
     [],
   );
   const liveGroups = useAgents({ hosts, where, groupBy });
@@ -170,6 +222,12 @@ export function createMatterBoardComposerPill(client: PluginClientContext) {
     }));
 
     const showBoardPill = preferences.enableMatterBoard && Boolean(role && !role.hidden);
+
+    useEffect(() => {
+      if (props.host?.id && typeof recordSurfaceHostId === "function") {
+        recordSurfaceHostId(props.host.id);
+      }
+    }, [props.host?.id]);
 
     useEffect(() => {
       if (

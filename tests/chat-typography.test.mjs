@@ -472,6 +472,7 @@ test("ChatTypographyBridge: Web 端同步注入，iOS/Android 原生端静默跳
   const bridgeMod = loadTsx("client/chat-typography-bridge.tsx", {
     react: renderer.react,
     "react/jsx-runtime": { jsx: renderer.jsx, jsxs: renderer.jsx, Fragment: renderer.Fragment },
+    "react-native": { View: "View" },
     "@getpaseo/plugin/client": {
       useSettings: () => ({ status: "ready", values: { ...preferencesSettingsMod.defaultPreferences } }),
     },

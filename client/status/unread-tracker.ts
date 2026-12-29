@@ -98,17 +98,20 @@ export function isSideChatUnread(hostId: string, agentId: string): boolean {
   return unreadSet.has(keyOf(hostId, agentId));
 }
 
+function subscribeUnread(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function getUnreadVersion(): number {
+  return version;
+}
+
 export function useSideChatUnreadVersion(): number {
   ensureHydrated();
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    () => version,
-  );
+  return useSyncExternalStore(subscribeUnread, getUnreadVersion);
 }
 
 export function explorerAgentId(state: PluginWorkspaceLayoutState): string | null {

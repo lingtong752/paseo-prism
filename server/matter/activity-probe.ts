@@ -3,6 +3,7 @@ import {
   buildAgentTree,
   collectDescendants,
   isAgentRunning,
+  isAgentSelfRecoveredFromError,
   isCompanionHelperAgent,
   pickPrimaryMatterNode,
   resolveMatterGroupPeerMode,
@@ -226,8 +227,12 @@ function hasPendingPermissionOrError(
   if (livePerms.length > 0 || hookPermCount > 0 || node.agent.attentionReason === "permission") {
     return true;
   }
-  const liveError = node.agent.status === "error" || node.agent.attentionReason === "error";
-  if (liveError) return true;
+  if (node.agent.status === "error") return true;
+  if (isAgentSelfRecoveredFromError(node.agent, node.runtime)) return false;
+  if (node.agent.attentionReason === "error") return true;
+  if (node.runtime?.lastTurnOutcome && node.runtime.lastTurnOutcome !== "failed") {
+    return false;
+  }
   const lastError =
     (node.runtime?.lastTurnOutcome === "failed" ? nonEmptyString(node.runtime.lastError) : null) ??
     nonEmptyString(node.agent.lastError);
@@ -247,9 +252,12 @@ function hasReportedSummary(
   persisted: PersistedMatterRecord | undefined,
 ): boolean {
   const priorAutoSummary = Boolean(persisted?.autoSummary && node.agent.activeTurn && !node.runtime);
+  const hasLiveFailedTurn =
+    node.runtime?.lastTurnOutcome === "failed" &&
+    !isAgentSelfRecoveredFromError(node.agent, node.runtime);
   const reportedSummary =
-    node.runtime?.lastTurnOutcome === "failed"
-      ? nonEmptyString(node.runtime.lastError)
+    hasLiveFailedTurn
+      ? nonEmptyString(node.runtime?.lastError)
       : priorAutoSummary
         ? null
         : nonEmptyString(persisted?.summary);
@@ -664,12 +672,12 @@ export class LiveActivityStreamTracker {
     const expectedTurnId = entry.turnId;
     const task = Promise.resolve()
       .then(async () => {
-        const timeline = entry.paseo.agents.ref(entry.agentId)?.timeline;
-        if (!timeline || typeof timeline.refetch !== "function") {
-          entry.hydrated = true;
-          return;
-        }
         try {
+          const timeline = entry.paseo?.agents?.ref?.(entry.agentId)?.timeline;
+          if (!timeline || typeof timeline.refetch !== "function") {
+            entry.hydrated = true;
+            return;
+          }
           const response = await timeline.refetch({
             direction: "tail",
             projection: "projected",
@@ -854,8 +862,8 @@ export class LiveActivityStreamTracker {
       if (existing) {
         if (keepStreams) {
           existing.workspaces.add(workspaceId);
+          existing.paseo = paseo;
         }
-        existing.paseo = paseo;
         const nextTurnId = agent.activeTurn?.turnId ?? null;
         if (nextTurnId !== existing.turnId) {
           existing.turnId = nextTurnId;

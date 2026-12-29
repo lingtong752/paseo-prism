@@ -11,10 +11,11 @@ import {
   extractParentId,
   requireRelatedMatterTarget,
   isAgentRunning,
+  isAgentSelfRecoveredFromError,
   isCompanionHelperAgent,
 } from "./board-engine.ts";
 import { z } from "zod";
-import { matterReportStatusSchema } from "../../shared/matter-contracts.ts";
+import { matterReportStatusSchema, type MatterReportStatus } from "../../shared/matter-contracts.ts";
 import {
   MATTER_ID_LABEL,
   MATTER_PARENT_LEAD_ID_LABEL,
@@ -42,6 +43,11 @@ export interface MatterToolsDeps {
   tracked?: <A extends unknown[], T>(fn: (...args: A) => Promise<T>) => (...args: A) => Promise<T>;
   notifyWorkspaceChanged(workspaceId: string | null): void;
   notifyAgentChanged?: (agentId: string, workspaceId: string | null) => void;
+  onMatterStatusChanged?: (
+    matterId: string,
+    status: MatterReportStatus | null | undefined,
+    paseo?: PaseoApi,
+  ) => void | Promise<void>;
   getOrchestrationSettings?: () => MatterOrchestrationSettings;
   hostCache?: MatterToolsHostCache;
   notificationDispatcher?: MatterNotificationDispatcher;
@@ -370,7 +376,7 @@ function createMatterSpawnTool(deps: MatterToolsDeps): AgentToolDefinition {
     name: MATTER_SPAWN_TOOL,
     title: "派发事项子会话",
     description:
-      "派发可见子会话(title/prompt)：role=worker(同matterId/matterTitle聚合)|lead；跨仓传workspaceId；遇modeWarning核权限",
+      "派发可见子会话(title/prompt)：role=worker(同matterId/matterTitle聚合)|lead；跨仓传workspaceId；遇modeWarning核权限；派发后必立即调subscribe_agent建立完工唤醒",
     input: matterSpawnInput,
     async execute(raw, { agent, paseo, signal }) {
       const parsed = matterSpawnInput.safeParse(raw);
@@ -487,7 +493,7 @@ function createMatterSpawnTool(deps: MatterToolsDeps): AgentToolDefinition {
             recent.set(bucketKey, reserved);
           }
           return {
-            text: `已派发 ${role}（agentId=${child.id}，workspaceId=${workspaceId}，${provider}/${model}，modeId=${modeId ?? "未指定"}，${modeSource}，thinkingOptionId=${thinkingOptionId ?? "未指定"}）。如需子会话完成后自动唤醒当前会话，请顺手调用 \`subscribe_agent({ agentId: "${child.id}" })\`。${modeWarning ?? ""}`,
+            text: `已派发 ${role}（agentId=${child.id}，workspaceId=${workspaceId}，${provider}/${model}，modeId=${modeId ?? "未指定"}，${modeSource}，thinkingOptionId=${thinkingOptionId ?? "未指定"}）。下一步必须立即调用 \`subscribe_agent({ agentId: "${child.id}" })\` 建立完工自动唤醒，否则本批完成后不会自动汇总。${modeWarning ?? ""}`,
             structuredContent: {
               agentId: child.id, workspaceId, role, provider, model, modeId, thinkingOptionId, modeSource,
               ...(resolvedMatterId ? { matterId: resolvedMatterId } : {}),
@@ -557,7 +563,7 @@ function createMatterSpawnTool(deps: MatterToolsDeps): AgentToolDefinition {
 }
 
 const DISPATCH_FALLBACK_GUIDANCE =
-  '派发调 `matter_spawn_agent`；仅不可用时按报错回退 create_agent，禁绕过拒绝或并发上限（按角色设 matter.role、detached: false、禁隐式 "auto" 提权）。';
+  '仅用 `matter_spawn_agent` 派发（禁内置子代理）；仅不可用时按报错回退 create_agent，禁绕过拒绝或并发上限（设 matter.role、detached: false、禁隐式 "auto" 提权）。派发后必立即调 `subscribe_agent({ agentId })` 建立完工唤醒。';
 
 export function buildOrchestrationGuidance(
   role: MatterSessionRole | "master",
@@ -579,7 +585,7 @@ export function buildSmartDispatchGuidance(
   const lines = [
     `${MATTER_ORCHESTRATION_PROMPT_MARKER}动态 1/2/3 层调度，严守控制态锁与降噪：`,
     "- **控制态（已有活跃子代理）**：追加执行/修改/排查**不自己下场动手**，调 `matter_spawn_agent` 并入活跃树，专注协调验收至批次结束；轻量纯问答可直回。",
-    "- **执行态（无活跃子代理）**：①1层小事直做；②2层单项目并发直派 `role=\"worker\"`（同 `matterId`/`matterTitle` 聚合，不套空壳 L1）；③3层多项目/跨仓或多轮闭环派常驻 `role=\"lead\"` 复用并作降噪防火墙。",
+    "- **执行态（无活跃子代理）**：①1层小事直做；②2层单项目并行子任务或单项目中小改动（含单轮 CR）优先直派 `role=\"worker\"`（同 `matterId`/`matterTitle` 聚合，不套空壳 L1）；③3层仅多项目/跨仓、多阶段大需求或需多轮自治降噪闭环的主线才派常驻 `role=\"lead\"` 复用并作降噪防火墙。",
     "- **降噪与看板**：仅报阶段/终态、方向/审批/发布拍板或外部风险，≤500字结论先行，禁转过程流水账；2层直派收口或跨卡更新传 `matterId` 调 `matter_update`（清提醒加 `clearAttention:true`）。",
     DISPATCH_FALLBACK_GUIDANCE,
   ];
@@ -850,13 +856,35 @@ async function checkLiveCallerGuard(
   return null;
 }
 
-function hasLiveAttentionIssue(agent: PaseoAgent): boolean {
+function hasLivePermissionIssue(agent: PaseoAgent): boolean {
   return (
-    agent.status === "error" ||
-    agent.attentionReason === "error" ||
     agent.attentionReason === "permission" ||
     Boolean(agent.pendingPermissions?.length)
   );
+}
+
+function hasLiveErrorIssue(
+  agent: PaseoAgent,
+  runtime?: ReturnType<MatterBoardStore["getRuntime"]>,
+): boolean {
+  if (agent.status === "error") return true;
+  if (isAgentSelfRecoveredFromError(agent, runtime)) return false;
+  return agent.attentionReason === "error";
+}
+
+function isUnreplaceablePrimaryMember(
+  agent: PaseoAgent,
+  activeMembers: readonly PaseoAgent[],
+  existingRecord: ReturnType<MatterBoardStore["getMatter"]>,
+): boolean {
+  const roleLabel = nonEmptyString(agent.labels?.[MATTER_ROLE_LABEL])?.toLowerCase();
+  if (roleLabel === "lead") return true;
+  if (existingRecord?.leadAgentId === agent.id) return true;
+  if (activeMembers.some((other) => other.id !== agent.id && extractParentId(other) === agent.id)) {
+    return true;
+  }
+  if (roleLabel === "worker") return false;
+  return existingRecord?.agentId === agent.id || activeMembers.length <= 1;
 }
 
 function workerBoardForbiddenError(): AgentToolResult {
@@ -1141,7 +1169,7 @@ export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefiniti
         if (hasStaleAttention([targetAgentId])) {
           return spawnError("stale_attention", "等待刷新时事项或提醒已更新，未清除。请核对最新状态后重试。");
         }
-        if (hasLiveAttentionIssue(target)) {
+        if (hasLivePermissionIssue(target)) {
           return spawnError("active_attention", "会话仍有实时错误或待审批操作，请先打开原会话处理。");
         }
         const effectiveMatterId =
@@ -1176,6 +1204,7 @@ export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefiniti
             }
           }
         }
+        const activeMembers: PaseoAgent[] = [target];
         for (const memberId of memberIds) {
           const refreshedMember =
             (await context.paseo.agents.ref(memberId).refresh().catch(() => null))?.agent ??
@@ -1183,7 +1212,6 @@ export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefiniti
           if (
             !refreshedMember ||
             refreshedMember.archivedAt ||
-            refreshedMember.status === "closed" ||
             isCompanionHelperAgent(refreshedMember)
           ) {
             continue;
@@ -1191,10 +1219,99 @@ export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefiniti
           if (refreshedMember.id === memberId) {
             deps.hostCache?.upsertAgent(refreshedMember, { notify: false });
           }
-          if (hasLiveAttentionIssue(refreshedMember)) {
+          if (hasLivePermissionIssue(refreshedMember)) {
             return spawnError(
               "active_attention",
               "该事项仍有活跃成员存在实时错误或待审批操作，请先处理后再清除提醒。",
+            );
+          }
+          activeMembers.push(refreshedMember);
+        }
+        for (const refreshedMember of activeMembers) {
+          const memberRuntime = deps.store.getRuntime(refreshedMember.id);
+          if (!hasLiveErrorIssue(refreshedMember, memberRuntime)) continue;
+          if (isUnreplaceablePrimaryMember(refreshedMember, activeMembers, existingRecord)) {
+            return spawnError(
+              "active_attention",
+              refreshedMember.id === targetAgentId
+                ? "会话仍有实时错误或待审批操作，请先打开原会话处理。"
+                : "该事项仍有活跃成员存在实时错误或待审批操作，请先处理后再清除提醒。",
+            );
+          }
+          const memberErrorMs = Date.parse(
+            memberRuntime?.lastErrorAt ??
+              refreshedMember.attentionTimestamp ??
+              refreshedMember.updatedAt ??
+              refreshedMember.createdAt ??
+              "",
+          );
+          const memberCreatedMs = Date.parse(refreshedMember.createdAt ?? "") || 0;
+          const hasNewerHealthyReplacement =
+            Number.isFinite(memberErrorMs) &&
+            memberErrorMs > 0 &&
+            activeMembers.some((other) => {
+              const otherRuntime = deps.store.getRuntime(other.id);
+              const otherFailedTurn =
+                !isAgentSelfRecoveredFromError(other, otherRuntime) &&
+                otherRuntime?.lastTurnOutcome === "failed";
+              if (
+                other.id === refreshedMember.id ||
+                hasLiveErrorIssue(other, otherRuntime) ||
+                otherFailedTurn
+              ) {
+                return false;
+              }
+              if (
+                other.status === "closed" &&
+                otherRuntime?.lastTurnOutcome !== "completed"
+              ) {
+                return false;
+              }
+              if (
+                memberRuntime?.batchId &&
+                otherRuntime?.batchId &&
+                otherRuntime.batchId === memberRuntime.batchId
+              ) {
+                const sharedBatch = deps.store.getExecutionBatch?.(memberRuntime.batchId);
+                if (!sharedBatch || sharedBatch.waveIndex <= 1) {
+                  return false;
+                }
+                const matterResults =
+                  effectiveMatterId && typeof deps.store.getResultsForMatter === "function"
+                    ? deps.store.getResultsForMatter(
+                        effectiveMatterId,
+                        new Set([refreshedMember.id, other.id]),
+                      )
+                    : [];
+                const latestWaveKey = (agentId: string): string | null => {
+                  let latestKey: string | null = null;
+                  let latestMs = -Infinity;
+                  for (const result of matterResults) {
+                    if (result.agentId !== agentId || !result.batchId) continue;
+                    const ts = Date.parse(result.finishedAt);
+                    const score = Number.isFinite(ts) ? ts : -Infinity;
+                    if (latestKey === null || score >= latestMs) {
+                      latestKey = result.batchId;
+                      latestMs = score;
+                    }
+                  }
+                  return latestKey;
+                };
+                const memberWaveKey = latestWaveKey(refreshedMember.id);
+                const otherWaveKey = latestWaveKey(other.id);
+                if (memberWaveKey && otherWaveKey && memberWaveKey === otherWaveKey) {
+                  return false;
+                }
+              }
+              const otherCreatedMs = Date.parse(other.createdAt ?? "") || 0;
+              return otherCreatedMs > memberErrorMs && (memberCreatedMs <= 0 || otherCreatedMs > memberCreatedMs);
+            });
+          if (!hasNewerHealthyReplacement) {
+            return spawnError(
+              "active_attention",
+              refreshedMember.id === targetAgentId
+                ? "会话仍有实时错误或待审批操作，请先打开原会话处理。"
+                : "该事项仍有活跃成员存在实时错误或待审批操作，请先处理后再清除提醒。",
             );
           }
         }
@@ -1369,6 +1486,15 @@ export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefiniti
           } catch {
             // Best-effort notification
           }
+        }
+      }
+
+      if (input.status !== undefined && deps.onMatterStatusChanged) {
+        const statusMatterId = saved.matterId?.trim() || explicitMatterId || targetAgentId;
+        try {
+          await deps.onMatterStatusChanged(statusMatterId, saved.reportedStatus, context.paseo);
+        } catch (error) {
+          console.error("[paseo-prism/matter] onMatterStatusChanged error:", error);
         }
       }
 

@@ -948,6 +948,11 @@ export class HostAgentDirectoryCache {
       switch (event) {
         case "turn_before":
           updated.status = "running";
+          updated.lastError = undefined;
+          if (updated.attentionReason === "error") {
+            updated.attentionReason = null;
+            updated.attentionTimestamp = null;
+          }
           updated.activeTurn = patch.turnId
             ? { turnId: patch.turnId, startedAt: nowIso }
             : existing.activeTurn ?? { turnId: "", startedAt: nowIso };
@@ -957,8 +962,15 @@ export class HostAgentDirectoryCache {
           if (patch.outcome?.kind === "failed") {
             updated.status = "error";
             updated.lastError = patch.outcome.error?.message ?? existing.lastError;
-          } else if (updated.status === "running" || updated.status === "initializing") {
-            updated.status = "idle";
+          } else {
+            updated.lastError = undefined;
+            if (updated.attentionReason === "error") {
+              updated.attentionReason = null;
+              updated.attentionTimestamp = null;
+            }
+            if (updated.status === "running" || updated.status === "initializing" || updated.status === "error") {
+              updated.status = "idle";
+            }
           }
           break;
         case "close":

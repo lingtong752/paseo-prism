@@ -36,6 +36,7 @@ export interface PersistedMatterRecord {
   summary: string | null;
   autoSummary?: boolean;
   reportedAt?: string | null;
+  statusReportedAt?: string | null;
   reportRevision?: number;
   progress: number | null;
   reportedStatus: MatterReportStatus | null;
@@ -271,6 +272,12 @@ function normalizeMatterRecord(key: string, raw: unknown): PersistedMatterRecord
     title: typeof raw.title === "string" ? raw.title : null,
     stage: typeof raw.stage === "string" ? raw.stage : null,
     reportedAt: typeof raw.reportedAt === "string" ? raw.reportedAt : null,
+    statusReportedAt:
+      typeof raw.statusReportedAt === "string"
+        ? raw.statusReportedAt
+        : reportedStatus && typeof raw.reportedAt === "string"
+          ? raw.reportedAt
+          : null,
     reportRevision: typeof raw.reportRevision === "number" && Number.isSafeInteger(raw.reportRevision)
       ? raw.reportRevision : 0,
     autoSummary: raw.autoSummary === true,
@@ -793,6 +800,7 @@ function findMatchingBatchResult(
     (result) =>
       result.agentId === memberId &&
       (result.batchId === batch.batchId ||
+        result.batchId?.startsWith(`${batch.batchId}:w`) ||
         (Boolean(batch.matterId) && result.matterId === batch.matterId)) &&
       (batchStartMs === 0 || parseTimestampMs(result.finishedAt) >= batchStartMs),
   );
@@ -2202,6 +2210,14 @@ export class MatterBoardStore {
     );
     const nextReportedStatus: MatterReportStatus | null =
       patch.reportedStatus !== undefined ? patch.reportedStatus : prev?.reportedStatus ?? null;
+    const nextStatusReportedAt: string | null =
+      patch.statusReportedAt !== undefined
+        ? patch.statusReportedAt
+        : patch.reportedStatus !== undefined
+          ? patch.reportedStatus === null
+            ? null
+            : (patch.reportedAt ?? now)
+          : prev?.statusReportedAt ?? null;
     // An explicit new decision supersedes a previous acknowledgement even
     // when both timestamps are identical. Ordinary edits retain the ack.
     const raisedAttention = patch.reportedAt != null &&
@@ -2279,6 +2295,7 @@ export class MatterBoardStore {
       title: patch.title !== undefined ? patch.title : prev?.title ?? null,
       stage: patch.stage !== undefined ? patch.stage : prev?.stage ?? null,
       reportedAt: patch.reportedAt ?? prev?.reportedAt ?? null,
+      statusReportedAt: nextStatusReportedAt,
       // Distinguish even identical reports that arrived in the same millisecond.
       reportRevision: (prev?.reportRevision ?? 0) + (patch.reportedAt != null ? 1 : 0),
       autoSummary: patch.summary !== undefined ? patch.autoSummary === true : prev?.autoSummary,
@@ -2729,6 +2746,7 @@ export class MatterBoardStore {
     // A freshly observed active turn can precede the lifecycle hook (e.g. plugin reload).
     if (prev?.reportedStatus === "done" && status === "working") {
       prev.reportedStatus = null;
+      prev.statusReportedAt = null;
       prev.completedAt = null;
       this.markDirty();
       this.scheduleSave();
@@ -2871,6 +2889,34 @@ export class MatterBoardStore {
       reportedStatus: nextStatus,
       attentionAckAt: now,
     });
+  }
+
+  markMatterAdopted(matterIdOrAgentId: string, nowIso?: string): boolean {
+    const key = typeof matterIdOrAgentId === "string" ? matterIdOrAgentId.trim() : "";
+    if (!key) return false;
+    const storedKey = this.data.matters[key]
+      ? key
+      : this.data.agentMatterLinks[key];
+    const record = storedKey ? this.data.matters[storedKey] : undefined;
+    if (!storedKey || !record || record.archived || record.hidden) return false;
+    const effectiveNow =
+      typeof nowIso === "string" && nowIso.trim() ? nowIso.trim() : new Date().toISOString();
+    const keepDone = record.reportedStatus === "done";
+    const next: PersistedMatterRecord = {
+      ...record,
+      needsUser: false,
+      needsUserReason: null,
+      recommendation: null,
+      attentionAckAt: effectiveNow,
+      reportedStatus: keepDone ? record.reportedStatus : "working",
+      statusReportedAt: effectiveNow,
+      completedAt: keepDone ? record.completedAt : null,
+      updatedAt: effectiveNow,
+    };
+    this.data.matters[storedKey] = next;
+    this.markDirty();
+    this.scheduleSave();
+    return true;
   }
 
   hiddenMatterRecords(workspaceId: string): PersistedMatterRecord[] {
@@ -3034,6 +3080,7 @@ export class MatterBoardStore {
     }
     if (matter?.reportedStatus === "done") {
       matter.reportedStatus = null;
+      matter.statusReportedAt = null;
       matter.completedAt = null;
     }
     rec.updatedAt = now;

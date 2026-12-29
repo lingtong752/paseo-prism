@@ -732,7 +732,7 @@ test("④ L0 两层直派看板锚点、L1/L2 瘦身红线与 6 大核心红线�
 
   // Redline 6: Single-line create_agent fallback redline on L0 & L1
   const fallbackPattern =
-    /派发调 `matter_spawn_agent`；仅不可用时按报错回退 create_agent，禁绕过拒绝或并发上限（按角色设 matter\.role、detached: false、禁隐式 "auto" 提权）。/;
+    /仅用 `matter_spawn_agent` 派发（禁内置子代理）；仅不可用时按报错回退 create_agent，禁绕过拒绝或并发上限（设 matter\.role、detached: false、禁隐式 "auto" 提权）。/;
   assert.match(l0Guidance, fallbackPattern);
   assert.match(l1Guidance, fallbackPattern);
 

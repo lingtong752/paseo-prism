@@ -193,6 +193,179 @@ function collectPendingPermissions(
   return items;
 }
 
+export function isAgentSelfRecoveredFromError(
+  agent: PaseoAgent,
+  runtime?: PersistedAgentRuntimeRecord | null,
+): boolean {
+  if (agent.status === "error") return false;
+  if (isAgentRunning(agent)) return true;
+  if (runtime?.lastTurnOutcome && runtime.lastTurnOutcome !== "failed") {
+    const recoveryMs = parseIsoMs(runtime.turnEndedAt ?? runtime.turnStartedAt);
+    if (recoveryMs <= 0) return false;
+    const runtimeErrorMs = parseIsoMs(runtime.lastErrorAt);
+    if (runtimeErrorMs > recoveryMs) return false;
+    if (agent.attentionReason === "error") {
+      const attentionErrorMs = parseIsoMs(agent.attentionTimestamp);
+      if (attentionErrorMs > recoveryMs) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isNodeSelfRecoveredFromError(node: AgentNode): boolean {
+  return isAgentSelfRecoveredFromError(node.agent, node.runtime);
+}
+
+function hasHostLiveError(agent: PaseoAgent): boolean {
+  return agent.status === "error" || agent.attentionReason === "error";
+}
+
+function hasActiveRuntimeTurnFailure(
+  node: AgentNode,
+  ackAt?: string | null,
+): boolean {
+  if (node.agent.status === "closed") return false;
+  if (node.runtime?.lastTurnOutcome !== "failed") return false;
+  const hookErrorText = nonEmptyString(node.runtime.lastError);
+  if (!hookErrorText) return false;
+  const errorTimestamp =
+    node.runtime.lastErrorAt ?? node.agent.updatedAt ?? node.lastActivityAt;
+  return isAfterAck(errorTimestamp, ackAt);
+}
+
+function effectiveNodeRuntimeStatus(
+  node: AgentNode,
+  options?: { readonly superseded?: boolean; readonly ackAt?: string | null },
+): AgentRuntimeStatus {
+  if (isNodeSelfRecoveredFromError(node)) {
+    return isAgentRunning(node.agent)
+      ? node.agent.status === "initializing"
+        ? "initializing"
+        : "running"
+      : normalizeStatus(node.agent.status);
+  }
+  if (options?.superseded) {
+    if (isAgentRunning(node.agent)) {
+      return node.agent.status === "initializing" ? "initializing" : "running";
+    }
+    return node.agent.status === "closed" ? "closed" : "idle";
+  }
+  if (hasHostLiveError(node.agent)) {
+    return "error";
+  }
+  if (hasActiveRuntimeTurnFailure(node, options?.ackAt)) {
+    return "error";
+  }
+  return runtimeStatus(node.agent);
+}
+
+function latestWaveKeyForAgent(
+  matterResults: readonly DeliveryResult[] | undefined,
+  agentId: string,
+): string | null {
+  if (!matterResults || matterResults.length === 0) return null;
+  let latestKey: string | null = null;
+  let latestMs = -Infinity;
+  for (const result of matterResults) {
+    if (result.agentId !== agentId || !result.batchId) continue;
+    const ts = Date.parse(result.finishedAt);
+    const score = Number.isFinite(ts) ? ts : -Infinity;
+    if (latestKey === null || score >= latestMs) {
+      latestKey = result.batchId;
+      latestMs = score;
+    }
+  }
+  return latestKey;
+}
+
+function isSupersededChildError(
+  failedNode: AgentNode,
+  errorTimestamp: string | null | undefined,
+  context: {
+    readonly primaryNode: AgentNode;
+    readonly groupNodes: readonly AgentNode[];
+    readonly isPeerWorkerGroup: boolean;
+    readonly descendants: readonly { readonly node: AgentNode; readonly depth: number }[];
+    readonly nodesById: ReadonlyMap<string, AgentNode>;
+    readonly persisted?: PersistedMatterRecord;
+    readonly matterResults?: readonly DeliveryResult[];
+    readonly getExecutionBatch?: (batchId: string) => ExecutionBatch | undefined;
+  },
+): boolean {
+  const errorMs = parseIsoMs(errorTimestamp);
+  if (errorMs <= 0) return false;
+  const {
+    primaryNode,
+    groupNodes,
+    isPeerWorkerGroup,
+    descendants,
+    nodesById,
+    persisted,
+    matterResults,
+    getExecutionBatch,
+  } = context;
+
+  if (persisted && persisted.needsUser !== true) {
+    const status = persisted.reportedStatus;
+    if (status === "working" || status === "review" || status === "done") {
+      const reportMs = Math.max(
+        parseIsoMs(persisted.statusReportedAt),
+        status === "done" ? parseIsoMs(persisted.completedAt) : 0,
+        parseIsoMs(persisted.attentionAckAt),
+      );
+      if (reportMs > errorMs) return true;
+    }
+  }
+
+  const failedBatchId = nonEmptyString(failedNode.runtime?.batchId);
+  const failedCreatedMs = parseIsoMs(failedNode.agent.createdAt);
+  const replacementPool = isPeerWorkerGroup
+    ? [...groupNodes, ...descendants.map(({ node: sub }) => sub)]
+    : descendants.map(({ node: sub }) => sub);
+  for (const candidate of replacementPool) {
+    if (candidate.id === failedNode.id || candidate.archived) continue;
+    const candidateBatchId = nonEmptyString(candidate.runtime?.batchId);
+    if (failedBatchId && candidateBatchId && candidateBatchId === failedBatchId) {
+      const sharedBatch = getExecutionBatch?.(failedBatchId);
+      if (!sharedBatch || sharedBatch.waveIndex <= 1) {
+        continue;
+      }
+      const failedWaveKey = latestWaveKeyForAgent(matterResults, failedNode.id);
+      const candidateWaveKey = latestWaveKeyForAgent(matterResults, candidate.id);
+      if (failedWaveKey && candidateWaveKey && failedWaveKey === candidateWaveKey) {
+        continue;
+      }
+    }
+    const candidateFailed =
+      effectiveNodeRuntimeStatus(candidate) === "error" ||
+      (!isNodeSelfRecoveredFromError(candidate) && candidate.runtime?.lastTurnOutcome === "failed");
+    if (candidateFailed) continue;
+    const candidateCreatedMs = parseIsoMs(candidate.agent.createdAt);
+    if (candidateCreatedMs > errorMs && (failedCreatedMs <= 0 || candidateCreatedMs > failedCreatedMs)) {
+      return true;
+    }
+  }
+
+  if (!isPeerWorkerGroup) {
+    const leadCandidates: AgentNode[] = [primaryNode];
+    const directParent = failedNode.effectiveParentId ? nodesById.get(failedNode.effectiveParentId) : undefined;
+    if (directParent && directParent.id !== primaryNode.id && directParent.id !== failedNode.id) {
+      leadCandidates.push(directParent);
+    }
+    for (const lead of leadCandidates) {
+      if (lead.archived || lead.agent.status === "error" || !isAgentRunning(lead.agent)) continue;
+      const turnStartMs = Math.max(
+        parseIsoMs(lead.agent.activeTurn?.startedAt),
+        parseIsoMs(lead.runtime?.turnStartedAt),
+      );
+      if (turnStartMs > errorMs) return true;
+    }
+  }
+
+  return false;
+}
+
 function collectNodeError(
   node: AgentNode,
   isSubagent: boolean,
@@ -210,6 +383,9 @@ function collectNodeError(
   const errorTimestamp = node.runtime?.lastErrorAt ??
     (liveStatusError ? node.agent.attentionTimestamp : null) ??
     node.agent.updatedAt ?? node.lastActivityAt;
+  if (isNodeSelfRecoveredFromError(node)) {
+    return null;
+  }
   // If user explicitly acknowledged this error and agent is no longer actively in error status, allow clearing.
   if (!liveStatusError && !isAfterAck(errorTimestamp, ackAt)) {
     return null;
@@ -263,8 +439,12 @@ export function isAgentRunning(agent: PaseoAgent): boolean {
 }
 
 function runtimeStatus(agent: PaseoAgent): AgentRuntimeStatus {
-  if (agent.status === "error" || agent.attentionReason === "error") return "error";
-  return isAgentRunning(agent) && agent.status !== "initializing" ? "running" : normalizeStatus(agent.status);
+  if (agent.status === "error") return "error";
+  if (isAgentRunning(agent)) {
+    return agent.status === "initializing" ? "initializing" : "running";
+  }
+  if (agent.attentionReason === "error") return "error";
+  return normalizeStatus(agent.status);
 }
 
 export interface MatterTargetScopeContext {
@@ -1235,7 +1415,7 @@ export function buildAgentTree(
     }
   }
 
-  return { nodesById, childrenByParent, topLevelNodes };
+  return { nodesById, childrenByParent, topLevelNodes, resolveKnownWorkspace };
 }
 
 export function buildWorkspaceBoardSnapshot(input: {
@@ -1255,7 +1435,7 @@ export function buildWorkspaceBoardSnapshot(input: {
     store.reconcileObservedAgents?.(agents);
   }
 
-  const { nodesById, childrenByParent, topLevelNodes: roots } = buildAgentTree(
+  const { nodesById, childrenByParent, topLevelNodes: roots, resolveKnownWorkspace } = buildAgentTree(
     scopeBoardAgents(agents, workspaceId),
     store,
     { allAgents: input.allAgents ?? agents, hostCache: input.hostCache },
@@ -1425,19 +1605,38 @@ export function buildWorkspaceBoardSnapshot(input: {
     matterId: string,
     waveByAgent: ReadonlyMap<string, number>,
     latestResultByAgent: ReadonlyMap<string, DeliveryResult>,
+    supersededErrorIds: ReadonlySet<string>,
+    activeErrorNodeIds: ReadonlySet<string>,
+    ackAt: string | null,
   ): AgentExecution {
     const pendingPerms = collectPendingPermissions(execNode, true);
-    const lastError =
-      (execNode.runtime?.lastTurnOutcome === "failed" ? nonEmptyString(execNode.runtime.lastError) : null) ??
-      nonEmptyString(execNode.agent.lastError);
-    const liveStatus =
-      execNode.runtime?.lastTurnOutcome === "failed" ? "error" : runtimeStatus(execNode.agent);
+    const selfRecovered = isNodeSelfRecoveredFromError(execNode);
+    const superseded = !selfRecovered && supersededErrorIds.has(execNode.id);
+    const ackCleared =
+      !execNode.archived &&
+      !selfRecovered &&
+      !superseded &&
+      !activeErrorNodeIds.has(execNode.id) &&
+      !hasHostLiveError(execNode.agent) &&
+      Boolean(ackAt);
+    const lastError = selfRecovered || superseded || ackCleared
+      ? null
+      : (execNode.runtime?.lastTurnOutcome === "failed" ? nonEmptyString(execNode.runtime.lastError) : null) ??
+        nonEmptyString(execNode.agent.lastError);
+    const liveStatus = effectiveNodeRuntimeStatus(execNode, { superseded, ackAt });
     const fields = turnFields(execNode, latestResultByAgent.get(execNode.id));
+    const historicalFailedCleared =
+      fields.turnOutcome === "failed" &&
+      !hasHostLiveError(execNode.agent) &&
+      !hasActiveRuntimeTurnFailure(execNode, ackAt);
     const executionState = deriveSubagentExecutionState({
       status: liveStatus,
       pendingPermissionCount: pendingPerms.length,
       archived: execNode.archived,
-      turnOutcome: fields.turnOutcome,
+      turnOutcome:
+        (superseded || ackCleared || historicalFailedCleared) && fields.turnOutcome === "failed"
+          ? "canceled"
+          : fields.turnOutcome,
       lastError,
     });
     const startMs = parseIsoMs(fields.turnStartedAt);
@@ -1480,6 +1679,7 @@ export function buildWorkspaceBoardSnapshot(input: {
       attentionKind,
       pendingPermissionCount: pendingPerms.length,
       lastError,
+      ...(superseded ? { errorSuperseded: true } : {}),
       archived: execNode.archived,
       currentTurn,
       ...(waveIndex !== undefined ? { waveIndex } : {}),
@@ -1592,14 +1792,51 @@ export function buildWorkspaceBoardSnapshot(input: {
       });
     }
 
+    const allMatterAgentIds = new Set<string>([node.id, ...descendants.map(({ node: sub }) => sub.id)]);
+    const matterResults = store.getResultsForMatter?.(matterId, allMatterAgentIds) ?? [];
+    const latestResultByAgent = new Map<string, DeliveryResult>();
+    for (const result of matterResults) {
+      const prev = latestResultByAgent.get(result.agentId);
+      if (!prev || parseIsoMs(result.finishedAt) >= parseIsoMs(prev.finishedAt)) {
+        latestResultByAgent.set(result.agentId, result);
+      }
+    }
+
+    const supersededErrorIds = new Set<string>();
+    const activeErrorNodeIds = new Set<string>();
+    const supersedeContext = {
+      primaryNode: node,
+      groupNodes,
+      isPeerWorkerGroup,
+      descendants,
+      nodesById,
+      persisted,
+      matterResults,
+      getExecutionBatch: (batchId: string) => store.getExecutionBatch?.(batchId),
+    };
+
     // 6d. Own error
     const ownError = collectNodeError(node, isPeerWorkerGroup, ackAt);
-    if (ownError) attentions.push(ownError);
+    if (ownError) {
+      if (isPeerWorkerGroup && isSupersededChildError(node, ownError.timestamp, supersedeContext)) {
+        supersededErrorIds.add(node.id);
+      } else {
+        activeErrorNodeIds.add(node.id);
+        attentions.push(ownError);
+      }
+    }
 
-    // 6e. Descendant L2+ errors bubble up!
+    // 6e. Descendant L2+ errors bubble up unless superseded by parent/matter recovery!
     for (const { node: sub } of descendants) {
       const subError = collectNodeError(sub, true, ackAt);
-      if (subError) attentions.push(subError);
+      if (subError) {
+        if (isSupersededChildError(sub, subError.timestamp, supersedeContext)) {
+          supersededErrorIds.add(sub.id);
+        } else {
+          activeErrorNodeIds.add(sub.id);
+          attentions.push(subError);
+        }
+      }
     }
 
     // Sort attentions: permissions first, then reported needsUser, then errors; latest first within priority
@@ -1699,26 +1936,31 @@ export function buildWorkspaceBoardSnapshot(input: {
         ? observedTiming.completedAt
         : null;
 
-    const allMatterAgentIds = new Set<string>([node.id, ...descendants.map(({ node: sub }) => sub.id)]);
-    const matterResults = store.getResultsForMatter?.(matterId, allMatterAgentIds) ?? [];
-    const latestResultByAgent = new Map<string, DeliveryResult>();
-    for (const result of matterResults) {
-      const prev = latestResultByAgent.get(result.agentId);
-      if (!prev || parseIsoMs(result.finishedAt) >= parseIsoMs(prev.finishedAt)) {
-        latestResultByAgent.set(result.agentId, result);
-      }
-    }
-
     const memberEntries = isPeerWorkerGroup
       ? [{ node, depth: 1 }, ...descendants]
       : descendants;
     const members = memberEntries
       .map(({ node: sub, depth }) => {
         const subPerms = collectPendingPermissions(sub, true);
-        const subErr =
-          (sub.runtime?.lastTurnOutcome === "failed" ? nonEmptyString(sub.runtime.lastError) : null) ??
-          nonEmptyString(sub.agent.lastError);
-        const status = sub.runtime?.lastTurnOutcome === "failed" ? "error" : runtimeStatus(sub.agent);
+        const subSelfRecovered = isNodeSelfRecoveredFromError(sub);
+        const subSuperseded = !subSelfRecovered && supersededErrorIds.has(sub.id);
+        const subAckCleared =
+          !sub.archived &&
+          !subSelfRecovered &&
+          !subSuperseded &&
+          !activeErrorNodeIds.has(sub.id) &&
+          !hasHostLiveError(sub.agent) &&
+          Boolean(ackAt);
+        const subErr = subSelfRecovered || subSuperseded || subAckCleared
+          ? null
+          : (sub.runtime?.lastTurnOutcome === "failed" ? nonEmptyString(sub.runtime.lastError) : null) ??
+            nonEmptyString(sub.agent.lastError);
+        const status = effectiveNodeRuntimeStatus(sub, { superseded: subSuperseded, ackAt });
+        const rawSubTurn = turnFields(sub, latestResultByAgent.get(sub.id));
+        const subTurn =
+          (subSuperseded || subAckCleared) && rawSubTurn.turnOutcome === "failed"
+            ? { ...rawSubTurn, turnOutcome: "canceled" as const }
+            : rawSubTurn;
         return {
           createdAt: sub.agent.createdAt,
           item: {
@@ -1731,36 +1973,20 @@ export function buildWorkspaceBoardSnapshot(input: {
             status,
             pendingPermissionCount: subPerms.length,
             lastError: subErr,
+            ...(subSuperseded ? { errorSuperseded: true } : {}),
             lastActivityAt: sub.lastActivityAt,
             archived: sub.archived,
             provider: sub.agent.provider,
             model: sub.agent.model ?? null,
             modeId: sub.agent.currentModeId ?? null,
-            ...turnFields(sub, latestResultByAgent.get(sub.id)),
+            ...subTurn,
           } satisfies MatterSubagentItem,
         };
       })
-      .sort((a, b) => {
-        const aRank =
-          a.item.pendingPermissionCount > 0
-            ? 0
-            : a.item.status === "initializing"
-              ? 1
-              : a.item.status === "running"
-                ? 2
-                : 3;
-        const bRank =
-          b.item.pendingPermissionCount > 0
-            ? 0
-            : b.item.status === "initializing"
-              ? 1
-              : b.item.status === "running"
-                ? 2
-                : 3;
-        if (aRank !== bRank) return aRank - bRank;
-        const createdDiff = parseIsoMs(b.createdAt) - parseIsoMs(a.createdAt);
+      .sort((left, right) => {
+        const createdDiff = parseIsoMs(left.createdAt) - parseIsoMs(right.createdAt);
         if (createdDiff !== 0) return createdDiff;
-        return a.item.agentId.localeCompare(b.item.agentId);
+        return left.item.agentId.localeCompare(right.item.agentId);
       })
       .map(({ item }) => item);
 
@@ -1792,7 +2018,11 @@ export function buildWorkspaceBoardSnapshot(input: {
           .map((candidate) => turnFields(candidate, latestResultByAgent.get(candidate.id)).turnEndedAt)
           .filter((value): value is string => Boolean(value));
         const failedCount = batchNodes.filter(
-          (candidate) => candidate.runtime?.lastTurnOutcome === "failed" || runtimeStatus(candidate.agent) === "error",
+          (candidate) =>
+            effectiveNodeRuntimeStatus(candidate, {
+              superseded: supersededErrorIds.has(candidate.id),
+              ackAt,
+            }) === "error",
         ).length;
         const canceledCount = batchNodes.filter(
           (candidate) => candidate.runtime?.lastTurnOutcome === "canceled",
@@ -1834,7 +2064,13 @@ export function buildWorkspaceBoardSnapshot(input: {
         endedAt: !anyRunning && ends.length === batchNodes.length ? ends.sort((a, b) => parseIsoMs(b) - parseIsoMs(a))[0] ?? null : null,
         wallDurationMs: null,
         completedCount: batchNodes.filter((candidate) => candidate.runtime?.lastTurnOutcome === "completed").length,
-        failedCount: batchNodes.filter((candidate) => candidate.runtime?.lastTurnOutcome === "failed").length,
+        failedCount: batchNodes.filter(
+          (candidate) =>
+            effectiveNodeRuntimeStatus(candidate, {
+              superseded: supersededErrorIds.has(candidate.id),
+              ackAt,
+            }) === "error",
+        ).length,
         canceledCount: batchNodes.filter((candidate) => candidate.runtime?.lastTurnOutcome === "canceled").length,
       });
     }
@@ -1859,7 +2095,15 @@ export function buildWorkspaceBoardSnapshot(input: {
         ? descendants.map(({ node: sub }) => sub)
         : [node, ...descendants.map(({ node: sub }) => sub)];
     const executors = executorNodes.map((execNode) =>
-      buildExecutorRecord(execNode, matterId, waveByAgent, latestResultByAgent),
+      buildExecutorRecord(
+        execNode,
+        matterId,
+        waveByAgent,
+        latestResultByAgent,
+        supersededErrorIds,
+        activeErrorNodeIds,
+        ackAt,
+      ),
     );
     const acceptance = buildMatterAcceptanceSummary({
       executors,
@@ -1867,12 +2111,19 @@ export function buildWorkspaceBoardSnapshot(input: {
       results: matterResults,
       hasBlockingAttention: cardStatus === "waiting_user" || cardStatus === "error",
       archived: cardArchived,
+      matterStatus: cardStatus,
+      hasActivePrimary: groupNodes.some((candidate) => !candidate.archived && isAgentRunning(candidate.agent)),
     });
 
     const primaryAttention = attentions[0] ?? null;
     const priorAutoSummary = persisted?.autoSummary && node.agent.activeTurn && !node.runtime;
-    const reportedSummary = node.runtime?.lastTurnOutcome === "failed"
-      ? nonEmptyString(node.runtime.lastError)
+    const primaryHasLiveTurnError =
+      activeErrorNodeIds.has(node.id) &&
+      hasActiveRuntimeTurnFailure(node, ackAt) &&
+      !isNodeSelfRecoveredFromError(node) &&
+      !supersededErrorIds.has(node.id);
+    const reportedSummary = primaryHasLiveTurnError
+      ? nonEmptyString(node.runtime?.lastError)
       : priorAutoSummary ? null : nonEmptyString(persisted?.summary);
     const summary = reportedSummary
       ? { text: reportedSummary }
@@ -1887,16 +2138,64 @@ export function buildWorkspaceBoardSnapshot(input: {
     const cardTitle = nonEmptyString(persisted?.title) ?? sharedLabelTitle ?? node.title;
     const cardTitleMessage =
       nonEmptyString(persisted?.title) || sharedLabelTitle ? undefined : node.titleMessage;
+    const hasUnsupersededHostLiveError = (candidate: AgentNode): boolean =>
+      !candidate.archived &&
+      !supersededErrorIds.has(candidate.id) &&
+      !isNodeSelfRecoveredFromError(candidate) &&
+      hasHostLiveError(candidate.agent);
+    const hasActiveNodeLiveError = (candidate: AgentNode): boolean => {
+      if (candidate.archived || supersededErrorIds.has(candidate.id)) return false;
+      if (effectiveNodeRuntimeStatus(candidate, { ackAt }) !== "error") return false;
+      return activeErrorNodeIds.has(candidate.id) || hasUnsupersededHostLiveError(candidate);
+    };
     const hasLiveError =
-      groupNodes.some((candidate) => !candidate.archived && runtimeStatus(candidate.agent) === "error") ||
-      descendants.some(({ node: sub }) => !sub.archived && runtimeStatus(sub.agent) === "error");
+      groupNodes.some(hasActiveNodeLiveError) ||
+      descendants.some(({ node: sub }) => hasActiveNodeLiveError(sub));
+    const resolveCardNodeStatus = (candidate: AgentNode): AgentRuntimeStatus => {
+      const superseded = supersededErrorIds.has(candidate.id);
+      const status = effectiveNodeRuntimeStatus(candidate, { superseded, ackAt });
+      if (
+        !candidate.archived &&
+        status === "error" &&
+        !activeErrorNodeIds.has(candidate.id) &&
+        !hasUnsupersededHostLiveError(candidate)
+      ) {
+        return candidate.agent.status === "closed" ? "closed" : "idle";
+      }
+      return status;
+    };
+    const effectiveCardAgentStatus: AgentRuntimeStatus = (() => {
+      if (!isPeerWorkerGroup) {
+        return resolveCardNodeStatus(node);
+      }
+      const activePeers = groupNodes.filter((candidate) => !candidate.archived);
+      const statusPool = activePeers.length > 0 ? activePeers : groupNodes;
+      const peerStatuses = statusPool.map(resolveCardNodeStatus);
+      if (peerStatuses.includes("running")) return "running";
+      if (peerStatuses.includes("initializing")) return "initializing";
+      if (peerStatuses.includes("error")) return "error";
+      if (peerStatuses.includes("idle")) return "idle";
+      return peerStatuses[0] ?? "closed";
+    })();
     const hasUnread =
       !cardArchived &&
       cardStatus === "done" &&
       [...groupNodes, ...descendants.map(({ node: sub }) => sub)].some(
         (candidate) => !candidate.archived && candidate.agent.attentionReason === "finished",
       );
-    const ownTurn = turnFields(node, latestResultByAgent.get(node.id));
+    const rawOwnTurn = turnFields(node, latestResultByAgent.get(node.id));
+    const ownErrorCleared =
+      supersededErrorIds.has(node.id) ||
+      (!node.archived &&
+        !activeErrorNodeIds.has(node.id) &&
+        !hasUnsupersededHostLiveError(node) &&
+        !isNodeSelfRecoveredFromError(node) &&
+        rawOwnTurn.turnOutcome === "failed" &&
+        effectiveNodeRuntimeStatus(node, { ackAt }) !== "error");
+    const ownTurn =
+      ownErrorCleared && rawOwnTurn.turnOutcome === "failed"
+        ? { ...rawOwnTurn, turnOutcome: null }
+        : rawOwnTurn;
     const visibleAttentions = cardArchived ? [] : attentions;
     const needsUserFlag = cardArchived ? false : cardStatus === "waiting_user" || cardStatus === "error";
     const attentionKind = deriveMatterAttentionKind({
@@ -1912,7 +2211,7 @@ export function buildWorkspaceBoardSnapshot(input: {
       archived: cardArchived,
       needsUser: needsUserFlag,
       reportedStatus: persisted?.reportedStatus ?? null,
-      agentStatus: runtimeStatus(node.agent),
+      agentStatus: effectiveCardAgentStatus,
       hasRunningDescendant,
       hasLiveError,
       hasUnread,
@@ -1920,12 +2219,18 @@ export function buildWorkspaceBoardSnapshot(input: {
       attentions: visibleAttentions,
     });
 
+    const cardParentAgentId = node.effectiveParentId;
+    const cardParentWorkspaceId = cardParentAgentId
+      ? resolveKnownWorkspace(cardParentAgentId)
+      : null;
+
     matters.push({
       matterId,
       agentId: node.id,
       leadAgentId: resolvedLeadAgentId,
       ...(isPeerWorkerGroup ? { isPeerWorkerGroup: true } : {}),
-      parentAgentId: node.effectiveParentId,
+      parentAgentId: cardParentAgentId,
+      parentWorkspaceId: cardParentWorkspaceId,
       rootAgentId: effectiveRootAgentId ?? node.rootHintId,
       workspaceId: cardWorkspace,
       title: cardTitle,
@@ -1961,7 +2266,7 @@ export function buildWorkspaceBoardSnapshot(input: {
       statusChangedAt,
       completedAt,
       archivedAt: cardArchivedAt,
-      agentStatus: runtimeStatus(node.agent),
+      agentStatus: effectiveCardAgentStatus,
       archived: cardArchived,
       paseoArchived,
       hidden: persisted?.hidden === true,

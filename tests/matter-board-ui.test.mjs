@@ -605,7 +605,7 @@ test("resolveMatter uses snapshot effectiveRootAgentId, cross-workspace writes u
   await flush();
   assert.deepEqual(writeCalls, [
     ["send", { workspaceId: "ws", agentId: "lead-cross", message: "cross prompt" }],
-    ["send", { workspaceId: "ws", agentId: "lead-cross", message: t("adoptRecommendationMessage", { recommendation: "Option A" }) }],
+    ["send", { workspaceId: "ws", agentId: "lead-cross", message: t("adoptRecommendationMessage", { recommendation: "Option A" }), matterId: "m-cross", adoptRecommendation: true }],
     ["stop", { workspaceId: "ws", agentId: "lead-cross", matterId: "m-cross", expectedTurns: { "lead-cross": "t-1" } }],
     ["unarchive", { workspaceId: "ws", agentId: "lead-cross", matterId: "m-cross" }],
   ]);

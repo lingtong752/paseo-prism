@@ -160,6 +160,7 @@ export interface BatchAgent extends AgentClock {
   error?: string | null;
   matterId?: string | null;
   matterTitle?: string | null;
+  matterOpen?: boolean;
 }
 
 export interface SummarizeBatchPurposeOptions {
@@ -595,6 +596,55 @@ export function agentElapsedMs(
   });
 }
 
+function normalizedMatterId(agent: Pick<BatchAgent, "matterId">): string | null {
+  const value = agent.matterId?.trim();
+  return value ? value : null;
+}
+
+function isOpenMatterAgent(agent: Pick<BatchAgent, "matterId" | "matterOpen">): boolean {
+  return Boolean(normalizedMatterId(agent)) && agent.matterOpen === true;
+}
+
+function collectOpenMatterMemberIds(
+  roots: readonly BatchAgent[],
+  nestedChildren: (parentId: string) => readonly BatchAgent[],
+  openMatterIds: ReadonlySet<string>,
+  trackedIds: ReadonlySet<string>,
+  excludedIds: ReadonlySet<string>,
+  isActive: (agent: BatchAgent) => boolean,
+): Set<string> {
+  const preserved = new Set<string>();
+  if (openMatterIds.size === 0) return preserved;
+  for (const parent of roots) {
+    if (excludedIds.has(parent.id)) continue;
+    const parentMatterId = normalizedMatterId(parent);
+    const nested = nestedChildren(parent.id);
+    const parentMatchesMatter =
+      Boolean(parentMatterId) &&
+      parent.matterOpen === true &&
+      openMatterIds.has(parentMatterId!);
+    if (!parentMatchesMatter) continue;
+    const parentHasActiveChild = nested.some(isActive);
+    const parentIsFinishedWave = !isActive(parent) && !parentHasActiveChild;
+    if (parentIsFinishedWave && parent.tone === "stopped" && !trackedIds.has(parent.id)) {
+      continue;
+    }
+    preserved.add(parent.id);
+    for (const child of nested) {
+      if (excludedIds.has(child.id)) continue;
+      const childMatterId = normalizedMatterId(child);
+      const childConflicting =
+        childMatterId != null &&
+        (childMatterId !== parentMatterId || child.matterOpen === false);
+      if (childConflicting) continue;
+      if (trackedIds.has(child.id) || (parentIsFinishedWave && child.tone === "done")) {
+        preserved.add(child.id);
+      }
+    }
+  }
+  return preserved;
+}
+
 export function buildNestedSubagentBatchTree(
   rootId: string,
   agents: readonly BatchAgent[],
@@ -633,12 +683,78 @@ export function buildNestedSubagentBatchTree(
       })),
     ];
   });
+  const treeActiveNodes: BatchAgent[] = [];
+  const activeOpenMatterIds = new Set<string>();
+  const rootById = new Map<string, BatchAgent>();
+  const agentById = new Map<string, BatchAgent>();
+  for (const parent of roots) {
+    rootById.set(parent.id, parent);
+    agentById.set(parent.id, parent);
+    const nested = nestedChildren(parent.id);
+    const activeChildren = nested.filter(active);
+    if (active(parent)) treeActiveNodes.push(parent);
+    for (const child of nested) {
+      agentById.set(child.id, child);
+      if (active(child)) treeActiveNodes.push(child);
+    }
+    const parentMatterId = normalizedMatterId(parent);
+    if ((active(parent) || activeChildren.length > 0) && parentMatterId && parent.matterOpen === true) {
+      activeOpenMatterIds.add(parentMatterId);
+    }
+    for (const child of activeChildren) {
+      const childMatterId = normalizedMatterId(child);
+      if (childMatterId && child.matterOpen === true) {
+        activeOpenMatterIds.add(childMatterId);
+      }
+    }
+  }
+  const matterPreservedIds = collectOpenMatterMemberIds(
+    roots,
+    nestedChildren,
+    activeOpenMatterIds,
+    trackedIds,
+    previousBatch,
+    active,
+  );
   // Carry finished siblings only while a previously tracked agent is still active.
   const continuous = visible.some(a => active(a) && trackedIds.has(a.id));
+  const allActiveInOpenMatter =
+    treeActiveNodes.length > 0 &&
+    activeOpenMatterIds.size > 0 &&
+    treeActiveNodes.every(node => {
+      const matterId = normalizedMatterId(node);
+      if (matterId && node.matterOpen === true && activeOpenMatterIds.has(matterId)) return true;
+      if (node.parentId !== rootId) {
+        const parent = rootById.get(node.parentId);
+        const parentMatterId = parent ? normalizedMatterId(parent) : null;
+        return Boolean(parentMatterId && parent?.matterOpen === true && activeOpenMatterIds.has(parentMatterId));
+      }
+      return false;
+    });
+  const effectiveTrackedIds = new Set<string>();
+  if (continuous) {
+    for (const id of trackedIds) effectiveTrackedIds.add(id);
+  }
+  for (const id of matterPreservedIds) effectiveTrackedIds.add(id);
   const selected = selectCurrentBatchChildIds({
-    candidates: candidates.filter(c => c.isActive ||
-      (!previousBatch.has(c.id) && (continuous || !trackedIds.has(c.id)))),
-    trackedIds: continuous ? trackedIds : new Set(),
+    candidates: candidates.filter(c => {
+      if (c.isActive) return true;
+      if (previousBatch.has(c.id)) return false;
+      if (matterPreservedIds.has(c.id)) return true;
+      const agent = agentById.get(c.id);
+      if (agent) {
+        const matterId = normalizedMatterId(agent);
+        const excludedMatter =
+          matterId != null &&
+          (agent.matterOpen === false ||
+            ((agent.matterOpen === true || activeOpenMatterIds.size > 0) &&
+              !activeOpenMatterIds.has(matterId)));
+        if (excludedMatter && !(continuous && trackedIds.has(c.id))) return false;
+        if (!matterId && allActiveInOpenMatter && !(continuous && trackedIds.has(c.id))) return false;
+      }
+      return continuous || !trackedIds.has(c.id);
+    }),
+    trackedIds: effectiveTrackedIds,
   });
   const ids = selected.totalCount ? new Set(selected.orderedIds) : keepFinished ? trackedIds : new Set<string>();
   const byTime = (a: BatchAgent, b: BatchAgent) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id);
@@ -692,6 +808,19 @@ export function sessionBatch(
 ): SessionBatch {
   const old = new Map(previous.rows.map(row => [row.id, row]));
   const visible = agents.filter(agent => !agent.archived);
+  const visibleById = new Map(visible.map(agent => [agent.id, agent]));
+  const byParent = new Map<string, BatchAgent[]>();
+  for (const agent of visible) {
+    const list = byParent.get(agent.parentId) ?? [];
+    list.push(agent);
+    byParent.set(agent.parentId, list);
+  }
+  const rootChildren = byParent.get(rootId) ?? [];
+  const directRootIds = new Set(rootChildren.map(agent => agent.id));
+  const inRootTree = (agent: BatchAgent) =>
+    agent.parentId === rootId || directRootIds.has(agent.parentId);
+  const nestedChildren = (parentId: string) =>
+    parentId === rootId ? [] : (byParent.get(parentId) ?? []).filter(child => child.id !== parentId && child.id !== rootId);
   const sameTurn = (agent: BatchAgent, earlier: TreeRow | undefined) =>
     !!earlier && earlier.workspaceId === agent.workspaceId &&
     (!earlier.turnId || !agent.turnId || earlier.turnId === agent.turnId);
@@ -718,14 +847,117 @@ export function sessionBatch(
   });
   const hasNewActive = activeInWindow.some(agent => !sameTurn(agent, old.get(agent.id)));
   const sameBoundary = previous.boundary === boundary || previous.boundary == null;
-  const retain = old.size > 0 && (
+  const baseRetain = old.size > 0 && (
     liveContinuous ||
     (sameBoundary
       ? (!activeInWindow.length || activeContinuous)
       : (settledFromLive && !hasNewActive))
   );
 
-  const baseCurrent = visible.filter(agent => (retain && old.has(agent.id)) || inWindow(agent));
+  const previousOpenMatterIds = new Set<string>();
+  const closedInPreviousMatterIds = new Set<string>();
+  for (const row of previous.rows) {
+    const matterId = normalizedMatterId(row);
+    if (!matterId) continue;
+    if (row.matterOpen === false) closedInPreviousMatterIds.add(matterId);
+    else previousOpenMatterIds.add(matterId);
+  }
+
+  const activeOpenMatterIds = new Set<string>();
+  for (const agent of activeInWindow) {
+    if (!inRootTree(agent)) continue;
+    const matterId = normalizedMatterId(agent);
+    if (matterId && agent.matterOpen === true) {
+      activeOpenMatterIds.add(matterId);
+    } else if (agent.parentId !== rootId) {
+      const parent = visibleById.get(agent.parentId);
+      const parentMatterId = parent ? normalizedMatterId(parent) : null;
+      if (parentMatterId && parent?.matterOpen === true) {
+        activeOpenMatterIds.add(parentMatterId);
+      }
+    }
+  }
+
+  let shortBatchLatest: BatchAgent | undefined;
+  if (!activeInWindow.length && boundaryAtMs != null) {
+    const finishedInWindow = visible.filter(agent =>
+      inRootTree(agent) &&
+      (Boolean(agent.turnBatchId) || isOpenMatterAgent(agent)) &&
+      agent.turnStartedAtMs != null &&
+      agent.turnStartedAtMs >= boundaryAtMs &&
+      agent.turnEndedAtMs != null &&
+      !previous.prior.has(agent.id),
+    );
+    const candidate = finishedInWindow
+      .filter(agent => agent.parentId === rootId)
+      .sort((left, right) => right.turnEndedAtMs! - left.turnEndedAtMs!)[0];
+    if (
+      candidate &&
+      !sameTurn(candidate, old.get(candidate.id)) &&
+      (!baseRetain || previous.rows.every(row =>
+        !isLiveTone(row.tone) && (row.turnEndedAtMs ?? Infinity) < candidate.turnEndedAtMs!))
+    ) {
+      shortBatchLatest = candidate;
+    }
+  }
+  const shortBatchOpenMatterId =
+    shortBatchLatest && shortBatchLatest.matterOpen === true
+      ? normalizedMatterId(shortBatchLatest)
+      : null;
+
+  const continuingMatterIds = new Set<string>();
+  if (old.size > 0) {
+    for (const matterId of activeOpenMatterIds) {
+      if (previousOpenMatterIds.has(matterId) && !closedInPreviousMatterIds.has(matterId)) {
+        continuingMatterIds.add(matterId);
+      }
+    }
+    if (
+      shortBatchOpenMatterId &&
+      previousOpenMatterIds.has(shortBatchOpenMatterId) &&
+      !closedInPreviousMatterIds.has(shortBatchOpenMatterId)
+    ) {
+      continuingMatterIds.add(shortBatchOpenMatterId);
+    }
+  }
+  const matterContinuous = continuingMatterIds.size > 0;
+  const retain = baseRetain || matterContinuous;
+
+  const expandOpenMatterIds = new Set<string>();
+  for (const matterId of activeOpenMatterIds) {
+    if (!closedInPreviousMatterIds.has(matterId)) expandOpenMatterIds.add(matterId);
+  }
+  if (!activeInWindow.length && shortBatchOpenMatterId && !closedInPreviousMatterIds.has(shortBatchOpenMatterId)) {
+    expandOpenMatterIds.add(shortBatchOpenMatterId);
+  }
+  const openMatterMemberIds = collectOpenMatterMemberIds(
+    rootChildren,
+    nestedChildren,
+    expandOpenMatterIds,
+    new Set(old.keys()),
+    new Set(),
+    agent => isActiveTone(agent.tone),
+  );
+
+  const retainedOldIds = new Set<string>();
+  if (baseRetain) {
+    for (const id of old.keys()) retainedOldIds.add(id);
+  } else if (matterContinuous) {
+    for (const row of previous.rows) {
+      const rowMatterId = normalizedMatterId(row);
+      const parentRow = old.get(row.parentId);
+      const parentMatterId = parentRow ? normalizedMatterId(parentRow) : null;
+      const rowMatches =
+        openMatterMemberIds.has(row.id) ||
+        (rowMatterId != null && row.matterOpen !== false && continuingMatterIds.has(rowMatterId)) ||
+        (rowMatterId == null && parentMatterId != null && parentRow?.matterOpen !== false && continuingMatterIds.has(parentMatterId));
+      if (rowMatches) retainedOldIds.add(row.id);
+    }
+  }
+
+  const baseCurrent = visible.filter(agent =>
+    retainedOldIds.has(agent.id) || openMatterMemberIds.has(agent.id) || inWindow(agent),
+  );
   const baseCurrentIds = new Set(baseCurrent.map(agent => agent.id));
   const activeParents = new Set<string>();
   const activeBatches = new Map<string, Set<string>>();
@@ -743,23 +975,46 @@ export function sessionBatch(
     (!!agent.turnBatchId && activeBatches.get(agent.parentId)?.has(agent.turnBatchId)),
   );
   const active = current.filter(agent => isActiveTone(agent.tone));
-  const tracked = retain ? new Set(old.keys()) : new Set<string>();
+  const tracked = new Set(retainedOldIds);
   const prior = new Set(previous.prior);
-  if (!retain) for (const id of old.keys()) prior.add(id);
+  for (const id of old.keys()) {
+    if (!retainedOldIds.has(id)) prior.add(id);
+  }
   for (const agent of active) prior.delete(agent.id);
+  for (const id of openMatterMemberIds) {
+    prior.delete(id);
+    tracked.add(id);
+  }
 
   let replacedByShortBatch = false;
   if (!active.length && boundaryAtMs != null) {
-    const finished = current.filter(agent => agent.turnBatchId && agent.turnStartedAtMs != null &&
+    const finished = current.filter(agent =>
+      (Boolean(agent.turnBatchId) || isOpenMatterAgent(agent)) &&
+      agent.turnStartedAtMs != null &&
       agent.turnStartedAtMs >= boundaryAtMs && agent.turnEndedAtMs != null && !prior.has(agent.id));
     const latest = finished.filter(agent => agent.parentId === rootId)
       .sort((left, right) => right.turnEndedAtMs! - left.turnEndedAtMs!)[0];
-    if (latest && !sameTurn(latest, old.get(latest.id)) && (!tracked.size || previous.rows.every(row =>
+    if (latest && !sameTurn(latest, old.get(latest.id)) && (!baseRetain || previous.rows.every(row =>
         !isLiveTone(row.tone) && (row.turnEndedAtMs ?? Infinity) < latest.turnEndedAtMs!))) {
-      replacedByShortBatch = previous.rows.length > 0;
-      tracked.clear();
-      for (const agent of finished) if (agent.turnBatchId === latest.turnBatchId) tracked.add(agent.id);
+      const latestOpenMatterId = latest.matterOpen === true ? normalizedMatterId(latest) : null;
+      const shortBatchContinuesPrevious = Boolean(
+        latestOpenMatterId && continuingMatterIds.has(latestOpenMatterId),
+      );
+      if (!shortBatchContinuesPrevious) {
+        replacedByShortBatch = previous.rows.length > 0;
+        if (replacedByShortBatch) {
+          for (const id of old.keys()) prior.add(id);
+        }
+        tracked.clear();
+        for (const id of openMatterMemberIds) tracked.add(id);
+      }
+      for (const agent of finished) {
+        if (latest.turnBatchId ? agent.turnBatchId === latest.turnBatchId : agent.id === latest.id) {
+          tracked.add(agent.id);
+        }
+      }
       for (const agent of finished) if (tracked.has(agent.parentId)) tracked.add(agent.id);
+      for (const id of tracked) prior.delete(id);
     }
   }
   const batches = new Map<string, Set<string>>();

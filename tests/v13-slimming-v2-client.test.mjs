@@ -913,6 +913,11 @@ test("③ enableVisualReplies 收敛为 Host 单一真源：设置页直写 matt
       "./client/matter/open-agent": { healLegacyCompanionTabs() {} },
       "./client/matter/pill": { createMatterBoardComposerPill: noopFactory },
       "./client/matter/subagent-tree": { createMatterSubagentTreeFooter: noopFactory },
+      "./client/matter/subrepo-diff-panel": {
+        SUBREPO_DIFF_PANEL_ID: "subrepo-diff",
+        createSubrepoDiffPanel: noopFactory,
+        subrepoDiffPanelParamsSchema: z.object({}).passthrough(),
+      },
       "./client/status/sidebar-view": { createStatusFlowSidebarView: noopFactory },
       "./client/status/workspace-badge": { CompanionWorkspaceStatusBadge: "Badge" },
       "./client/visual/card": {

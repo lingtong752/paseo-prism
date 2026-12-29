@@ -1,4 +1,8 @@
 import type { DeliverableEvidence, VerificationStatus } from "../../shared/matter-domain.ts";
+export {
+  mergeTimedDeliverableEvidence,
+  type TimedDeliverableEvidenceInput,
+} from "../../shared/matter-domain.ts";
 
 export interface TimelineEntryLike {
   readonly turnId?: string | null;
@@ -32,7 +36,7 @@ const SHELL_TOOL_NAME_RE =
   /^(?:shell|bash|exec|exec_command|run_command|run_shell|run_shell_command|terminal|cmd|sh|zsh|run_terminal_command)$/i;
 
 const VERIFICATION_COMMAND_RE =
-  /\b(?:typecheck|tsc|vitest|jest|pytest|mocha|ava|tap|unittest|eslint|biome|oxlint|prettier|ruff|mypy|flake8|pylint|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet|build)|node\s+--test|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|tests|typecheck|build|lint|check|verify)(?::[a-zA-Z0-9_-]+)?|make\s+(?:test|check|build|lint)|gradle\s+(?:test|check|build)|mvn\s+(?:test|verify|compile))\b/i;
+  /\b(?:typecheck|tsc|vitest|jest|pytest|mocha|ava|tap|unittest|eslint|biome|oxlint|prettier|ruff|mypy|flake8|pylint|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet|build)|node\s+(?:[^|\n;&]*\s)?--test(?=$|\s)|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|tests|typecheck|build|lint|check|verify)(?::[a-zA-Z0-9_-]+)?|make\s+(?:test|check|build|lint)|gradle\s+(?:test|check|build)|mvn\s+(?:test|verify|compile))\b/i;
 
 const KNOWN_FILE_EXT_RE =
   /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|json|jsonc|md|mdx|css|scss|less|html|htm|svg|py|go|rs|java|kt|swift|rb|php|c|cc|cpp|h|hpp|cs|sh|zsh|bash|sql|yml|yaml|toml|ini|env|vue|svelte|prisma|graphql|gql|proto)$/i;
@@ -173,12 +177,15 @@ function splitVerificationSegments(command: string): string[] {
 
 function classifyCommandCategory(command: string): VerificationCategory {
   const lower = command.toLowerCase();
-  if (/\b(?:typecheck|tsc|mypy)\b/.test(lower)) return "typecheck";
   if (
-    /\b(?:test|tests|vitest|jest|pytest|mocha|ava|tap|unittest|node\s+--test|cargo\s+test|go\s+test)\b/.test(
+    /\b(?:vitest|jest|pytest|mocha|ava|tap|unittest|node\s+(?:[^|\n;&]*\s)?--test(?=$|\s)|cargo\s+test|go\s+test)\b/.test(
       lower,
     )
   ) {
+    return "test";
+  }
+  if (/\b(?:typecheck|tsc|mypy)\b/.test(lower)) return "typecheck";
+  if (/\b(?:test|tests)\b/.test(lower)) {
     return "test";
   }
   if (/\b(?:lint|eslint|biome|oxlint|prettier|clippy|ruff|flake8|pylint|vet)\b/.test(lower)) {
@@ -193,25 +200,102 @@ interface ParsedTestMetrics {
   readonly failed: boolean;
 }
 
-function parseTestMetricsFromText(text: string): ParsedTestMetrics | null {
-  if (!text.trim()) return null;
+interface NodeMetricsBlockState {
+  total: number;
+  passed: number | null;
+  failed: number | null;
+}
 
-  const nodeTests = text.match(/^#\s*tests\s+(\d+)\b/m);
-  const nodePass = text.match(/^#\s*pass\s+(\d+)\b/m);
-  const nodeFail = text.match(/^#\s*fail\s+(\d+)\b/m);
-  if (nodeTests && nodePass) {
-    const total = Number(nodeTests[1]);
-    const passed = Number(nodePass[1]);
-    const failed = nodeFail ? Number(nodeFail[1]) : Math.max(0, total - passed);
-    if (total > 0) {
-      return {
-        summary: failed > 0 ? `${passed}/${total} passed (${failed} failed)` : `${passed}/${total} passed`,
-        failed: failed > 0,
-      };
+interface CompletedNodeMetricsBlock {
+  readonly total: number;
+  readonly passed: number;
+  readonly failed: number;
+}
+
+function stripAnsi(text: string): string {
+  return text.replace(/\u001b\[[0-9;]*m/g, "");
+}
+
+function matchLast(text: string, pattern: RegExp): RegExpExecArray | null {
+  const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+  const globalRe = new RegExp(pattern.source, flags);
+  let last: RegExpExecArray | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = globalRe.exec(text)) !== null) {
+    last = match;
+    if (match[0].length === 0) {
+      globalRe.lastIndex += 1;
     }
   }
+  return last;
+}
 
-  const vitestMatch = text.match(/Tests\s+(?:(\d+)\s+failed\s*\|\s*)?(\d+)\s+passed\s*\((\d+)\)/i);
+function finalizeNodeMetricsBlock(
+  block: NodeMetricsBlockState | null,
+): CompletedNodeMetricsBlock | null {
+  if (!block || block.total <= 0 || block.passed === null) return null;
+  return {
+    total: block.total,
+    passed: block.passed,
+    failed: block.failed ?? Math.max(0, block.total - block.passed),
+  };
+}
+
+function parseLastNodeTestMetrics(cleanText: string): ParsedTestMetrics | null {
+  const lines = cleanText.split(/\r?\n/);
+  let current: NodeMetricsBlockState | null = null;
+  let lastComplete: CompletedNodeMetricsBlock | null = null;
+
+  for (const line of lines) {
+    const testsMatch = line.match(/^\s*[#ℹ]\s*tests\s+(\d+)\b/i);
+    if (testsMatch) {
+      lastComplete = finalizeNodeMetricsBlock(current) ?? lastComplete;
+      current = { total: Number(testsMatch[1]), passed: null, failed: null };
+      continue;
+    }
+    if (!current) continue;
+    const passMatch = line.match(/^\s*[#ℹ]\s*pass\s+(\d+)\b/i);
+    if (passMatch) {
+      current.passed = Number(passMatch[1]);
+      continue;
+    }
+    const failMatch = line.match(/^\s*[#ℹ]\s*fail\s+(\d+)\b/i);
+    if (failMatch) {
+      current.failed = Number(failMatch[1]);
+      continue;
+    }
+    if (
+      /^\s*[#ℹ]\s*(?:suites|cancelled|skipped|todo|duration_ms)\b/i.test(line) ||
+      !line.trim()
+    ) {
+      continue;
+    }
+    lastComplete = finalizeNodeMetricsBlock(current) ?? lastComplete;
+    current = null;
+  }
+  lastComplete = finalizeNodeMetricsBlock(current) ?? lastComplete;
+
+  if (!lastComplete) return null;
+  return {
+    summary:
+      lastComplete.failed > 0
+        ? `${lastComplete.passed}/${lastComplete.total} passed (${lastComplete.failed} failed)`
+        : `${lastComplete.passed}/${lastComplete.total} passed`,
+    failed: lastComplete.failed > 0,
+  };
+}
+
+function parseTestMetricsFromText(text: string): ParsedTestMetrics | null {
+  const clean = stripAnsi(text);
+  if (!clean.trim()) return null;
+
+  const nodeMetrics = parseLastNodeTestMetrics(clean);
+  if (nodeMetrics) return nodeMetrics;
+
+  const vitestMatch = matchLast(
+    clean,
+    /Tests\s+(?:(\d+)\s+failed\s*\|\s*)?(\d+)\s+passed\s*\((\d+)\)/gi,
+  );
   if (vitestMatch) {
     const failed = vitestMatch[1] ? Number(vitestMatch[1]) : 0;
     const passed = Number(vitestMatch[2]);
@@ -222,7 +306,10 @@ function parseTestMetricsFromText(text: string): ParsedTestMetrics | null {
     };
   }
 
-  const jestMatch = text.match(/Tests:\s+(?:(\d+)\s+failed,\s*)?(\d+)\s+passed,\s*(\d+)\s+total/i);
+  const jestMatch = matchLast(
+    clean,
+    /Tests:\s+(?:(\d+)\s+failed,\s*)?(\d+)\s+passed,\s*(\d+)\s+total/gi,
+  );
   if (jestMatch) {
     const failed = jestMatch[1] ? Number(jestMatch[1]) : 0;
     const passed = Number(jestMatch[2]);
@@ -233,7 +320,10 @@ function parseTestMetricsFromText(text: string): ParsedTestMetrics | null {
     };
   }
 
-  const cargoMatch = text.match(/test result:\s*(ok|FAILED)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed/i);
+  const cargoMatch = matchLast(
+    clean,
+    /test result:\s*(ok|FAILED)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed/gi,
+  );
   if (cargoMatch) {
     const passed = Number(cargoMatch[2]);
     const failed = Number(cargoMatch[3]);
@@ -252,7 +342,7 @@ function parseTestMetricsFromText(text: string): ParsedTestMetrics | null {
     };
   }
 
-  const ratioMatch = text.match(/(\d+)\s*\/\s*(\d+)\s*(?:tests?\s*)?(?:passed|passing|通过)/i);
+  const ratioMatch = matchLast(clean, /(\d+)\s*\/\s*(\d+)\s*(?:tests?\s*)?(?:passed|passing|通过)/gi);
   if (ratioMatch) {
     const passed = Number(ratioMatch[1]);
     const total = Number(ratioMatch[2]);
@@ -265,7 +355,7 @@ function parseTestMetricsFromText(text: string): ParsedTestMetrics | null {
     }
   }
 
-  const passedFirst = text.match(/(\d+)\s+passed\s*[,;·]\s*(\d+)\s+failed/i);
+  const passedFirst = matchLast(clean, /(\d+)\s+passed\s*[,;·]\s*(\d+)\s+failed/gi);
   if (passedFirst) {
     const passed = Number(passedFirst[1]);
     const failed = Number(passedFirst[2]);
@@ -276,7 +366,7 @@ function parseTestMetricsFromText(text: string): ParsedTestMetrics | null {
     };
   }
 
-  const failedFirst = text.match(/(\d+)\s+failed\s*[,;·]\s*(\d+)\s+passed/i);
+  const failedFirst = matchLast(clean, /(\d+)\s+failed\s*[,;·]\s*(\d+)\s+passed/gi);
   if (failedFirst) {
     const failed = Number(failedFirst[1]);
     const passed = Number(failedFirst[2]);
@@ -287,7 +377,7 @@ function parseTestMetricsFromText(text: string): ParsedTestMetrics | null {
     };
   }
 
-  const failedOnly = text.match(/\b([1-9]\d*)\s+(?:tests?\s+)?failed\b/i);
+  const failedOnly = matchLast(clean, /\b([1-9]\d*)\s+(?:tests?\s+)?failed\b/gi);
   if (failedOnly) {
     return {
       summary: `${failedOnly[1]} failed`,
@@ -296,8 +386,8 @@ function parseTestMetricsFromText(text: string): ParsedTestMetrics | null {
   }
 
   const passedOnly =
-    text.match(/\b(\d+)\s+(?:tests?\s+)?passed\b/i) ??
-    text.match(/(\d+)\s*(?:个|条|项)?(?:单测|测试|用例)(?:全部)?通过/);
+    matchLast(clean, /\b(\d+)\s+(?:tests?\s+)?passed\b/gi) ??
+    matchLast(clean, /(\d+)\s*(?:个|条|项)?(?:单测|测试|用例)(?:全部)?通过/g);
   if (passedOnly && Number(passedOnly[1]) > 0) {
     return {
       summary: `${passedOnly[1]} passed`,
@@ -308,15 +398,28 @@ function parseTestMetricsFromText(text: string): ParsedTestMetrics | null {
   return null;
 }
 
-function outputIndicatesFailure(output: string): boolean {
-  if (!output.trim()) return false;
+function outputIndicatesHardFailure(
+  output: string,
+  options?: { readonly includeTypeScriptErrors?: boolean },
+): boolean {
+  const clean = stripAnsi(output);
+  if (!clean.trim()) return false;
+  const includeTypeScriptErrors = options?.includeTypeScriptErrors !== false;
   return (
-    /\berror TS\d+:/i.test(output) ||
-    /^#\s*fail\s+[1-9]\d*\b/m.test(output) ||
-    /test result:\s*FAILED/i.test(output) ||
-    /\b[1-9]\d*\s+(?:tests?\s+)?failed\b/i.test(output) ||
-    /^FAIL\s+\S+/m.test(output) ||
-    /\bCommand failed\b/i.test(output)
+    (includeTypeScriptErrors && /\berror TS\d+:/i.test(clean)) ||
+    /^\s*[#ℹ]\s*fail\s+[1-9]\d*\b/m.test(clean) ||
+    /test result:\s*FAILED/i.test(clean)
+  );
+}
+
+function outputIndicatesFailure(output: string): boolean {
+  const clean = stripAnsi(output);
+  if (!clean.trim()) return false;
+  return (
+    outputIndicatesHardFailure(clean) ||
+    /\b[1-9]\d*\s+(?:tests?\s+)?failed\b/i.test(clean) ||
+    /^FAIL\s+\S+/m.test(clean) ||
+    /\bCommand failed\b/i.test(clean)
   );
 }
 
@@ -521,6 +624,7 @@ export function extractDeliverableEvidence(
 
   const categoryStatus = new Map<VerificationCategory, "passed" | "failed">();
   let latestTestMetrics: ParsedTestMetrics | null = null;
+  let latestTestMetricsCategory: VerificationCategory | null = null;
   let assistantFallbackText = "";
 
   const entries = selectRelevantEntries(
@@ -625,35 +729,65 @@ export function extractDeliverableEvidence(
         addUniqueCapped(commands, commandsSeen, segment, MAX_COMMANDS);
       }
 
-      const parsedMetrics = parseTestMetricsFromText(run.output);
+      const segmentCategories = segments.map((segment) => classifyCommandCategory(segment));
+      const hasTypecheckCategory = segmentCategories.includes("typecheck");
+      const hasTestCategory = segmentCategories.includes("test");
+      const metricsCategory: VerificationCategory | null = hasTestCategory
+        ? "test"
+        : segmentCategories.includes("other")
+          ? "other"
+          : null;
+      const cleanOutput = stripAnsi(run.output);
+      const parsedMetrics = metricsCategory ? parseTestMetricsFromText(cleanOutput) : null;
       if (parsedMetrics) {
         latestTestMetrics = parsedMetrics;
+        latestTestMetricsCategory = metricsCategory;
       }
+
+      const trustedPassedMetrics =
+        !run.failedStatus &&
+        typeof run.exitCode === "number" &&
+        run.exitCode === 0 &&
+        Boolean(parsedMetrics && !parsedMetrics.failed);
 
       const runFailed =
         run.failedStatus ||
         (typeof run.exitCode === "number" && run.exitCode !== 0) ||
         Boolean(parsedMetrics?.failed) ||
-        outputIndicatesFailure(run.output);
+        (trustedPassedMetrics
+          ? outputIndicatesHardFailure(cleanOutput, {
+              includeTypeScriptErrors: hasTypecheckCategory,
+            })
+          : outputIndicatesFailure(cleanOutput));
 
       if (!runFailed) {
-        for (const segment of segments) {
-          const category = classifyCommandCategory(segment);
+        for (const category of segmentCategories) {
           categoryStatus.set(category, "passed");
-          if (category === "test" && !parsedMetrics && latestTestMetrics?.failed) {
-            latestTestMetrics = null;
-          }
         }
-      } else if (/\berror TS\d+:/i.test(run.output)) {
+        if (
+          !parsedMetrics &&
+          latestTestMetrics?.failed &&
+          (hasTestCategory ||
+            (latestTestMetricsCategory !== null &&
+              segmentCategories.includes(latestTestMetricsCategory)))
+        ) {
+          latestTestMetrics = null;
+          latestTestMetricsCategory = null;
+        }
+      } else if (hasTypecheckCategory && /\berror TS\d+:/i.test(cleanOutput)) {
         categoryStatus.set("typecheck", "failed");
-      } else if (parsedMetrics?.failed) {
+      } else if (hasTestCategory && parsedMetrics?.failed) {
         categoryStatus.set("test", "failed");
       } else {
-        const lastSegment = segments[segments.length - 1];
-        const failedCategory = classifyCommandCategory(lastSegment);
+        const failedCategory = segmentCategories[segmentCategories.length - 1];
         categoryStatus.set(failedCategory, "failed");
-        if (failedCategory === "test" && !parsedMetrics && latestTestMetrics && !latestTestMetrics.failed) {
+        if (
+          (failedCategory === "test" || failedCategory === latestTestMetricsCategory) &&
+          latestTestMetrics &&
+          !latestTestMetrics.failed
+        ) {
           latestTestMetrics = null;
+          latestTestMetricsCategory = null;
         }
       }
     }
@@ -733,6 +867,14 @@ export function extractDeliverableEvidence(
   }
 
   let testSummary: string | null = latestTestMetrics?.summary ?? null;
+  if (
+    verificationStatus === "failed" &&
+    latestTestMetrics &&
+    !latestTestMetrics.failed &&
+    failedCategories.length > 0
+  ) {
+    testSummary = defaultSummaryForCategory(failedCategories[0], true);
+  }
   if (!testSummary) {
     if (failedCategories.length > 0) {
       testSummary = defaultSummaryForCategory(failedCategories[0], true);

@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
+import ts from "typescript";
 import * as sdk from "@getpaseo/plugin";
 import { z } from "zod";
 import * as chatTypographySettings from "../shared/chat-typography-settings.ts";
@@ -248,6 +249,11 @@ test("A.1 关总开关彻底退场：shouldTransform 拒绝、index.client 动�
         "./client/matter/open-agent": { healLegacyCompanionTabs() {} },
         "./client/matter/pill": { createMatterBoardComposerPill: noopFactory },
         "./client/matter/subagent-tree": { createMatterSubagentTreeFooter: noopFactory },
+        "./client/matter/subrepo-diff-panel": {
+          SUBREPO_DIFF_PANEL_ID: "subrepo-diff",
+          createSubrepoDiffPanel: noopFactory,
+          subrepoDiffPanelParamsSchema: z.object({}).passthrough(),
+        },
         "./client/status/sidebar-view": { createStatusFlowSidebarView: noopFactory },
         "./client/status/workspace-badge": { CompanionWorkspaceStatusBadge: "WorkspaceBadge" },
         "./client/visual/card": { createVisualDemo: () => ({}), VisualReplyCard: "VisualReplyCard" },
@@ -517,6 +523,11 @@ test("P1-3 冷启动零劫持与零 FOUC：loading 态不注册 transformer、�
         "./client/matter/open-agent": { healLegacyCompanionTabs() {} },
         "./client/matter/pill": { createMatterBoardComposerPill: noopFactory },
         "./client/matter/subagent-tree": { createMatterSubagentTreeFooter: noopFactory },
+        "./client/matter/subrepo-diff-panel": {
+          SUBREPO_DIFF_PANEL_ID: "subrepo-diff",
+          createSubrepoDiffPanel: noopFactory,
+          subrepoDiffPanelParamsSchema: z.object({}).passthrough(),
+        },
         "./client/status/sidebar-view": { createStatusFlowSidebarView: noopFactory },
         "./client/status/workspace-badge": { CompanionWorkspaceStatusBadge: "WorkspaceBadge" },
         "./client/visual/card": { createVisualDemo: () => ({}), VisualReplyCard: "VisualReplyCard" },
@@ -1170,6 +1181,7 @@ test("P2-5 client-harness resolveLocalModulePath：自动解析目录模块 ./ho
         "@getpaseo/plugin": sdk,
         zod: { z },
         react: harness.react,
+        "react-native": { View: "View" },
         "@getpaseo/plugin/client": host.clientModule,
         "../shared/chat-typography-settings": chatTypographySettings,
       },
@@ -1186,5 +1198,454 @@ test("P2-5 client-harness resolveLocalModulePath：自动解析目录模块 ./ho
   } finally {
     harness.unmount();
     clearTranspileCache();
+  }
+});
+
+// ============================================================================
+// 8. 统一门禁 3: React / React Native 真实运行时边界 AST 门禁
+//    防止假测试桩掩盖 React.memo/forwardRef 对象误判、RN 裸文本崩溃、Web 专属属性与非法样式单位
+// ============================================================================
+
+function findReactAndRnRuntimeViolations(source, fileName) {
+  const sf = ts.createSourceFile(
+    fileName,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+  );
+  const jsxComponentNames = new Set();
+  const violations = [];
+  const skipStyleChecks =
+    fileName.startsWith("client/host-compat/") ||
+    fileName.endsWith("theme-doc.ts") ||
+    fileName.endsWith("demo.ts");
+
+  function lineOf(node) {
+    return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+  }
+
+  function collectJsxNames(node) {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const tag = node.tagName.getText(sf);
+      if (/^[A-Z][A-Za-z0-9_]*$/.test(tag)) {
+        jsxComponentNames.add(tag);
+      }
+    }
+    ts.forEachChild(node, collectJsxNames);
+  }
+  collectJsxNames(sf);
+
+  const rnCoreComponents = new Set(["View", "Text", "Pressable", "ScrollView", "TextInput", "FlatList"]);
+  const rnContainerComponents = new Set(["View", "Pressable", "ScrollView"]);
+  const webOnlyProps = new Set(["onClick", "className", "htmlFor", "aria-label"]);
+  const forbiddenTryHooks = new Set(["useRpc", "useSubscription"]);
+
+  function visit(node, insideTryBlock = false) {
+    if (ts.isTryStatement(node)) {
+      visit(node.tryBlock, true);
+      if (node.catchClause) visit(node.catchClause, insideTryBlock);
+      if (node.finallyBlock) visit(node.finallyBlock, insideTryBlock);
+      return;
+    }
+
+    if (
+      insideTryBlock &&
+      ts.isCallExpression(node)
+    ) {
+      const calleeName = ts.isIdentifier(node.expression)
+        ? node.expression.text
+        : ts.isPropertyAccessExpression(node.expression)
+          ? node.expression.name.text
+          : null;
+      if (calleeName && forbiddenTryHooks.has(calleeName)) {
+        violations.push(
+          `${fileName}:${lineOf(node)} 禁止在 try 块内直接调用 ${calleeName}（违反 React Rules of Hooks，请改用 ErrorBoundary 或独立子组件）`,
+        );
+      }
+    }
+
+    const nextInsideTryBlock =
+      ts.isFunctionDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isArrowFunction(node) ||
+      ts.isMethodDeclaration(node)
+        ? false
+        : insideTryBlock;
+
+    if (
+      ts.isBinaryExpression(node) &&
+      [
+        ts.SyntaxKind.EqualsEqualsToken,
+        ts.SyntaxKind.EqualsEqualsEqualsToken,
+        ts.SyntaxKind.ExclamationEqualsToken,
+        ts.SyntaxKind.ExclamationEqualsEqualsToken,
+      ].includes(node.operatorToken.kind)
+    ) {
+      const pair = [
+        [node.left, node.right],
+        [node.right, node.left],
+      ];
+      for (const [lhs, rhs] of pair) {
+        if (
+          ts.isTypeOfExpression(lhs) &&
+          ts.isIdentifier(lhs.expression) &&
+          ts.isStringLiteral(rhs) &&
+          rhs.text === "function" &&
+          jsxComponentNames.has(lhs.expression.text)
+        ) {
+          violations.push(
+            `${fileName}:${lineOf(node)} 禁止用 typeof ${lhs.expression.text} === "function" 判断 JSX 组件（React.memo/forwardRef 真实运行时为 object）`,
+          );
+        }
+      }
+    }
+
+    if (ts.isJsxElement(node)) {
+      const tag = node.openingElement.tagName.getText(sf);
+      if (rnContainerComponents.has(tag)) {
+        for (const ch of node.children) {
+          if (ts.isJsxText(ch) && ch.getText(sf).replace(/\s+/g, "").length > 0) {
+            violations.push(`${fileName}:${lineOf(ch)} <${tag}> 内禁止直接放置裸文本，必须包裹在 <Text> 中`);
+          }
+          if (ts.isJsxExpression(ch) && ch.expression) {
+            if (ts.isStringLiteral(ch.expression) || ts.isNoSubstitutionTemplateLiteral(ch.expression)) {
+              violations.push(`${fileName}:${lineOf(ch)} <${tag}> 内禁止直接渲染字符串字面量，必须包裹在 <Text> 中`);
+            }
+          }
+        }
+      }
+      if (rnCoreComponents.has(tag)) {
+        for (const attr of node.openingElement.attributes.properties) {
+          if (ts.isJsxAttribute(attr) && webOnlyProps.has(attr.name.getText(sf))) {
+            violations.push(`${fileName}:${lineOf(attr)} React Native 组件 <${tag}> 禁止使用 Web 专属属性 ${attr.name.getText(sf)}`);
+          }
+        }
+      }
+    }
+
+    if (ts.isJsxSelfClosingElement(node)) {
+      const tag = node.tagName.getText(sf);
+      if (rnCoreComponents.has(tag)) {
+        for (const attr of node.attributes.properties) {
+          if (ts.isJsxAttribute(attr) && webOnlyProps.has(attr.name.getText(sf))) {
+            violations.push(`${fileName}:${lineOf(attr)} React Native 组件 <${tag}> 禁止使用 Web 专属属性 ${attr.name.getText(sf)}`);
+          }
+        }
+      }
+    }
+
+    if (!skipStyleChecks && ts.isPropertyAssignment(node) && ts.isIdentifier(node.name)) {
+      const propName = node.name.text;
+      if (
+        propName === "fontWeight" &&
+        ts.isNumericLiteral(node.initializer)
+      ) {
+        violations.push(`${fileName}:${lineOf(node)} React Native fontWeight 应使用字符串（如 "600"），禁止裸数字`);
+      }
+      if (
+        /^(fontSize|lineHeight|padding|paddingHorizontal|paddingVertical|paddingTop|paddingBottom|paddingLeft|paddingRight|margin|marginTop|marginBottom|marginLeft|marginRight|borderRadius|borderWidth|gap|rowGap|columnGap|minHeight|maxHeight|minWidth|maxWidth)$/.test(
+          propName,
+        ) &&
+        ts.isStringLiteral(node.initializer) &&
+        /px$/i.test(node.initializer.text.trim())
+      ) {
+        violations.push(`${fileName}:${lineOf(node)} React Native 样式 ${propName} 禁止使用 px 字符串`);
+      }
+    }
+
+    ts.forEachChild(node, (child) => visit(child, nextInsideTryBlock));
+  }
+
+  visit(sf);
+  return violations;
+}
+
+test("统一门禁：全仓客户端源码通过 React.memo/forwardRef 与 React Native 运行时边界 AST 校验", () => {
+  // 自检：确保门禁能精确拦截已知线上缺陷模式
+  assert.equal(
+    findReactAndRnRuntimeViolations(
+      'const x = typeof GlobalInboxPanel === "function" ? <GlobalInboxPanel /> : null;',
+      "sample.tsx",
+    ).length,
+    1,
+  );
+  assert.equal(
+    findReactAndRnRuntimeViolations("const x = <View>bare text</View>;", "sample.tsx").length,
+    1,
+  );
+  assert.equal(
+    findReactAndRnRuntimeViolations('const x = <Pressable onClick={() => {}} />;', "sample.tsx").length,
+    1,
+  );
+  assert.equal(
+    findReactAndRnRuntimeViolations('const s = { fontSize: "12px", fontWeight: 600 };', "sample.tsx").length,
+    2,
+  );
+  assert.equal(
+    findReactAndRnRuntimeViolations(
+      'const x = GlobalInboxPanel ? <GlobalInboxPanel /> : null; const ok = <View><Text>hi</Text></View>;',
+      "sample.tsx",
+    ).length,
+    0,
+  );
+  assert.equal(
+    findReactAndRnRuntimeViolations(
+      "function Bad() { try { return useRpc(contract); } catch { return null; } }",
+      "sample.tsx",
+    ).length,
+    1,
+    "必须拦截 try 块内直接调用 useRpc",
+  );
+  assert.equal(
+    findReactAndRnRuntimeViolations(
+      "function BadSub() { try { return useSubscription(contract, {}, () => {}); } catch { return null; } }",
+      "sample.tsx",
+    ).length,
+    1,
+    "必须拦截 try 块内直接调用 useSubscription",
+  );
+  assert.equal(
+    findReactAndRnRuntimeViolations(
+      "function Good() { const rpc = useRpc(contract); try { return rpc(); } catch { return null; } }",
+      "sample.tsx",
+    ).length,
+    0,
+    "允许在 try 块外调用 useRpc、仅在 try 块内调用返回的 invoker",
+  );
+
+  const clientSourceFiles = [
+    join(REPO_ROOT, "index.client.tsx"),
+    ...listFilesRecursive(
+      join(REPO_ROOT, "client"),
+      (absPath) => absPath.endsWith(".ts") || absPath.endsWith(".tsx"),
+    ).sort(),
+  ];
+  const violations = [];
+  for (const absPath of clientSourceFiles) {
+    const relPath = relative(REPO_ROOT, absPath).split("\\").join("/");
+    const source = readFileSync(absPath, "utf8");
+    violations.push(...findReactAndRnRuntimeViolations(source, relPath));
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `发现 React / React Native 运行时边界违规：\n${violations.join("\n")}`,
+  );
+});
+
+test("v1.3.1 F-Client 加固：client-harness 严检 Hook 顺序/数量与真实 SDK 主题/useAgent，且 3 项 P2 修复生效", async () => {
+  // 1. client-harness Hook 序列校验（错序 / 少调 / 多调）
+  {
+    const h = createMiniReactHarness();
+    function OrderBroken({ flip }) {
+      if (flip) {
+        h.react.useRef(1);
+        h.react.useState(0);
+      } else {
+        h.react.useState(0);
+        h.react.useRef(1);
+      }
+      return null;
+    }
+    h.render(OrderBroken, { flip: false }, "order");
+    assert.throws(
+      () => h.rerender(OrderBroken, { flip: true }, "order"),
+      /change in the order of Hooks/i,
+    );
+
+    function FewerBroken({ early }) {
+      h.react.useState(0);
+      if (early) return null;
+      h.react.useRef(1);
+      return null;
+    }
+    h.render(FewerBroken, { early: false }, "fewer");
+    assert.throws(
+      () => h.rerender(FewerBroken, { early: true }, "fewer"),
+      /fewer hooks/i,
+    );
+
+    function MoreBroken({ extra }) {
+      h.react.useState(0);
+      if (extra) h.react.useRef(1);
+      return null;
+    }
+    h.render(MoreBroken, { extra: false }, "more");
+    assert.throws(
+      () => h.rerender(MoreBroken, { extra: true }, "more"),
+      /more hooks/i,
+    );
+    h.unmount();
+  }
+
+  // 2. LIGHT_THEME / DARK_THEME 对齐真实 SDK status* 键名，默认 useAgent(null) 短路不调 selector(null)
+  {
+    const lightHost = createHostContextStub({ mode: "light" });
+    const darkHost = createHostContextStub({ mode: "dark" });
+    for (const hostStub of [lightHost, darkHost]) {
+      assert.equal(typeof hostStub.theme.colors.statusDanger, "string");
+      assert.equal(typeof hostStub.theme.colors.statusWarning, "string");
+      assert.equal(typeof hostStub.theme.colors.statusSuccess, "string");
+    }
+    let selectorCalled = false;
+    const result = lightHost.clientModule.useAgent(null, (agent) => {
+      selectorCalled = true;
+      return agent.workspaceId;
+    });
+    assert.equal(result, null);
+    assert.equal(selectorCalled, false, "useAgent(null) 应与真实 SDK 一致短路返回 null");
+  }
+
+  // 3. P2: native-chat-renderer 外链优先走 openExternalUrl，不可用时回退 Linking.openURL
+  {
+    const externalOpened = [];
+    const h1 = createMiniReactHarness();
+    const rn1 = createReactNativeStub({ os: "ios" });
+    const host1 = createHostContextStub({
+      settingsState: {
+        status: "ready",
+        values: { ...preferencesSettingsMod.defaultPreferences, chatTypographyEnabled: true },
+      },
+      openExternalUrl: async (href) => {
+        externalOpened.push(href);
+      },
+    });
+    const mod1 = transpileAndLoadModule("client/native-chat-renderer.tsx", {
+      "@getpaseo/plugin": sdk,
+      zod: { z },
+      react: h1.react,
+      "react/jsx-runtime": h1.jsxRuntime,
+      "react-native": rn1,
+      "@getpaseo/plugin/client": host1.clientModule,
+      "@getpaseo/plugin/client/ui": host1.uiModule,
+      "../shared/chat-typography-settings": chatTypographySettings,
+      "../shared/preferences-settings": preferencesSettingsMod,
+      "./messages": { prismMessages },
+      "./native-chat-markdown": nativeChatMarkdown,
+    });
+    const tree1 = h1.render(mod1.NativeDenseAssistantMessage, {
+      item: {
+        type: "plugin",
+        kind: mod1.denseAssistantMessageKind,
+        version: 1,
+        data: { text: "See [Docs](https://example.com/docs)" },
+      },
+      theme: host1.theme,
+      layout: { compact: true, platform: "ios" },
+    });
+    const linkNode1 = findAll(
+      tree1,
+      (node) => node?.type === "Text" && typeof node?.props?.onPress === "function",
+    )[0];
+    assert.ok(linkNode1);
+    linkNode1.props.onPress();
+    await Promise.resolve();
+    assert.deepEqual(externalOpened, ["https://example.com/docs"]);
+    assert.deepEqual(rn1.openedUrls, []);
+    h1.unmount();
+
+    // 回退到 Linking.openURL
+    const h2 = createMiniReactHarness();
+    const rn2 = createReactNativeStub({ os: "android" });
+    const host2 = createHostContextStub({
+      settingsState: {
+        status: "ready",
+        values: { ...preferencesSettingsMod.defaultPreferences, chatTypographyEnabled: true },
+      },
+    });
+    const mod2 = transpileAndLoadModule("client/native-chat-renderer.tsx", {
+      "@getpaseo/plugin": sdk,
+      zod: { z },
+      react: h2.react,
+      "react/jsx-runtime": h2.jsxRuntime,
+      "react-native": rn2,
+      "@getpaseo/plugin/client": host2.clientModule,
+      "@getpaseo/plugin/client/ui": host2.uiModule,
+      "../shared/chat-typography-settings": chatTypographySettings,
+      "../shared/preferences-settings": preferencesSettingsMod,
+      "./messages": { prismMessages },
+      "./native-chat-markdown": nativeChatMarkdown,
+    });
+    const tree2 = h2.render(mod2.NativeDenseAssistantMessage, {
+      item: {
+        type: "plugin",
+        kind: mod2.denseAssistantMessageKind,
+        version: 1,
+        data: { text: "See [Fallback](https://example.com/fallback)" },
+      },
+      theme: host2.theme,
+      layout: { compact: true, platform: "android" },
+    });
+    const linkNode2 = findAll(
+      tree2,
+      (node) => node?.type === "Text" && typeof node?.props?.onPress === "function",
+    )[0];
+    assert.ok(linkNode2);
+    linkNode2.props.onPress();
+    await Promise.resolve();
+    assert.deepEqual(rn2.openedUrls, ["https://example.com/fallback"]);
+    h2.unmount();
+  }
+
+  // 4. P2: unread-tracker useSideChatUnreadVersion 传入模块级稳定 subscribe 函数
+  {
+    const subscribeFns = [];
+    const snapshotFns = [];
+    const mod = transpileAndLoadModule("client/status/unread-tracker.ts", {
+      react: {
+        useSyncExternalStore(subscribe, getSnapshot) {
+          subscribeFns.push(subscribe);
+          snapshotFns.push(getSnapshot);
+          return getSnapshot();
+        },
+      },
+      "@getpaseo/plugin/client": {},
+      "../companion/model": { isSideChatAgent: () => false },
+    });
+    mod.useSideChatUnreadVersion();
+    mod.useSideChatUnreadVersion();
+    assert.equal(subscribeFns.length, 2);
+    assert.equal(subscribeFns[0], subscribeFns[1], "subscribe 必须为模块级稳定函数引用");
+    assert.equal(snapshotFns[0], snapshotFns[1], "getSnapshot 必须为模块级稳定函数引用");
+  }
+
+  // 5. P2: completion-card returnInput 补齐 Android 防裁字样式
+  {
+    let capturedStyles = null;
+    const h = createMiniReactHarness();
+    const rn = createReactNativeStub({
+      os: "android",
+      StyleSheet: {
+        create: (styles) => {
+          capturedStyles = styles;
+          return styles;
+        },
+        hairlineWidth: 1,
+        flatten: flattenStyle,
+      },
+    });
+    const host = createHostContextStub();
+    transpileAndLoadModule("client/matter/completion-card.tsx", {
+      "@getpaseo/plugin": sdk,
+      zod: { z },
+      react: h.react,
+      "react/jsx-runtime": h.jsxRuntime,
+      "react-native": rn,
+      "@getpaseo/plugin/client": { ...host.clientModule, defineTranslations: (x) => x, useAgents: () => [], useRpc: () => async () => ({}) },
+      "@getpaseo/plugin/client/ui": { ...host.uiModule, TextInput: "TextInput" },
+      "../icons": { companionIcons: {} },
+      "../settings": { useCompanionPreferences: () => ({ enableMatterBoard: true }) },
+      "../status/comet-border": { isDarkTheme: () => false },
+      "./board-store": { useCachedWorkspaceBoardSnapshot: () => null },
+    });
+    assert.ok(capturedStyles?.returnInput, "应定义 returnInput 样式");
+    assert.equal(capturedStyles.returnInput.includeFontPadding, false);
+    assert.equal(capturedStyles.returnInput.textAlignVertical, "center");
+    assert.ok(
+      capturedStyles.returnInput.minHeight >= 28,
+      `returnInput.minHeight 应 >= 28，实际为 ${capturedStyles.returnInput.minHeight}`,
+    );
+    assert.equal(capturedStyles.returnInput.height, undefined, "不应硬编码过矮的 height: 26 裁切 Android 文字");
   }
 });

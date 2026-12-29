@@ -1,4 +1,14 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Component,
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import {
   useAgent, usePaseo, useRpc,
   useTranslation,
@@ -14,10 +24,16 @@ import {
   executionStateToAgentTone,
 } from "../../shared/matter-state";
 import {
+  mergeTimedDeliverableEvidence,
+  type TimedDeliverableEvidenceInput,
+} from "../../shared/matter-domain";
+import {
   boardAcceptDeliverableRpc,
   boardArchiveMatterRpc,
   boardClearAttentionRpc,
   boardCompleteMatterRpc,
+  boardInspectDiffRpc,
+  boardResolveFileRpc,
   boardRespondPermissionRpc,
   boardSendMessageRpc,
   boardGetRpc, boardSetSortOrderRpc, boardSetSortModeRpc,
@@ -42,6 +58,13 @@ import {
   type MatterTimeRangePreset,
 } from "./done-filter";
 import { formatMatterActionFailure, translateMatterGeneratedMessage } from "./generated-message";
+import { GlobalInboxPanel } from "./global-inbox-panel";
+import {
+  GlobalInboxDriver,
+  recordSurfaceHostId,
+  useMultiHostGlobalInbox,
+  type GlobalInboxEntry,
+} from "./global-inbox-store";
 import { matterMessages, type MatterTranslate } from "./messages";
 import {
   cardNeedsCometOrTint,
@@ -55,8 +78,12 @@ import {
 } from "./model";
 import {
   openMatterAgentInMainPane,
+  openSmartWorkspaceDiffInMainPane,
+  openSmartWorkspaceFileInMainPane,
   openWorkspaceDiffInMainPane,
   openWorkspaceFileInMainPane,
+  type InspectWorkspaceDiffFn,
+  type ResolveWorkspaceFileFn,
 } from "./open-agent";
 import {
   respondPermissionViaBoardRpc,
@@ -94,16 +121,173 @@ const isPermission = (item: MatterAttentionItem) =>
   item.source === "permission" || item.source === "subagent_permission";
 const running = (status: string) => status === "running" || status === "initializing";
 
-function useOptionalBoardRpc<TInput, TOutput>(
-  contract: Parameters<typeof useRpc>[0] | undefined,
-): ((input: TInput) => Promise<TOutput>) | null {
-  if (typeof useRpc !== "function" || !contract) return null;
-  try {
-    const invoker = useRpc(contract as never);
-    return typeof invoker === "function" ? (invoker as (input: TInput) => Promise<TOutput>) : null;
-  } catch {
-    return null;
-  }
+const canBindBoardRespondPermissionRpc =
+  typeof useRpc === "function" && Boolean(boardRespondPermissionRpc);
+const canBindBoardInspectDiffRpc =
+  typeof useRpc === "function" &&
+  typeof useLayoutEffect === "function" &&
+  Boolean(boardInspectDiffRpc);
+const canBindBoardResolveFileRpc =
+  typeof useRpc === "function" &&
+  typeof useLayoutEffect === "function" &&
+  Boolean(boardResolveFileRpc);
+
+const OptionalBoardRpcErrorBoundary: ComponentType<{
+  readonly onError?: () => void;
+  readonly children: ReactNode;
+}> | null =
+  typeof Component === "function"
+    ? class OptionalBoardRpcBoundaryImpl extends Component<
+        { readonly onError?: () => void; readonly children: ReactNode },
+        { hasError: boolean }
+      > {
+        override state = { hasError: false };
+
+        static getDerivedStateFromError(): { hasError: boolean } {
+          return { hasError: true };
+        }
+
+        override componentDidCatch(): void {
+          this.props.onError?.();
+        }
+
+        override render(): ReactNode {
+          return this.state.hasError ? null : this.props.children;
+        }
+      }
+    : null;
+
+function BoardRespondPermissionRpcConnector({
+  targetRef,
+}: {
+  readonly targetRef: { current: BoardRespondPermissionRpcFn | null };
+}) {
+  const invoker = useRpc(boardRespondPermissionRpc);
+  const fn =
+    typeof invoker === "function" ? (invoker as BoardRespondPermissionRpcFn) : null;
+  useLayoutEffect(() => {
+    targetRef.current = fn;
+    return () => {
+      if (targetRef.current === fn) targetRef.current = null;
+    };
+  }, [fn, targetRef]);
+  return null;
+}
+
+const useLegacyBoardRespondPermissionRpc: () => BoardRespondPermissionRpcFn | null =
+  !OptionalBoardRpcErrorBoundary && canBindBoardRespondPermissionRpc
+    ? function useDirectBoardRespondPermissionRpc() {
+        const invoker = useRpc(boardRespondPermissionRpc);
+        return typeof invoker === "function" ? (invoker as BoardRespondPermissionRpcFn) : null;
+      }
+    : function useNoopBoardRespondPermissionRpc() {
+        return null;
+      };
+
+function BoardRespondPermissionRpcSlot({
+  targetRef,
+}: {
+  readonly targetRef: { current: BoardRespondPermissionRpcFn | null };
+}) {
+  if (!OptionalBoardRpcErrorBoundary || !canBindBoardRespondPermissionRpc) return null;
+  return (
+    <OptionalBoardRpcErrorBoundary onError={() => { targetRef.current = null; }}>
+      <BoardRespondPermissionRpcConnector targetRef={targetRef} />
+    </OptionalBoardRpcErrorBoundary>
+  );
+}
+
+function BoardInspectDiffRpcConnector({
+  targetRef,
+}: {
+  readonly targetRef: { current: InspectWorkspaceDiffFn | null };
+}) {
+  const invoker = useRpc(boardInspectDiffRpc);
+  const fn = typeof invoker === "function" ? (invoker as InspectWorkspaceDiffFn) : null;
+  useLayoutEffect(() => {
+    targetRef.current = fn;
+    return () => {
+      if (targetRef.current === fn) targetRef.current = null;
+    };
+  }, [fn, targetRef]);
+  return null;
+}
+
+const useLegacyBoardInspectDiffRpc: () => InspectWorkspaceDiffFn | null =
+  !OptionalBoardRpcErrorBoundary && canBindBoardInspectDiffRpc
+    ? function useDirectBoardInspectDiffRpc() {
+        const invoker = useRpc(boardInspectDiffRpc);
+        return typeof invoker === "function" ? (invoker as InspectWorkspaceDiffFn) : null;
+      }
+    : function useNoopBoardInspectDiffRpc() {
+        return null;
+      };
+
+function BoardInspectDiffRpcSlot({
+  targetRef,
+}: {
+  readonly targetRef: { current: InspectWorkspaceDiffFn | null };
+}) {
+  if (!OptionalBoardRpcErrorBoundary || !canBindBoardInspectDiffRpc) return null;
+  return (
+    <OptionalBoardRpcErrorBoundary onError={() => { targetRef.current = null; }}>
+      <BoardInspectDiffRpcConnector targetRef={targetRef} />
+    </OptionalBoardRpcErrorBoundary>
+  );
+}
+
+function BoardResolveFileRpcConnector({
+  targetRef,
+}: {
+  readonly targetRef: { current: ResolveWorkspaceFileFn | null };
+}) {
+  const invoker = useRpc(boardResolveFileRpc);
+  const fn = typeof invoker === "function" ? (invoker as ResolveWorkspaceFileFn) : null;
+  useLayoutEffect(() => {
+    targetRef.current = fn;
+    return () => {
+      if (targetRef.current === fn) targetRef.current = null;
+    };
+  }, [fn, targetRef]);
+  return null;
+}
+
+const useLegacyBoardResolveFileRpc: () => ResolveWorkspaceFileFn | null =
+  !OptionalBoardRpcErrorBoundary && canBindBoardResolveFileRpc
+    ? function useDirectBoardResolveFileRpc() {
+        const invoker = useRpc(boardResolveFileRpc);
+        return typeof invoker === "function" ? (invoker as ResolveWorkspaceFileFn) : null;
+      }
+    : function useNoopBoardResolveFileRpc() {
+        return null;
+      };
+
+function BoardResolveFileRpcSlot({
+  targetRef,
+}: {
+  readonly targetRef: { current: ResolveWorkspaceFileFn | null };
+}) {
+  if (!OptionalBoardRpcErrorBoundary || !canBindBoardResolveFileRpc) return null;
+  return (
+    <OptionalBoardRpcErrorBoundary onError={() => { targetRef.current = null; }}>
+      <BoardResolveFileRpcConnector targetRef={targetRef} />
+    </OptionalBoardRpcErrorBoundary>
+  );
+}
+
+function normalizeEvidenceFilePath(
+  filePath: string,
+  resolvedFiles?: Readonly<Record<string, string>>,
+): string {
+  if (!resolvedFiles) return filePath;
+  const direct = resolvedFiles[filePath]?.trim();
+  if (direct) return direct;
+  const suffixMatch = /^(.+?)((?:#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:\d+(?::\d+)?(?:-\d+(?::\d+)?)?))$/i.exec(
+    filePath,
+  );
+  if (!suffixMatch) return filePath;
+  const mappedBase = resolvedFiles[suffixMatch[1]]?.trim();
+  return mappedBase ? `${mappedBase}${suffixMatch[2]}` : filePath;
 }
 
 export function collectExpectedTurns(card: MatterCard): Record<string, string> {
@@ -127,56 +311,73 @@ export interface BoardEvidenceSummary {
   readonly returnedCount: number;
 }
 
-export function summarizeBoardCardEvidence(card: MatterCard): BoardEvidenceSummary | null {
-  const evidenceList: DeliverableEvidence[] = [];
-  for (const result of card.results ?? []) {
-    if (result.evidence) evidenceList.push(result.evidence);
-  }
-
+function fallbackMergeTimedEvidence(
+  entries: readonly TimedDeliverableEvidenceInput[],
+): DeliverableEvidence {
   const uniqueFiles = new Set<string>();
-  let hasFailed = false;
-  let hasPassed = false;
-  let failedSummary: string | null = null;
-  let firstSummary: string | null = null;
-
-  for (const ev of evidenceList) {
-    for (const filePath of ev.changedFiles ?? []) {
+  const uniqueCommands = new Set<string>();
+  for (const entry of entries) {
+    for (const filePath of entry.evidence?.changedFiles ?? []) {
       const trimmed = filePath.trim();
       if (trimmed) uniqueFiles.add(trimmed);
     }
-    if (ev.verificationStatus === "failed") hasFailed = true;
-    else if (ev.verificationStatus === "passed") hasPassed = true;
-    const summary = ev.testSummary?.trim() || null;
-    if (summary) {
-      if (!firstSummary) firstSummary = summary;
-      if (ev.verificationStatus === "failed" && !failedSummary) failedSummary = summary;
+    for (const command of entry.evidence?.commands ?? []) {
+      const trimmed = command.trim();
+      if (trimmed) uniqueCommands.add(trimmed);
     }
   }
+  const last = entries[entries.length - 1]?.evidence;
+  return {
+    changedFiles: [...uniqueFiles],
+    commands: [...uniqueCommands],
+    testSummary: last?.testSummary?.trim() || null,
+    verificationStatus: last?.verificationStatus ?? "unverified",
+  };
+}
 
-  const changedFiles = [...uniqueFiles];
+export function summarizeBoardCardEvidence(card: MatterCard): BoardEvidenceSummary | null {
+  const results = card.results ?? [];
+  const timedEntries: TimedDeliverableEvidenceInput[] = [];
+  for (const result of results) {
+    if (!result.evidence) continue;
+    timedEntries.push({
+      agentId: result.agentId,
+      batchId: result.batchId,
+      finishedAt: result.finishedAt,
+      evidence: result.evidence,
+    });
+  }
+
+  const merged: DeliverableEvidence | null =
+    timedEntries.length > 0
+      ? typeof mergeTimedDeliverableEvidence === "function"
+        ? mergeTimedDeliverableEvidence(timedEntries)
+        : fallbackMergeTimedEvidence(timedEntries)
+      : null;
+
+  const changedFiles = merged ? [...merged.changedFiles] : [];
   const changedFileCount = Math.max(changedFiles.length, card.acceptance?.changedFileCount ?? 0);
   const returnedCount = Math.max(
-    (card.results ?? []).filter((result) => result.acceptanceDecision === "returned").length,
+    results.filter((result) => result.acceptanceDecision === "returned").length,
     card.acceptance?.returnedCount ?? 0,
   );
   const hasAnySignal =
-    evidenceList.length > 0 ||
+    timedEntries.length > 0 ||
     Boolean(card.acceptance?.verificationStatus) ||
     changedFileCount > 0 ||
     returnedCount > 0;
   if (!hasAnySignal) return null;
 
-  const verificationStatus: VerificationStatus = hasFailed
-    ? "failed"
-    : hasPassed
-      ? "passed"
-      : card.acceptance?.verificationStatus ?? "unverified";
+  const verificationStatus: VerificationStatus =
+    merged && merged.verificationStatus !== "unverified"
+      ? merged.verificationStatus
+      : card.acceptance?.verificationStatus ?? merged?.verificationStatus ?? "unverified";
 
   return {
     verificationStatus,
     changedFiles,
     changedFileCount,
-    testSummary: failedSummary ?? firstSummary,
+    testSummary: merged?.testSummary ?? null,
     returnedCount,
   };
 }
@@ -523,7 +724,7 @@ interface LatestPanelActions {
   run: (agentId: string, action: () => Promise<void>) => Promise<void>;
   handleOpenAgent: (targetAgentId: string, targetWorkspace?: string) => void;
   handleOpenEvidenceFile: (filePath: string, targetWorkspace?: string) => void;
-  handleOpenEvidenceDiff: (targetWorkspace?: string) => void;
+  handleOpenEvidenceDiff: (targetWorkspace?: string, candidateFiles?: readonly string[]) => void;
   handleSendPrompt: (agentId: string) => void;
   handleReturnDeliverable: (card: MatterCard) => void;
   resolveMatter: (card: MatterCard, complete: boolean) => void;
@@ -646,7 +847,8 @@ function cardRows(card: MatterCard, t: MatterTranslate, previous: readonly TreeR
     const prior = old.get(m.agentId);
     const workspaceId = m.workspaceId ?? card.workspaceId;
     const tone = m.pendingPermissionCount || approvals.has(m.agentId) ? "permission" :
-      running(m.status) ? "running" : m.status === "error" || m.lastError || m.turnOutcome === "failed" ? "error" :
+      running(m.status) ? "running" : m.errorSuperseded ? "stopped" :
+      m.status === "error" || m.lastError || m.turnOutcome === "failed" ? "error" :
       m.turnOutcome === "canceled" ? "stopped" : "done";
     const parentId =
       m.parentAgentId &&
@@ -776,10 +978,11 @@ function Approval({ card, id, hostId, workspaceId, colors, busy, connected, run,
 }) {
   const { t } = useTranslation(matterMessages);
   const toast = typeof useToast === "function" ? useToast() : undefined;
-  const respondPermissionRpc = useOptionalBoardRpc<
-    BoardRespondPermissionInput,
-    BoardRespondPermissionOutput
-  >(boardRespondPermissionRpc);
+  const respondPermissionRpcRef = useRef<BoardRespondPermissionRpcFn | null>(null);
+  const legacyRespondPermissionRpc = useLegacyBoardRespondPermissionRpc();
+  if (!OptionalBoardRpcErrorBoundary) {
+    respondPermissionRpcRef.current = legacyRespondPermissionRpc;
+  }
   const handle = useBoardAgent(id, hostId, workspaceId);
   const requests = card.attentions.filter(item => isPermission(item) && item.agentId === id);
   const item = requests.length === 1 ? requests[0] : null;
@@ -826,7 +1029,7 @@ function Approval({ card, id, hostId, workspaceId, colors, busy, connected, run,
           binding,
           () => shown.current === binding,
           behavior,
-          respondPermissionRpc,
+          respondPermissionRpcRef.current,
         );
         if (outcome.ok) {
           toast?.show?.(
@@ -846,6 +1049,7 @@ function Approval({ card, id, hostId, workspaceId, colors, busy, connected, run,
     });
   }
   return <View style={[styles.approval, nested && { marginLeft: 0 }, { borderLeftColor: colors.marks.permission }]}>
+    {OptionalBoardRpcErrorBoundary ? <BoardRespondPermissionRpcSlot targetRef={respondPermissionRpcRef} /> : null}
     <Text selectable style={[styles.detail, { color: colors.permission }]}>
       {binding?.detail ?? t("permissionDetail")}
     </Text>
@@ -889,6 +1093,22 @@ function Approval({ card, id, hostId, workspaceId, colors, busy, connected, run,
   </View>;
 }
 
+export interface CardFollowUpTarget {
+  readonly agentId: string;
+  readonly routedToMain: boolean;
+}
+
+export function resolveCardFollowUpTarget(card: MatterCard): CardFollowUpTarget | null {
+  if (!isPeerWorkerAggregateCard(card)) {
+    return { agentId: card.agentId, routedToMain: false };
+  }
+  const parentId = card.parentAgentId?.trim();
+  if (parentId) {
+    return { agentId: parentId, routedToMain: true };
+  }
+  return null;
+}
+
 const MatterBoardCardView = memo(function MatterBoardCardView({
   card, hostId, platform, selected, compactActions, effectMode, theme, expanded, promptOpen,
   promptDraft, returnOpen, returnDraft, busy, connected, run, submitted, onToggle, onTogglePrompt, onPromptChange,
@@ -921,7 +1141,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
   onSubmitReturn?: () => void;
   onOpenAgent(agentId: string, workspaceId: string): void;
   onOpenEvidenceFile?: (filePath: string, workspaceId?: string) => void;
-  onOpenEvidenceDiff?: (workspaceId?: string) => void;
+  onOpenEvidenceDiff?: (workspaceId?: string, candidateFiles?: readonly string[]) => void;
   onClearAttention(): void;
   onComplete(): void;
   onArchive(): void;
@@ -946,8 +1166,13 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
   const attentionKind = card.attentionKind ?? deriveMatterAttentionKind(card);
   const isDecisionCard = attentionKind === "decision";
   const isPeerWorkerGroup = isPeerWorkerAggregateCard(card);
-  const canCardFollowUp = !card.archived && !isPeerWorkerGroup;
-  const isReviewReady = !card.archived && (card.status === "review" || Boolean(card.acceptance?.readyForAcceptance));
+  const followUpTarget = resolveCardFollowUpTarget(card);
+  const routedToMain = Boolean(followUpTarget?.routedToMain);
+  const canCardFollowUp = !card.archived && followUpTarget !== null;
+  const isReviewReady =
+    !card.archived &&
+    card.status !== "done" &&
+    (card.status === "review" || Boolean(card.acceptance?.readyForAcceptance));
   const domainMeta = formatMatterDomainMeta(card, t);
   const tone: AgentTone = executionStateToAgentTone(executionState);
   const title = translateMatterGeneratedMessage(card.titleMessage, t) ?? card.title;
@@ -996,9 +1221,15 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
     otherAttention?.recommendation ??
     card.recommendation ??
     null;
-  const canAdoptRecommendation = Boolean(!isPeerWorkerGroup && recommendationText && onAdoptRecommendation);
-  const workspaceFor = (id: string) => rows.find(row => row.id === id)?.workspaceId ??
-    card.attentions.find(item => item.agentId === id)?.workspaceId ?? card.workspaceId;
+  const canAdoptRecommendation = Boolean(
+    !card.archived && followUpTarget !== null && recommendationText && onAdoptRecommendation,
+  );
+  const workspaceFor = (id: string) =>
+    rows.find(row => row.id === id)?.workspaceId ??
+    card.attentions.find(item => item.agentId === id)?.workspaceId ??
+    (card.parentAgentId && id === card.parentAgentId && card.parentWorkspaceId?.trim()
+      ? card.parentWorkspaceId.trim()
+      : card.workspaceId);
   const approval = (id: string, nested = false) => <Approval key={id} nested={nested} card={card} id={id} hostId={hostId} workspaceId={workspaceFor(id)}
     colors={colors} busy={busy} run={run} connected={connected && workspaceFor(id) === card.workspaceId}
     submitted={submitted} open={() => onOpenAgent(id, workspaceFor(id))} />;
@@ -1062,7 +1293,11 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
             expanded={evidenceFilesOpen}
             onToggleFiles={() => setEvidenceFilesOpen((prev) => !prev)}
             onOpenFile={onOpenEvidenceFile ? (filePath) => onOpenEvidenceFile(filePath, card.workspaceId) : undefined}
-            onOpenDiff={onOpenEvidenceDiff ? () => onOpenEvidenceDiff(card.workspaceId) : undefined}
+            onOpenDiff={
+              onOpenEvidenceDiff
+                ? () => onOpenEvidenceDiff(card.workspaceId, evidenceSummary.changedFiles)
+                : undefined
+            }
             hoveredKey={evidenceHoverKey}
             onHoverKey={setEvidenceHoverKey}
             colors={colors}
@@ -1130,7 +1365,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
                 testID={`matter-adopt-${card.agentId}`}
               >
                 <Text style={[styles.decisionBtnText, { color: colors.permission }]}>
-                  {t("adoptRecommendation")}
+                  {t(routedToMain ? "adoptRecommendationToMain" : "adoptRecommendation")}
                 </Text>
               </Pressable>
             ) : null}
@@ -1226,8 +1461,8 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
               editable={canEdit}
               value={promptDraft}
               onChangeText={onPromptChange}
-              accessibilityLabel={t("followUpPlaceholder")}
-              placeholder={t("followUpPlaceholder")}
+              accessibilityLabel={t(routedToMain ? "promptMainPlaceholder" : "followUpPlaceholder")}
+              placeholder={t(routedToMain ? "promptMainPlaceholder" : "followUpPlaceholder")}
               placeholderTextColor={theme.colors.foregroundMuted}
               returnKeyType="send"
               onSubmitEditing={() => {
@@ -1355,11 +1590,35 @@ export function createMatterBoardPanel(client: PluginClientContext) {
     const archiveMatterRpc = useRpc(boardArchiveMatterRpc);
     const unarchiveMatterRpc = useRpc(boardUnarchiveMatterRpc);
     const stopMatterRpc = useRpc(boardStopMatterRpc);
+    const legacyInspectDiffRpc = useLegacyBoardInspectDiffRpc();
+    const inspectDiffRpcRef = useRef<InspectWorkspaceDiffFn | null>(legacyInspectDiffRpc);
+    const legacyResolveFileRpc = useLegacyBoardResolveFileRpc();
+    const resolveFileRpcRef = useRef<ResolveWorkspaceFileFn | null>(legacyResolveFileRpc);
+    const resolvedFilesByWorkspaceRef = useRef<Map<string, Record<string, string>>>(new Map());
+    useLayoutEffect(() => {
+      if (!OptionalBoardRpcErrorBoundary) {
+        inspectDiffRpcRef.current = legacyInspectDiffRpc;
+        resolveFileRpcRef.current = legacyResolveFileRpc;
+      }
+    }, [legacyInspectDiffRpc, legacyResolveFileRpc]);
 
     const activeFocusedAgentId = useWorkspaceLayout(workspaceId, resolveActiveFocusedAgentId);
 
     const { snapshot, connectionStatus, status: boardStatus, error: boardError, retry: retryBoard, driver } =
       useSharedWorkspaceBoard(workspaceId, activeFocusedAgentId, host.id);
+    useEffect(() => {
+      if (typeof recordSurfaceHostId === "function") {
+        recordSurfaceHostId(host.id);
+      }
+    }, [host.id]);
+    const inboxHostIds = useMemo(() => (host.id ? [host.id] : []), [host.id]);
+    const multiHostInbox =
+      typeof useMultiHostGlobalInbox === "function"
+        ? useMultiHostGlobalInbox(inboxHostIds, { preferredHostId: host.id })
+        : { entries: [] as readonly GlobalInboxEntry[], signalVersion: 0 };
+    const globalInboxEntries = multiHostInbox.entries;
+    const globalInboxCount = globalInboxEntries.length;
+    const [boardScope, setBoardScope] = useState<"workspace" | "inbox">("workspace");
     const [searchQuery, setSearchQuery] = useState("");
     const [timePreset, setTimePreset] = useState<MatterTimeRangePreset>("all");
     const [openFilterMenu, setOpenFilterMenu] = useState<BoardFilterMenuKind | null>(null);
@@ -1442,35 +1701,86 @@ export function createMatterBoardPanel(client: PluginClientContext) {
 
     function handleOpenEvidenceFile(filePath: string, targetWorkspace = workspaceId) {
       const openError = () => toast.error(t("openEvidenceFileError"));
+      const resolvedTargetWorkspace = targetWorkspace || workspaceId;
+      const resolvedMap = resolvedFilesByWorkspaceRef.current.get(resolvedTargetWorkspace);
+      const normalizedPath = normalizeEvidenceFilePath(filePath, resolvedMap);
+      const baseInput = {
+        path: normalizedPath,
+        targetWorkspaceId: resolvedTargetWorkspace,
+        currentWorkspaceId: workspaceId,
+        hostId: host.id,
+        hideExplorer: layout.compact,
+        navigation,
+        onError: openError,
+      };
+      const resolveFileRpc = resolveFileRpcRef.current;
+      if (
+        normalizedPath === filePath &&
+        resolveFileRpc &&
+        typeof openSmartWorkspaceFileInMainPane === "function"
+      ) {
+        void openSmartWorkspaceFileInMainPane(client, {
+          ...baseInput,
+          resolveFile: resolveFileRpc,
+        }).then((result) => {
+          if (!mounted.current) return;
+          if (result.ok && result.openedInOtherWorkspace) {
+            toast.show(t("openedInTargetWorkspace"), { variant: "info" });
+          }
+        });
+        return;
+      }
       if (typeof openWorkspaceFileInMainPane !== "function") {
         openError();
         return;
       }
-      openWorkspaceFileInMainPane(client, {
-        path: filePath,
-        targetWorkspaceId: targetWorkspace || workspaceId,
+      openWorkspaceFileInMainPane(client, baseInput);
+    }
+
+    function handleOpenEvidenceDiff(
+      targetWorkspace = workspaceId,
+      candidateFiles?: readonly string[],
+    ) {
+      const openError = () => toast.error(t("openEvidenceDiffError"));
+      const resolvedTargetWorkspace = targetWorkspace || workspaceId;
+      const baseInput = {
+        targetWorkspaceId: resolvedTargetWorkspace,
         currentWorkspaceId: workspaceId,
         hostId: host.id,
         hideExplorer: layout.compact,
         navigation,
         onError: openError,
-      });
-    }
-
-    function handleOpenEvidenceDiff(targetWorkspace = workspaceId) {
-      const openError = () => toast.error(t("openEvidenceDiffError"));
+      };
+      const inspectDiffRpc = inspectDiffRpcRef.current;
+      if (inspectDiffRpc && typeof openSmartWorkspaceDiffInMainPane === "function") {
+        const wrappedInspectDiff: InspectWorkspaceDiffFn = async (inspectInput) => {
+          const output = await inspectDiffRpc(inspectInput);
+          if (output?.resolvedFiles && Object.keys(output.resolvedFiles).length > 0) {
+            const existing = resolvedFilesByWorkspaceRef.current.get(resolvedTargetWorkspace) ?? {};
+            resolvedFilesByWorkspaceRef.current.set(resolvedTargetWorkspace, {
+              ...existing,
+              ...output.resolvedFiles,
+            });
+          }
+          return output;
+        };
+        void openSmartWorkspaceDiffInMainPane(client, {
+          ...baseInput,
+          inspectDiff: wrappedInspectDiff,
+          ...(candidateFiles?.length ? { candidateFiles } : {}),
+        }).then((result) => {
+          if (!mounted.current) return;
+          if (result.ok && result.openedInOtherWorkspace) {
+            toast.show(t("openedInTargetWorkspace"), { variant: "info" });
+          }
+        });
+        return;
+      }
       if (typeof openWorkspaceDiffInMainPane !== "function") {
         openError();
         return;
       }
-      openWorkspaceDiffInMainPane(client, {
-        targetWorkspaceId: targetWorkspace || workspaceId,
-        currentWorkspaceId: workspaceId,
-        hostId: host.id,
-        hideExplorer: layout.compact,
-        navigation,
-        onError: openError,
-      });
+      openWorkspaceDiffInMainPane(client, baseInput);
     }
 
     function toggleFilterMenu(kind: BoardFilterMenuKind) {
@@ -1535,14 +1845,32 @@ export function createMatterBoardPanel(client: PluginClientContext) {
     }
 
     function handleAdoptRecommendation(card: MatterCard, recommendation: string) {
-      if (!connected || card.archived || isPeerWorkerAggregateCard(card)) return;
-      const agentId = card.agentId;
-      const message = t("adoptRecommendationMessage", { recommendation });
-      void run(agentId, async () => {
+      if (!connected || card.archived) return;
+      const target = resolveCardFollowUpTarget(card);
+      if (!target) return;
+      const targetWorkspaceId = target.routedToMain
+        ? card.parentWorkspaceId?.trim() || workspaceId
+        : workspaceId;
+      const message = target.routedToMain
+        ? t("adoptRecommendationWithMatterMessage", {
+            matterRef: card.matterId || card.title,
+            recommendation,
+          })
+        : t("adoptRecommendationMessage", { recommendation });
+      void run(card.agentId, async () => {
         try {
-          const res = await sendMessageRpc({ workspaceId, agentId, message });
+          const res = await sendMessageRpc({
+            workspaceId: targetWorkspaceId,
+            agentId: target.agentId,
+            message,
+            ...(card.matterId ? { matterId: card.matterId } : {}),
+            adoptRecommendation: true,
+          });
           if (!res.ok) { toast.error(res.error || t("sendError")); return; }
-          toast.show(t("adoptedRecommendation"), { variant: "success" });
+          toast.show(
+            t(target.routedToMain ? "adoptedRecommendationToMain" : "adoptedRecommendation"),
+            { variant: "success" },
+          );
         } catch { toast.error(t("sendError")); }
       });
     }
@@ -1596,13 +1924,28 @@ export function createMatterBoardPanel(client: PluginClientContext) {
     function handleSendPrompt(agentId: string) {
       if (!connected || locks.current.has(agentId)) return;
       const card = cardsByAgentId.get(agentId)?.card;
-      if (!card || card.archived || isPeerWorkerAggregateCard(card)) return;
-      const message = promptDrafts[agentId]?.trim();
-      if (!message) return;
+      if (!card || card.archived) return;
+      const target = resolveCardFollowUpTarget(card);
+      if (!target) return;
+      const targetWorkspaceId = target.routedToMain
+        ? card.parentWorkspaceId?.trim() || workspaceId
+        : workspaceId;
+      const rawMessage = promptDrafts[agentId]?.trim();
+      if (!rawMessage) return;
+      const message = target.routedToMain
+        ? t("followUpMainWithMatterMessage", {
+            matterRef: card.matterId || card.title,
+            message: rawMessage,
+          })
+        : rawMessage;
       const version = draftVersions.current.get(agentId);
       void run(agentId, async () => {
         try {
-          const res = await sendMessageRpc({ workspaceId, agentId, message });
+          const res = await sendMessageRpc({
+            workspaceId: targetWorkspaceId,
+            agentId: target.agentId,
+            message,
+          });
           if (!res.ok) { toast.error(res.error || t("sendError")); return; }
           if (draftVersions.current.get(agentId) === version) {
             setPromptDrafts(prev => ({ ...prev, [agentId]: "" }));
@@ -1784,6 +2127,37 @@ export function createMatterBoardPanel(client: PluginClientContext) {
     const activeChipBg = dark ? "rgba(59, 130, 246, 0.16)" : "rgba(37, 99, 235, 0.09)";
     const activeChipBorder = dark ? "rgba(96, 165, 250, 0.36)" : "rgba(37, 99, 235, 0.28)";
     const activeChipText = dark ? "#60a5fa" : "#2563eb";
+    const inboxHasBlocking = globalInboxEntries.some(
+      (entry) => entry.item.kind === "approval" || entry.item.kind === "decision",
+    );
+    const inboxHasError = globalInboxEntries.some((entry) => entry.item.kind === "error");
+    const inboxBadgeBg = inboxHasBlocking
+      ? dark
+        ? "rgba(245, 158, 11, 0.20)"
+        : "rgba(217, 119, 6, 0.12)"
+      : inboxHasError
+        ? dark
+          ? "rgba(239, 68, 68, 0.20)"
+          : "rgba(220, 38, 38, 0.12)"
+        : dark
+          ? "rgba(34, 197, 94, 0.18)"
+          : "rgba(22, 163, 74, 0.12)";
+    const inboxBadgeBorder = inboxHasBlocking
+      ? dark
+        ? "rgba(245, 158, 11, 0.42)"
+        : "rgba(217, 119, 6, 0.32)"
+      : inboxHasError
+        ? dark
+          ? "rgba(239, 68, 68, 0.42)"
+          : "rgba(220, 38, 38, 0.32)"
+        : dark
+          ? "rgba(34, 197, 94, 0.40)"
+          : "rgba(22, 163, 74, 0.30)";
+    const inboxBadgeText = inboxHasBlocking
+      ? theme.colors.statusWarning || (dark ? "#fbbf24" : "#b45309")
+      : inboxHasError
+        ? theme.colors.statusDanger || (dark ? "#f87171" : "#dc2626")
+        : theme.colors.statusSuccess || (dark ? "#4ade80" : "#15803d");
 
     const rootCandidates = snapshot?.rootCandidates ?? [];
     const activeRoot = rootCandidates.find((candidate) => candidate.agentId === snapshot?.selectedRootAgentId);
@@ -1878,10 +2252,12 @@ export function createMatterBoardPanel(client: PluginClientContext) {
     }
     const stableOpenEvidenceFile = stableOpenEvidenceFileRef.current;
 
-    const stableOpenEvidenceDiffRef = useRef<((targetWorkspace?: string) => void) | null>(null);
+    const stableOpenEvidenceDiffRef = useRef<
+      ((targetWorkspace?: string, candidateFiles?: readonly string[]) => void) | null
+    >(null);
     if (!stableOpenEvidenceDiffRef.current) {
-      stableOpenEvidenceDiffRef.current = (targetWorkspace) => {
-        latestPanelRef.current?.handleOpenEvidenceDiff(targetWorkspace);
+      stableOpenEvidenceDiffRef.current = (targetWorkspace, candidateFiles) => {
+        latestPanelRef.current?.handleOpenEvidenceDiff(targetWorkspace, candidateFiles);
       };
     }
     const stableOpenEvidenceDiff = stableOpenEvidenceDiffRef.current;
@@ -1979,6 +2355,11 @@ export function createMatterBoardPanel(client: PluginClientContext) {
     return (
       <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]} testID="paseo-matter-board-panel">
         {driver}
+        {OptionalBoardRpcErrorBoundary ? <BoardInspectDiffRpcSlot targetRef={inspectDiffRpcRef} /> : null}
+        {OptionalBoardRpcErrorBoundary ? <BoardResolveFileRpcSlot targetRef={resolveFileRpcRef} /> : null}
+        {host.id && GlobalInboxDriver ? (
+          <GlobalInboxDriver key={`board-global-inbox:${host.id}`} hostId={host.id} />
+        ) : null}
         {snapshot && (connectionStatus === "error" || boardStatus === "error") && (
           <View style={styles.banner} testID="matter-board-disconnected">
             <Text style={[styles.memberTitle, { color: theme.colors.statusWarning }]}>{t("boardDisconnected")}</Text>
@@ -2007,7 +2388,8 @@ export function createMatterBoardPanel(client: PluginClientContext) {
               </View>
             ) : null}
           </View>
-          <View style={styles.headerRight}>
+          {boardScope === "workspace" ? (
+            <View style={styles.headerRight}>
             {snapshot ? (
               <Pressable
                 accessibilityRole="button"
@@ -2121,9 +2503,129 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                 />
               ) : null}
             </Pressable>
+            </View>
+          ) : null}
+        </View>
+
+        <View
+          style={[
+            styles.scopeBar,
+            {
+              borderBottomColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+            },
+          ]}
+          testID="matter-board-scope-bar"
+        >
+          <View
+            style={[
+              styles.scopeSegmented,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+              },
+            ]}
+          >
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: boardScope === "workspace" }}
+              testID="matter-board-scope-workspace"
+              onPress={() => setBoardScope("workspace")}
+              style={({ pressed }) => [
+                styles.scopeTab,
+                desktopCompact && styles.scopeTabCompact,
+                boardScope === "workspace"
+                  ? {
+                      borderColor: activeChipBorder,
+                      backgroundColor: activeChipBg,
+                    }
+                  : {
+                      borderColor: "transparent",
+                      backgroundColor: "transparent",
+                    },
+                { opacity: pressed ? 0.78 : 1 },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.scopeTabText,
+                  {
+                    color: boardScope === "workspace" ? activeChipText : theme.colors.foregroundMuted,
+                    fontWeight: boardScope === "workspace" ? "600" : "500",
+                  },
+                ]}
+              >
+                {t("boardScopeCurrentWorkspace")}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: boardScope === "inbox" }}
+              testID="matter-board-scope-inbox"
+              onPress={() => {
+                setOpenFilterMenu(null);
+                setBoardScope("inbox");
+              }}
+              style={({ pressed }) => [
+                styles.scopeTab,
+                desktopCompact && styles.scopeTabCompact,
+                boardScope === "inbox"
+                  ? {
+                      borderColor: activeChipBorder,
+                      backgroundColor: activeChipBg,
+                    }
+                  : {
+                      borderColor: "transparent",
+                      backgroundColor: "transparent",
+                    },
+                { opacity: pressed ? 0.78 : 1 },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.scopeTabText,
+                  {
+                    color: boardScope === "inbox" ? activeChipText : theme.colors.foregroundMuted,
+                    fontWeight: boardScope === "inbox" ? "600" : "500",
+                  },
+                ]}
+              >
+                {t("boardScopeGlobalInbox")}
+              </Text>
+              {globalInboxCount > 0 ? (
+                <View
+                  style={[
+                    styles.scopeCountBadge,
+                    {
+                      borderColor: inboxBadgeBorder,
+                      backgroundColor: inboxBadgeBg,
+                    },
+                  ]}
+                  testID="matter-board-scope-inbox-count"
+                >
+                  <Text numberOfLines={1} style={[styles.scopeCountBadgeText, { color: inboxBadgeText }]}>
+                    {globalInboxCount}
+                  </Text>
+                </View>
+              ) : null}
+            </Pressable>
           </View>
         </View>
 
+        {boardScope === "inbox" ? (
+          GlobalInboxPanel ? (
+            <GlobalInboxPanel
+              entries={globalInboxEntries}
+              titleMode={displayPrefs?.titleMode === "name" ? "name" : "title"}
+              theme={theme}
+              compact={layout.compact}
+              onOpenAgent={stableOpenAgent}
+            />
+          ) : null
+        ) : (
+          <>
         {activeFilterMenu ? (
           <View
             style={[
@@ -2455,7 +2957,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                             onClearAttention={callbacks.onClearAttention}
                             onComplete={callbacks.onComplete}
                             onArchive={callbacks.onArchive}
-                            onAdoptRecommendation={isPeerWorkerAggregateCard(card) ? undefined : callbacks.onAdoptRecommendation}
+                            onAdoptRecommendation={resolveCardFollowUpTarget(card) ? callbacks.onAdoptRecommendation : undefined}
                             onStopMatter={callbacks.onStopMatter}
                             confirmingStop={confirmStopId === (card.matterId || card.agentId)}
                             onUnarchive={callbacks.onUnarchive}
@@ -2467,6 +2969,8 @@ export function createMatterBoardPanel(client: PluginClientContext) {
               );
             })}
           </ScrollView>
+        )}
+          </>
         )}
       </View>
     );
@@ -2506,6 +3010,57 @@ const styles = StyleSheet.create({
     lineHeight: 14,
   },
   headerRight: { flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, flexWrap: "wrap" },
+  scopeBar: {
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  scopeSegmented: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    padding: 2,
+    borderRadius: 7,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  scopeTab: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 26,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 5,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  scopeTabCompact: {
+    minHeight: 23,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  scopeTabText: {
+    flexShrink: 1,
+    fontSize: 11.5,
+    lineHeight: 15,
+  },
+  scopeCountBadge: {
+    flexShrink: 0,
+    minWidth: 16,
+    paddingHorizontal: 5,
+    paddingVertical: 0.5,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  scopeCountBadgeText: {
+    fontSize: 10,
+    fontWeight: "700",
+    lineHeight: 13,
+  },
   chipBtn: {
     flexDirection: "row",
     alignItems: "center",

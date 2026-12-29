@@ -10,7 +10,9 @@ import {
   boardGetRpc,
   boardGlobalInboxRpc,
   boardGlobalInboxSubscribeContract,
+  boardInspectDiffRpc,
   boardListProviderOptionsRpc,
+  boardResolveFileRpc,
   boardRespondPermissionRpc,
   boardRestoreAllHiddenRpc,
   boardSendMessageRpc,
@@ -22,6 +24,8 @@ import {
   boardToggleMatterHiddenRpc,
   boardUnarchiveMatterRpc,
   boardUpdateMatterRpc,
+  type BoardInspectDiffOutput,
+  type BoardResolveFileOutput,
   type BoardResolutionInput,
   type GlobalInboxSnapshot,
   type MatterCard,
@@ -49,6 +53,7 @@ import {
   extractParentId,
   fetchHostAgents,
   isAgentRunning,
+  isAgentSelfRecoveredFromError,
   requireMatterTarget,
   isCompanionHelperAgent,
 } from "./board-engine.ts";
@@ -59,8 +64,9 @@ import {
   type HookAgentPatch,
 } from "./host-agent-cache.ts";
 import { buildGlobalInboxSnapshot } from "./global-inbox.ts";
+import { inspectWorkspaceDiff, resolveWorkspaceFilePath } from "./diff-inspector.ts";
 import { listProviderOptions } from "./provider-options.ts";
-import { CompletionBatches } from "./completion-batches.ts";
+import { CompletionBatches, type BatchSettledEvent } from "./completion-batches.ts";
 import { MatterNotificationDispatcher, hashNotificationToken } from "./notifications.ts";
 import { MatterBoardStore } from "./store.ts";
 import {
@@ -101,6 +107,12 @@ interface WorkspaceRevisionState {
   lastRevisionByRoot: Map<string, number>;
 }
 
+interface PendingWakeupBatch {
+  readonly event: BatchSettledEvent;
+  readonly lastEntryFinishedMs: number;
+  readonly lastEntryAgentId?: string;
+}
+
 const DEFAULT_DEBOUNCE_MS = 80;
 const DEFAULT_BURST_DEBOUNCE_MS = 150;
 const DEFAULT_GLOBAL_INBOX_DEBOUNCE_MS = 280;
@@ -115,6 +127,9 @@ const DEFAULT_FULL_RECONCILE_MS = 5 * 60_000;
 const DEFAULT_MAX_WORKSPACE_REVISIONS = 128;
 const DEFAULT_INACTIVE_WORKSPACE_REVISION_TTL_MS = 10 * 60_000;
 const MAX_ROOT_KEYS_PER_WORKSPACE = 64;
+const DEFAULT_PARENT_WAKEUP_FALLBACK_MS = 5_000;
+const MAX_WAKEUP_TRACKED_ENTRIES = 500;
+const MAX_PENDING_WAKEUP_BATCHES_PER_PARENT = 64;
 
 export interface RegisterMatterBoardOptions {
   readonly onPaseoAvailable?: (paseo: PaseoApi) => void;
@@ -155,6 +170,7 @@ export interface RegisterMatterBoardOptions {
   readonly fullReconcileIntervalMs?: number;
   readonly maxWorkspaceRevisions?: number;
   readonly inactiveWorkspaceRevisionTtlMs?: number;
+  readonly parentWakeupFallbackMs?: number;
   readonly now?: () => number;
   readonly onSnapshotBuilt?: (workspaceId: string, effectiveRootAgentId: string | null) => void;
 }
@@ -182,6 +198,7 @@ function compactSubagentTuples(items: readonly MatterSubagentItem[] | undefined)
     item.status,
     item.pendingPermissionCount,
     item.lastError,
+    Boolean(item.errorSuperseded),
     item.lastActivityAt,
     item.archived,
     item.provider,
@@ -220,6 +237,7 @@ function computeCompactDigest(snapshot: WorkspaceBoardSnapshot): string {
     snapshot.matters.map((card) => [
       card.resolutionToken ?? null,
       card.parentAgentId,
+      card.parentWorkspaceId ?? null,
       card.rootAgentId,
       card.title,
       card.titleMessage ?? null,
@@ -260,6 +278,7 @@ function computeCompactDigest(snapshot: WorkspaceBoardSnapshot): string {
             executor.attentionKind,
             executor.pendingPermissionCount,
             executor.lastError,
+            Boolean(executor.errorSuperseded),
             executor.archived,
             executor.workspaceId ?? null,
             executor.currentTurn?.turnId ?? null,
@@ -440,6 +459,20 @@ function createEffectiveRootKeyResolver(
   };
 }
 
+function extractServerPaseo(server: PluginServerContext): PaseoApi | null {
+  const candidate = (server as { readonly paseo?: unknown }).paseo;
+  if (
+    candidate &&
+    typeof candidate === "object" &&
+    "agents" in candidate &&
+    candidate.agents &&
+    typeof (candidate.agents as { readonly ref?: unknown }).ref === "function"
+  ) {
+    return candidate as PaseoApi;
+  }
+  return null;
+}
+
 /**
  * Prism orchestration defaults to enabled once valid host settings arrive.
  */
@@ -501,6 +534,16 @@ export function registerMatterBoardServer(
     0,
     options?.inactiveWorkspaceRevisionTtlMs ?? DEFAULT_INACTIVE_WORKSPACE_REVISION_TTL_MS,
   );
+  const parentWakeupFallbackMs =
+    options?.parentWakeupFallbackMs === undefined
+      ? DEFAULT_PARENT_WAKEUP_FALLBACK_MS
+      : Number.isFinite(options.parentWakeupFallbackMs)
+        ? options.parentWakeupFallbackMs
+        : 0;
+  const parentLastTurnBeforeMs = new Map<string, number>();
+  const pendingWakeupTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const pendingWakeupBatches = new Map<string, PendingWakeupBatch[]>();
+  const wokenBatchIds = new Set<string>();
 
   const hostCache =
     options?.hostCache ??
@@ -571,6 +614,7 @@ export function registerMatterBoardServer(
       hostCache,
       now,
       onBatchSettled: async (event) => {
+        scheduleParentWakeupFallback(event);
         if (disposed || event.outcome === "failed") return;
         if (isLeadAgent(event.parentAgentId)) return;
         const matterTargetId = event.matterId?.trim() || null;
@@ -602,12 +646,249 @@ export function registerMatterBoardServer(
         });
       },
     });
-  let latestPaseo: PaseoApi | null = null;
+  const serverPaseo = extractServerPaseo(server);
+  let latestPaseo: PaseoApi | null = serverPaseo;
   let lastActivityEventMs = now();
   let lastFullReconcileMs = now();
   let lastFallbackReplaceMs = 0;
   let reconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  let consecutiveReconcileFailures = 0;
+  let reconcileBackoffUntilMs = 0;
   let batchSweepScheduled = false;
+
+  function activeSubscriberPaseo(preferredWorkspaceId?: string | null): PaseoApi | null {
+    let fallbackSubPaseo: PaseoApi | null = null;
+    for (const sub of subscribers.values()) {
+      if (sub.signal.aborted) continue;
+      if (preferredWorkspaceId && sub.workspaceId === preferredWorkspaceId) {
+        return sub.paseo;
+      }
+      if (!fallbackSubPaseo) {
+        fallbackSubPaseo = sub.paseo;
+      }
+    }
+    if (fallbackSubPaseo) return fallbackSubPaseo;
+    for (const sub of globalInboxSubscribers.values()) {
+      if (!sub.signal.aborted) return sub.paseo;
+    }
+    return null;
+  }
+
+  function resolveLongLivedPaseo(
+    fallback?: PaseoApi | null,
+    preferredWorkspaceId?: string | null,
+  ): PaseoApi | null {
+    return serverPaseo ?? activeSubscriberPaseo(preferredWorkspaceId) ?? fallback ?? latestPaseo;
+  }
+
+  function recordBoundedTimestamp(map: Map<string, number>, key: string, timestampMs: number): void {
+    if (map.has(key)) {
+      map.delete(key);
+    }
+    map.set(key, timestampMs);
+    while (map.size > MAX_WAKEUP_TRACKED_ENTRIES) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
+
+  function recordBoundedBatchId(set: Set<string>, batchId: string): void {
+    if (set.has(batchId)) {
+      set.delete(batchId);
+    }
+    set.add(batchId);
+    while (set.size > MAX_WAKEUP_TRACKED_ENTRIES) {
+      const oldestId = set.values().next().value;
+      if (oldestId === undefined) break;
+      set.delete(oldestId);
+    }
+  }
+
+  function hasMatterRole(agentId: string): boolean {
+    const cachedRole = hostCache.getAgent(agentId)?.labels?.[MATTER_ROLE_LABEL]?.trim();
+    if (cachedRole) return true;
+    const meta = store.getAgentSessionMeta(agentId);
+    if (meta?.role?.trim()) return true;
+    if (meta?.labels?.[MATTER_ROLE_LABEL]?.trim()) return true;
+    return false;
+  }
+
+  function formatWakeupEntry(entry: BatchSettledEvent["entries"][number]): string {
+    const entryTitle = entry.title?.trim() || entry.agentId.slice(0, 8);
+    const statusLabel = entry.outcome === "failed" ? "失败" : "完成";
+    return `${entryTitle}（${statusLabel}）`;
+  }
+
+  function buildParentWakeupText(events: readonly BatchSettledEvent[]): string {
+    if (events.length === 1) {
+      const event = events[0];
+      const label = event.matterId?.trim() || event.title?.trim() || event.batchId;
+      const summaryLines = event.entries.map((entry) => `- ${formatWakeupEntry(entry)}`);
+      return [
+        `【Prism 完工自动唤醒】批次「${label}」已有 ${event.entries.length} 个子会话完工落卡：`,
+        ...summaryLines,
+        "请核对上述子会话交付结果，并向用户给出精简结论汇总（后续通过 matter_spawn_agent 派发后，请立即调用 subscribe_agent 建立原生完工唤醒）。",
+      ].join("\n");
+    }
+    const totalEntries = events.reduce((sum, event) => sum + event.entries.length, 0);
+    const batchLines = events.map((event) => {
+      const label = event.matterId?.trim() || event.title?.trim() || event.batchId;
+      const entrySummaries = event.entries.map(formatWakeupEntry);
+      return `- 批次「${label}」（${event.entries.length} 个）：${entrySummaries.join("、")}`;
+    });
+    return [
+      `【Prism 完工自动唤醒】共有 ${events.length} 个批次、${totalEntries} 个子会话完工落卡：`,
+      ...batchLines,
+      "请核对上述各批次子会话交付结果，并向用户给出精简结论汇总（后续通过 matter_spawn_agent 派发后，请立即调用 subscribe_agent 建立原生完工唤醒）。",
+    ].join("\n");
+  }
+
+  function scheduleParentWakeupFallback(event: BatchSettledEvent): void {
+    const parentId = event.parentAgentId?.trim();
+    if (
+      disposed ||
+      parentWakeupFallbackMs <= 0 ||
+      !parentId ||
+      event.entries.length === 0 ||
+      wokenBatchIds.has(event.batchId)
+    ) {
+      return;
+    }
+    const isOrchestratedBatch =
+      Boolean(event.matterId?.trim()) ||
+      event.entries.some((entry) => hasMatterRole(entry.agentId));
+    if (!isOrchestratedBatch) return;
+
+    let lastEntryFinishedMs = 0;
+    let lastEntry = event.entries[event.entries.length - 1];
+    for (const entry of event.entries) {
+      const finishedMs = parseIsoMs(entry.finishedAt);
+      if (finishedMs > 0 && finishedMs >= lastEntryFinishedMs) {
+        lastEntryFinishedMs = finishedMs;
+        lastEntry = entry;
+      }
+    }
+    if (lastEntryFinishedMs <= 0) {
+      lastEntryFinishedMs = now();
+    }
+
+    const existingTimer = pendingWakeupTimers.get(parentId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      pendingWakeupTimers.delete(parentId);
+    }
+    while (pendingWakeupTimers.size >= MAX_WAKEUP_TRACKED_ENTRIES) {
+      const oldestParentId = pendingWakeupTimers.keys().next().value;
+      if (oldestParentId === undefined) break;
+      const oldestTimer = pendingWakeupTimers.get(oldestParentId);
+      if (oldestTimer) clearTimeout(oldestTimer);
+      pendingWakeupTimers.delete(oldestParentId);
+      pendingWakeupBatches.delete(oldestParentId);
+    }
+
+    const queuedBatches = pendingWakeupBatches.get(parentId) ?? [];
+    if (pendingWakeupBatches.has(parentId)) {
+      pendingWakeupBatches.delete(parentId);
+    }
+    if (!queuedBatches.some((item) => item.event.batchId === event.batchId)) {
+      queuedBatches.push({
+        event,
+        lastEntryFinishedMs,
+        lastEntryAgentId: lastEntry?.agentId?.trim() || undefined,
+      });
+      while (queuedBatches.length > MAX_PENDING_WAKEUP_BATCHES_PER_PARENT) {
+        queuedBatches.shift();
+      }
+    }
+    pendingWakeupBatches.set(parentId, queuedBatches);
+
+    const timer = setTimeout(() => {
+      if (pendingWakeupTimers.get(parentId) === timer) {
+        pendingWakeupTimers.delete(parentId);
+      }
+      const queued = pendingWakeupBatches.get(parentId);
+      pendingWakeupBatches.delete(parentId);
+      if (disposed || !queued || queued.length === 0) return;
+      if (cachedOrchestrationSettings.enableOrchestration === false) return;
+      const parentLastBefore = parentLastTurnBeforeMs.get(parentId) ?? 0;
+      const eligibleBatches = queued.filter((item) => {
+        if (wokenBatchIds.has(item.event.batchId)) return false;
+        if (parentLastBefore >= item.lastEntryFinishedMs) return false;
+        if (item.event.matterId) {
+          const matter =
+            store.getMatterById?.(item.event.matterId) ?? store.getMatter(item.event.matterId);
+          const statusReportedMs = parseIsoMs(matter?.statusReportedAt);
+          if (
+            statusReportedMs >= item.lastEntryFinishedMs &&
+            (matter?.reportedStatus === "done" ||
+              matter?.reportedStatus === "waiting_user" ||
+              matter?.reportedStatus === "review")
+          ) {
+            return false;
+          }
+        }
+        return true;
+      });
+      if (eligibleBatches.length === 0) return;
+      const parent = hostCache.getAgent(parentId);
+      if (
+        !parent ||
+        parent.archivedAt ||
+        parent.status === "closed" ||
+        isAgentRunning(parent) ||
+        Boolean(parent.activeTurn)
+      ) {
+        return;
+      }
+      const hasRunningChild = hostCache
+        .getAllAgents()
+        .some(
+          (candidate) =>
+            extractParentId(candidate) === parentId &&
+            !candidate.archivedAt &&
+            (isAgentRunning(candidate) || Boolean(candidate.activeTurn)),
+        );
+      if (hasRunningChild) return;
+
+      const longLivedPaseo = resolveLongLivedPaseo(undefined, parent.workspaceId ?? undefined);
+      const handle = longLivedPaseo?.agents?.ref?.(parentId);
+      if (!handle || typeof handle.send !== "function") return;
+
+      let latestItem = eligibleBatches[eligibleBatches.length - 1];
+      for (const item of eligibleBatches) {
+        recordBoundedBatchId(wokenBatchIds, item.event.batchId);
+        if (item.lastEntryFinishedMs >= latestItem.lastEntryFinishedMs) {
+          latestItem = item;
+        }
+      }
+      const sourceAgentId = latestItem?.lastEntryAgentId;
+      const wakeupText = buildParentWakeupText(
+        eligibleBatches.map((item) => item.event),
+      );
+      void track(
+        (async () => {
+          try {
+            await handle.send(wakeupText, {
+              ...(sourceAgentId ? { sourceAgentId } : {}),
+              activeTurnBehavior: "queue",
+            });
+          } catch (error) {
+            console.warn(
+              `[paseo-prism/matter] parent wakeup fallback failed for ${parentId}:`,
+              error,
+            );
+          }
+        })(),
+      );
+    }, parentWakeupFallbackMs);
+    timer.unref?.();
+    pendingWakeupTimers.set(parentId, timer);
+  }
+
+  if (serverPaseo) {
+    batches.attachPaseo(serverPaseo);
+  }
 
   const pending = new Set<Promise<unknown>>();
   function track<T>(task: Promise<T>): Promise<T> {
@@ -643,15 +924,15 @@ export function registerMatterBoardServer(
   }
 
   function scheduleBatchSweepSoon(): void {
-    if (disposed || batchSweepScheduled || !latestPaseo || !hasPendingBatches()) return;
+    const sweepPaseo = resolveLongLivedPaseo();
+    if (disposed || batchSweepScheduled || !sweepPaseo || !hasPendingBatches()) return;
     batchSweepScheduled = true;
-    const paseo = latestPaseo;
     queueMicrotask(() => {
       batchSweepScheduled = false;
       if (disposed || !hasPendingBatches()) return;
       void track(
         store.ensureLoaded()
-          .then(() => batches.sweep(now(), latestPaseo ?? paseo))
+          .then(() => batches.sweep(now(), resolveLongLivedPaseo() ?? sweepPaseo))
           .catch((error) => console.error("[matter-board] batch sweep failed:", error)),
       );
     });
@@ -659,16 +940,17 @@ export function registerMatterBoardServer(
 
   function notePaseo(paseo: PaseoApi): void {
     if (disposed) return;
-    latestPaseo = paseo;
-    const hasReadyPending = batches.attachPaseo(paseo);
+    const persistentPaseo = resolveLongLivedPaseo(paseo) ?? paseo;
+    latestPaseo = persistentPaseo;
+    const hasReadyPending = batches.attachPaseo(persistentPaseo);
     if (hasReadyPending) {
       void track(
         store.ensureLoaded()
-          .then(() => batches.sweep(now(), paseo))
+          .then(() => batches.sweep(now(), persistentPaseo))
           .catch((error) => console.error("[matter-board] recovery sweep failed:", error)),
       );
     }
-    options?.onPaseoAvailable?.(paseo);
+    options?.onPaseoAvailable?.(persistentPaseo);
     if (hasAnyActiveSubscriber() || hasPendingBatches()) {
       scheduleNextReconcile();
     }
@@ -910,9 +1192,10 @@ export function registerMatterBoardServer(
   }
 
   async function loadAllHostAgents(paseo: PaseoApi, snapshotStartMs: number): Promise<PaseoAgent[]> {
-    if (!disposed && !hostCache.isLiveSubscribed() && supportsHostAgentSubscribe(paseo)) {
+    const cachePaseo = resolveLongLivedPaseo(paseo) ?? paseo;
+    if (!disposed && !hostCache.isLiveSubscribed() && supportsHostAgentSubscribe(cachePaseo)) {
       const prevFullMs = hostCache.getStats().lastFullReconcileMs;
-      await hostCache.ensureReady(paseo);
+      await hostCache.ensureReady(cachePaseo);
       if (hostCache.getStats().lastFullReconcileMs !== prevFullMs) {
         lastFullReconcileMs = now();
       }
@@ -920,7 +1203,7 @@ export function registerMatterBoardServer(
     if (hostCache.isLiveSubscribed()) {
       return hostCache.getAllAgents();
     }
-    const allAgents = await fetchHostAgents(paseo);
+    const allAgents = await fetchHostAgents(cachePaseo);
     if (!disposed && snapshotStartMs >= lastFallbackReplaceMs) {
       lastFallbackReplaceMs = snapshotStartMs;
       hostCache.replaceAll(allAgents);
@@ -958,7 +1241,7 @@ export function registerMatterBoardServer(
     if (disposed) return;
     const targets = activeGlobalInboxSubscribers();
     if (targets.length === 0) return;
-    const primaryPaseo = targets[0].paseo;
+    const primaryPaseo = serverPaseo ?? targets[0].paseo;
     let built: { snapshot: GlobalInboxSnapshot; digest: string };
     try {
       built = await computeGlobalInboxSnapshot(primaryPaseo);
@@ -1047,9 +1330,10 @@ export function registerMatterBoardServer(
     workspaceId: string,
     snapshotStartMs: number,
   ): Promise<PaseoAgent[]> {
-    if (!disposed && !hostCache.isLiveSubscribed() && supportsHostAgentSubscribe(paseo)) {
+    const cachePaseo = resolveLongLivedPaseo(paseo, workspaceId) ?? paseo;
+    if (!disposed && !hostCache.isLiveSubscribed() && supportsHostAgentSubscribe(cachePaseo)) {
       const prevFullMs = hostCache.getStats().lastFullReconcileMs;
-      await hostCache.ensureReady(paseo);
+      await hostCache.ensureReady(cachePaseo);
       if (hostCache.getStats().lastFullReconcileMs !== prevFullMs) {
         lastFullReconcileMs = now();
       }
@@ -1057,7 +1341,7 @@ export function registerMatterBoardServer(
     if (hostCache.isLiveSubscribed()) {
       return hostCache.getScopedBoardAgents(workspaceId);
     }
-    const allAgents = await fetchHostAgents(paseo);
+    const allAgents = await fetchHostAgents(cachePaseo);
     if (!disposed && snapshotStartMs >= lastFallbackReplaceMs) {
       lastFallbackReplaceMs = snapshotStartMs;
       hostCache.replaceAll(allAgents);
@@ -1236,7 +1520,7 @@ export function registerMatterBoardServer(
         hostCache,
       });
       liveActivities = await activityTracker.collectForRunningAgents(
-        paseo,
+        resolveLongLivedPaseo(paseo, workspaceId) ?? paseo,
         workspaceId,
         agents,
         undefined,
@@ -1256,7 +1540,7 @@ export function registerMatterBoardServer(
         hostCache,
       });
       const subscriberActivities = await activityTracker.collectForRunningAgents(
-        paseo,
+        serverPaseo ?? targets[0]?.paseo ?? resolveLongLivedPaseo(paseo, workspaceId) ?? paseo,
         workspaceId,
         agents,
         undefined,
@@ -1268,7 +1552,7 @@ export function registerMatterBoardServer(
       }
       if (extraEligibleIds.size > 0) {
         const extraActivities = await activityTracker.collectForRunningAgents(
-          paseo,
+          resolveLongLivedPaseo(paseo, workspaceId) ?? paseo,
           workspaceId,
           agents,
           undefined,
@@ -1340,7 +1624,7 @@ export function registerMatterBoardServer(
       hostCache,
     });
     const liveActivities = await activityTracker.collectForRunningAgents(
-      paseo,
+      resolveLongLivedPaseo(paseo, workspaceId) ?? paseo,
       workspaceId,
       agents,
       undefined,
@@ -1370,7 +1654,7 @@ export function registerMatterBoardServer(
     const updatedAt = startSnapshot();
     await store.ensureLoaded();
     if (disposed) return;
-    const primaryPaseo = targets[0].paseo;
+    const primaryPaseo = serverPaseo ?? targets[0].paseo;
     let agents: PaseoAgent[];
     let liveActivities: ReadonlyMap<string, LiveActivity>;
     try {
@@ -1385,7 +1669,7 @@ export function registerMatterBoardServer(
         hostCache,
       });
       liveActivities = await activityTracker.collectForRunningAgents(
-        primaryPaseo,
+        serverPaseo ?? primaryPaseo,
         workspaceId,
         agents,
         undefined,
@@ -1562,7 +1846,11 @@ export function registerMatterBoardServer(
       10,
       lastFullReconcileMs + fullReconcileIntervalMs - currentMs,
     );
-    return Math.min(activeCycleMs, remainingUntilFullMs);
+    const baseDelayMs = Math.min(activeCycleMs, remainingUntilFullMs);
+    if (reconcileBackoffUntilMs > currentMs) {
+      return Math.max(baseDelayMs, reconcileBackoffUntilMs - currentMs);
+    }
+    return baseDelayMs;
   }
 
   function scheduleNextReconcile(): void {
@@ -1582,11 +1870,7 @@ export function registerMatterBoardServer(
 
   async function runAdaptiveReconcile(): Promise<void> {
     if (disposed) return;
-    const activeSubPaseo =
-      Array.from(subscribers.values()).find((sub) => !sub.signal.aborted)?.paseo ??
-      activeGlobalInboxSubscribers()[0]?.paseo ??
-      latestPaseo ??
-      undefined;
+    const activeSubPaseo = resolveLongLivedPaseo() ?? undefined;
     try {
       if (hasPendingBatches()) {
         await batches.sweep(now(), activeSubPaseo);
@@ -1631,6 +1915,16 @@ export function registerMatterBoardServer(
         }
       }
       pruneInactiveWorkspaceRevisions();
+      consecutiveReconcileFailures = 0;
+      reconcileBackoffUntilMs = 0;
+    } catch (error) {
+      consecutiveReconcileFailures += 1;
+      const backoffMs = Math.min(
+        30_000,
+        1_000 * 2 ** Math.min(5, consecutiveReconcileFailures - 1),
+      );
+      reconcileBackoffUntilMs = now() + backoffMs;
+      throw error;
     } finally {
       scheduleNextReconcile();
     }
@@ -1690,6 +1984,11 @@ export function registerMatterBoardServer(
 
     return () => {
       subscribers.delete(id);
+      const nextLongLived = resolveLongLivedPaseo();
+      if (nextLongLived) {
+        latestPaseo = nextLongLived;
+        batches.attachPaseo(nextLongLived);
+      }
       const hasMoreForWorkspace = Array.from(subscribers.values()).some(
         (sub) => sub.workspaceId === workspaceId && !sub.signal.aborted,
       );
@@ -1737,6 +2036,11 @@ export function registerMatterBoardServer(
 
     return () => {
       globalInboxSubscribers.delete(id);
+      const nextLongLived = resolveLongLivedPaseo();
+      if (nextLongLived) {
+        latestPaseo = nextLongLived;
+        batches.attachPaseo(nextLongLived);
+      }
       if (!hasActiveGlobalInboxSubscribers()) {
         clearGlobalInboxDebounce();
       }
@@ -1935,20 +2239,94 @@ export function registerMatterBoardServer(
     return computeAndBroadcastWorkspaceSnapshot(paseo, workspaceId, null);
   }));
 
-  server.handle(boardSendMessageRpc, tracked(async ({ workspaceId, agentId, message }, { paseo }) => {
-    notePaseo(paseo);
-    const target = await requireAndCacheMatterTarget(paseo, workspaceId, agentId);
-    const result = await sendMessageWithQueueFallback(
-      paseo,
-      agentId,
-      message,
-      target.workspaceId ?? workspaceId,
-    );
-    if (result.ok) {
-      markAffectedAgentWorkspacesDirty(agentId, workspaceId, "send-message");
-    }
-    return result;
-  }));
+  server.handle(
+    boardSendMessageRpc,
+    tracked(async ({ workspaceId, agentId, message, matterId, adoptRecommendation }, { paseo }) => {
+      notePaseo(paseo);
+      await store.ensureLoaded();
+      const target = await requireAndCacheMatterTarget(paseo, workspaceId, agentId);
+      const result = await sendMessageWithQueueFallback(
+        paseo,
+        agentId,
+        message,
+        target.workspaceId ?? workspaceId,
+      );
+      if (result.ok) {
+        let adopted = false;
+        if (adoptRecommendation === true) {
+          const cleanMatterId =
+            typeof matterId === "string" && matterId.trim() ? matterId.trim() : null;
+          let adoptedKey = cleanMatterId ?? agentId;
+          adopted = store.markMatterAdopted(adoptedKey);
+          if (!adopted && cleanMatterId && cleanMatterId !== agentId) {
+            adoptedKey = agentId;
+            adopted = store.markMatterAdopted(agentId);
+          }
+          if (adopted) {
+            const adoptedRecord = store.getMatterById(adoptedKey) ?? store.getMatter(adoptedKey);
+            markAffectedAgentWorkspacesDirty(agentId, workspaceId, "adopt-recommendation");
+            if (target.workspaceId && target.workspaceId !== workspaceId) {
+              markWorkspaceDirty(target.workspaceId, "adopt-recommendation");
+            }
+            if (adoptedRecord?.agentId && adoptedRecord.agentId !== agentId) {
+              markAffectedAgentWorkspacesDirty(
+                adoptedRecord.agentId,
+                adoptedRecord.workspaceId ?? workspaceId,
+                "adopt-recommendation",
+              );
+            }
+            for (const execId of adoptedRecord?.executorIds ?? []) {
+              if (execId === agentId || execId === adoptedRecord?.agentId) continue;
+              markAffectedAgentWorkspacesDirty(
+                execId,
+                adoptedRecord?.workspaceId ?? workspaceId,
+                "adopt-recommendation",
+              );
+            }
+            if (
+              adoptedRecord?.workspaceId &&
+              adoptedRecord.workspaceId !== workspaceId &&
+              adoptedRecord.workspaceId !== target.workspaceId
+            ) {
+              markWorkspaceDirty(adoptedRecord.workspaceId, "adopt-recommendation");
+            }
+            const flushTasks: Promise<void>[] = [];
+            const immediateWorkspaces = Array.from(dirtyWorkspaces);
+            for (const dirtyWs of immediateWorkspaces) {
+              clearWorkspaceDebounce(dirtyWs);
+              if (hasActiveSubscribers(dirtyWs)) {
+                flushTasks.push(
+                  track(
+                    runWorkspacePush(dirtyWs).catch((error) =>
+                      console.error("[matter-board] push failed", error),
+                    ),
+                  ),
+                );
+              }
+            }
+            if (hasActiveGlobalInboxSubscribers()) {
+              clearGlobalInboxDebounce();
+              flushTasks.push(
+                track(
+                  runGlobalInboxPush().catch((error) =>
+                    console.error("[matter-board] global inbox push failed", error),
+                  ),
+                ),
+              );
+            }
+            scheduleNextReconcile();
+            if (flushTasks.length > 0) {
+              await Promise.allSettled(flushTasks);
+            }
+          }
+        }
+        if (!adopted) {
+          markAffectedAgentWorkspacesDirty(agentId, workspaceId, "send-message");
+        }
+      }
+      return result;
+    }),
+  );
 
   async function resolveMatter(
     paseo: PaseoApi,
@@ -1990,7 +2368,7 @@ export function registerMatterBoardServer(
     for (const agent of checkedAgents) {
       if (agent.archivedAt) continue;
       const runtime = store.getRuntime(agent.id);
-      if (isAgentRunning(agent) || agent.status === "error" || agent.attentionReason === "error" ||
+      if (isAgentRunning(agent) ||
           agent.attentionReason === "permission" || agent.pendingPermissions?.length ||
           (runtime?.turnStartedAt && !runtime.turnEndedAt && !runtime.endedByCloseFallback)) return stale;
     }
@@ -2009,8 +2387,35 @@ export function registerMatterBoardServer(
     const card =
       (matterId ? snapshotCards.find((item) => item.matterId === matterId) : undefined) ??
       snapshotCards.find((item) => item.agentId === agentId);
-    if (!card || !store.resolveFromBoard(card, action, expectedResolutionToken)) return stale;
+    const targetRuntime = store.getRuntime(target.id);
+    const targetHasFreshLiveError =
+      !isAgentSelfRecoveredFromError(target, targetRuntime) &&
+      (target.status === "error" || target.attentionReason === "error") &&
+      (listed.status !== target.status ||
+        listed.attentionReason !== target.attentionReason ||
+        (target.attentionTimestamp ?? null) !== (listed.attentionTimestamp ?? null) ||
+        (target.lastError ?? null) !== (listed.lastError ?? null));
+    if (
+      targetHasFreshLiveError ||
+      !card ||
+      card.hasLiveError ||
+      card.agentStatus === "error" ||
+      !store.resolveFromBoard(card, action, expectedResolutionToken)
+    ) {
+      return stale;
+    }
     onResolved?.(card);
+    if (action === "complete") {
+      const completedMatterId = card.matterId?.trim() || matterId?.trim() || agentId;
+      if (completedMatterId) {
+        await batches.onMatterStatusChanged?.(
+          completedMatterId,
+          "done",
+          resolveLongLivedPaseo(paseo, workspaceId) ?? paseo,
+        );
+        scheduleNextReconcile();
+      }
+    }
     clearWorkspaceDebounce(workspaceId, priorDebounce);
     const updatedAt = startSnapshot();
     const responseFocusedAgentId = input.focusedAgentId !== undefined ? input.focusedAgentId : agentId;
@@ -2497,13 +2902,214 @@ export function registerMatterBoardServer(
     else if (input.needsUser === false) patch.needsUserReason = null;
     if (input.recommendation !== undefined) patch.recommendation = input.recommendation;
 
-    store.upsertMatter(input.matterId ?? input.agentId, patch);
+    const saved = store.upsertMatter(input.matterId ?? input.agentId, patch);
+    if (input.status !== undefined) {
+      const statusMatterId = saved.matterId?.trim() || input.matterId?.trim() || input.agentId;
+      await batches.onMatterStatusChanged?.(
+        statusMatterId,
+        saved.reportedStatus,
+        resolveLongLivedPaseo(paseo, input.workspaceId) ?? paseo,
+      );
+      scheduleNextReconcile();
+    }
     return computeAndBroadcastWorkspaceSnapshot(paseo, input.workspaceId, null, [input.agentId]);
   }));
 
   server.handle(boardListProviderOptionsRpc, tracked(async (input, { paseo }) => {
     return listProviderOptions(paseo, input);
   }));
+
+  function extractWorkspaceDirectory(
+    workspace:
+      | {
+          readonly id?: string;
+          readonly workspaceDirectory?: string | null;
+          readonly projectRootPath?: string | null;
+          readonly workspaceKind?: string | null;
+          readonly archivingAt?: string | null;
+        }
+      | null
+      | undefined,
+    expectedWorkspaceId: string,
+  ): { readonly found: boolean; readonly cwd: string | null } {
+    if (!workspace || workspace.id !== expectedWorkspaceId) {
+      return { found: false, cwd: null };
+    }
+    if (workspace.archivingAt) {
+      return { found: true, cwd: null };
+    }
+    const workspaceDir =
+      typeof workspace.workspaceDirectory === "string" && workspace.workspaceDirectory.trim()
+        ? workspace.workspaceDirectory.trim()
+        : null;
+    if (workspaceDir) {
+      return { found: true, cwd: workspaceDir };
+    }
+    if (workspace.workspaceKind !== "worktree") {
+      const rootPath =
+        typeof workspace.projectRootPath === "string" && workspace.projectRootPath.trim()
+          ? workspace.projectRootPath.trim()
+          : null;
+      if (rootPath) {
+        return { found: true, cwd: rootPath };
+      }
+    }
+    return { found: true, cwd: null };
+  }
+
+  function findAgentCwdForWorkspace(
+    agents: readonly PaseoAgent[],
+    workspaceId: string,
+  ): string | null {
+    let bestActive: { cwd: string; updatedMs: number } | null = null;
+    let fallbackArchived: { cwd: string; updatedMs: number } | null = null;
+    for (const agent of agents) {
+      if (agent.workspaceId !== workspaceId) continue;
+      const cwd = typeof agent.cwd === "string" && agent.cwd.trim() ? agent.cwd.trim() : null;
+      if (!cwd) continue;
+      const updatedMs = parseIsoMs(agent.updatedAt ?? agent.createdAt);
+      if (!agent.archivedAt && !isCompanionHelperAgent(agent)) {
+        if (!bestActive || updatedMs >= bestActive.updatedMs) {
+          bestActive = { cwd, updatedMs };
+        }
+      } else if (!fallbackArchived || updatedMs >= fallbackArchived.updatedMs) {
+        fallbackArchived = { cwd, updatedMs };
+      }
+    }
+    return bestActive?.cwd ?? fallbackArchived?.cwd ?? null;
+  }
+
+  async function resolveWorkspaceCwd(
+    paseo: PaseoApi,
+    workspaceId: string,
+  ): Promise<string | null> {
+    const cleanId = workspaceId.trim();
+    if (!cleanId) return null;
+    try {
+      const workspacesApi = (paseo as { workspaces?: PaseoApi["workspaces"] }).workspaces;
+      if (typeof workspacesApi?.ref === "function") {
+        const handle = workspacesApi.ref(cleanId);
+        if (handle) {
+          const directDir =
+            typeof handle.directory === "string" && handle.directory.trim()
+              ? handle.directory.trim()
+              : null;
+          const currentSnapshot =
+            typeof handle.current === "function" ? handle.current() : null;
+          const fromCurrent = extractWorkspaceDirectory(currentSnapshot, cleanId);
+          if (fromCurrent.found) {
+            if (fromCurrent.cwd) return fromCurrent.cwd;
+            if (currentSnapshot?.archivingAt) return null;
+          }
+          if (directDir) return directDir;
+          if (typeof handle.refresh === "function") {
+            const refreshed = await handle.refresh();
+            const fromRefreshed = extractWorkspaceDirectory(refreshed, cleanId);
+            if (fromRefreshed.found) {
+              return fromRefreshed.cwd;
+            }
+          }
+        }
+      }
+      if (typeof workspacesApi?.list === "function") {
+        const listed = await workspacesApi.list();
+        const entries = Array.isArray(listed?.entries) ? listed.entries : [];
+        const matched = entries.find((entry) => entry.id === cleanId);
+        const fromListed = extractWorkspaceDirectory(matched, cleanId);
+        if (fromListed.found) {
+          return fromListed.cwd;
+        }
+      }
+    } catch {
+      // Fall back to agent directory cache below.
+    }
+
+    if (hostCache.isReady()) {
+      const fromCache = findAgentCwdForWorkspace(hostCache.getAllAgents(), cleanId);
+      if (fromCache) return fromCache;
+    }
+
+    try {
+      const fetched = await fetchHostAgents(paseo);
+      const fromFetched = findAgentCwdForWorkspace(fetched, cleanId);
+      if (fromFetched) return fromFetched;
+    } catch {
+      // Return null to produce unavailable diff output.
+    }
+
+    return null;
+  }
+
+  function makeUnavailableInspectDiffOutput(
+    workspaceCwd: string | null,
+    reason: string,
+  ): BoardInspectDiffOutput {
+    return {
+      mode: "unavailable",
+      workspaceCwd,
+      repoPath: null,
+      branch: null,
+      hasCommits: false,
+      reason,
+      totalAdditions: 0,
+      totalDeletions: 0,
+      truncated: false,
+      files: [],
+      resolvedFiles: {},
+    };
+  }
+
+  server.handle(
+    boardInspectDiffRpc,
+    tracked(async ({ workspaceId, repoPath, candidateFiles, scope }, { paseo }) => {
+      notePaseo(paseo);
+      const workspaceCwd = await resolveWorkspaceCwd(paseo, workspaceId);
+      if (!workspaceCwd) {
+        return makeUnavailableInspectDiffOutput(null, "workspace_not_found");
+      }
+      try {
+        return await inspectWorkspaceDiff({
+          workspaceCwd,
+          repoPath,
+          candidateFiles,
+          scope,
+        });
+      } catch {
+        return makeUnavailableInspectDiffOutput(workspaceCwd, "inspect_failed");
+      }
+    }),
+  );
+
+  function makeUnavailableResolveFileOutput(): BoardResolveFileOutput {
+    return {
+      hasNestedSubrepos: false,
+      found: false,
+      directHit: false,
+      workspacePath: null,
+      subrepoPrefix: null,
+      lineStart: null,
+      column: null,
+    };
+  }
+
+  server.handle(
+    boardResolveFileRpc,
+    tracked(async ({ workspaceId, filePath }, { paseo }) => {
+      notePaseo(paseo);
+      const workspaceCwd = await resolveWorkspaceCwd(paseo, workspaceId);
+      if (!workspaceCwd) {
+        return makeUnavailableResolveFileOutput();
+      }
+      try {
+        return await resolveWorkspaceFilePath({
+          workspaceCwd,
+          ...(filePath !== undefined ? { filePath } : {}),
+        });
+      } catch {
+        return makeUnavailableResolveFileOutput();
+      }
+    }),
+  );
 
   // 2. Lifecycle hooks (explicitly ignoring companion side chats & legacy helper sessions)
   cleanups.push(
@@ -2537,8 +3143,9 @@ export function registerMatterBoardServer(
         await store.ensureLoaded();
         await batches.ensureHydrated();
         if (turnId && store.getRuntime(agent.id)?.turnId === turnId) return;
+        recordBoundedTimestamp(parentLastTurnBeforeMs, agent.id, now());
         store.recordTurnBefore(agent.id, agent.workspaceId, turnId);
-        batches.start(agent, paseo);
+        batches.start(agent, resolveLongLivedPaseo(paseo, agent.workspaceId) ?? paseo);
         markAffectedByHook(agent, "turn_before", { turnId });
         scheduleNextReconcile();
       } catch (error) {
@@ -2568,11 +3175,16 @@ export function registerMatterBoardServer(
         if (!runtime?.turnEndedAt || runtime.endedByCloseFallback) {
           store.recordTurnAfter(agent.id, agent.workspaceId, outcome, turnId);
         }
+        const batchPaseo = resolveLongLivedPaseo(paseo, agent.workspaceId) ?? paseo;
         try {
-          await batches.finish(agent, paseo, outcome);
+          await batches.finish(agent, batchPaseo, outcome);
         } finally {
           markAffectedByHook(agent, "turn_after", { turnId, outcome });
-          scheduleNextReconcile();
+          try {
+            await batches.onParentTurnAfter?.(agent.id, batchPaseo);
+          } finally {
+            scheduleNextReconcile();
+          }
         }
         if (outcome.kind === "failed" && !isWorkerUnderLead(agent)) {
           const errorText = outcome.error?.message?.trim() || "执行失败";
@@ -2679,7 +3291,12 @@ export function registerMatterBoardServer(
         await batches.ensureHydrated();
         const closeEndedAtHint = resolveTrustedNonClosedActiveAt(agent.id);
         store.recordAgentClosed(agent.id, agent.workspaceId, closeEndedAtHint);
-        await batches.finish(agent, paseo, undefined, "closed");
+        await batches.finish(
+          agent,
+          resolveLongLivedPaseo(paseo, agent.workspaceId) ?? paseo,
+          undefined,
+          "closed",
+        );
         markAffectedByHook(agent, "close");
         scheduleNextReconcile();
       } catch (error) {
@@ -2755,7 +3372,12 @@ export function registerMatterBoardServer(
             endedAtHint: archiveEndedAtHint,
           },
         );
-        await batches.finish(agent, paseo, undefined, "archived");
+        await batches.finish(
+          agent,
+          resolveLongLivedPaseo(paseo, agent.workspaceId) ?? paseo,
+          undefined,
+          "archived",
+        );
         markAffectedByHook(agent, "archive", { archivedAt });
         scheduleNextReconcile();
       } catch (error) {
@@ -2771,6 +3393,14 @@ export function registerMatterBoardServer(
       notifyWorkspaceChanged: (workspaceId) => markWorkspaceDirty(workspaceId, "tool"),
       notifyAgentChanged: (agentId, workspaceId) =>
         markAffectedAgentWorkspacesDirty(agentId, workspaceId, "tool"),
+      onMatterStatusChanged: async (matterId, status, paseo) => {
+        await batches.onMatterStatusChanged?.(
+          matterId,
+          status,
+          resolveLongLivedPaseo(paseo) ?? undefined,
+        );
+        scheduleNextReconcile();
+      },
       getOrchestrationSettings: () => cachedOrchestrationSettings,
       hostCache,
       notificationDispatcher,
@@ -2787,6 +3417,11 @@ export function registerMatterBoardServer(
       clearTimeout(timer);
     }
     debounceTimers.clear();
+    for (const timer of pendingWakeupTimers.values()) {
+      clearTimeout(timer);
+    }
+    pendingWakeupTimers.clear();
+    pendingWakeupBatches.clear();
     dirtyWorkspaces.clear();
     workspaceBurstEvents.clear();
     workspaceRevisions.clear();
@@ -2819,7 +3454,7 @@ export function registerMatterBoardServer(
       await Promise.race([Promise.allSettled([...pending]), deadline]);
       if (!expired) {
         await Promise.race([
-          batches.sweep(Date.now(), latestPaseo ?? undefined, { ignoreBackoff: true }),
+          batches.sweep(Date.now(), resolveLongLivedPaseo() ?? undefined, { ignoreBackoff: true }),
           deadline,
         ]);
       }

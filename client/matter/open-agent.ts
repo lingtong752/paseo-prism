@@ -1,8 +1,16 @@
 import type { PluginClientContext, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
+import type { BoardInspectDiffOutput, BoardResolveFileOutput } from "../../shared/matter-contracts";
 
 const DEFAULT_OPEN_AGENT_TIMEOUT_MS = 4000;
 const DEFAULT_MATTER_PANEL_ID = "matter-board";
 const UNAVAILABLE_PLUGIN_PANEL_TITLE = "Plugin unavailable";
+const MAX_SMART_DIFF_CANDIDATE_FILES = 50;
+const MAX_FILES_CSV_LENGTH = 2000;
+const SMART_FILE_RESOLVE_CACHE_TTL_MS = 10_000;
+const SMART_FILE_RESOLVE_CACHE_MAX_ENTRIES = 200;
+
+export const SUBREPO_DIFF_PANEL_ID = "subrepo-diff";
+export const SUBREPO_DIFF_PUBLIC_PANEL_ID = "paseo-prism/subrepo-diff";
 
 const LEGACY_MATTER_BOARD_PANEL_IDS = new Set([
   "paseo-companion/matter-board",
@@ -19,6 +27,7 @@ const MAIN_PREFERRED_LINK_PANELS = new Set([
   "paseo/diff",
   "paseo/commit-diff",
   "paseo/browser",
+  SUBREPO_DIFF_PUBLIC_PANEL_ID,
 ]);
 
 interface RedirectorEntry {
@@ -106,9 +115,94 @@ export interface OpenWorkspaceDiffInMainPaneInput {
   readonly onError?: () => void;
 }
 
+export interface OpenSubrepoDiffInMainPaneInput extends OpenWorkspaceDiffInMainPaneInput {
+  readonly repoPath?: string;
+  readonly focusPath?: string;
+  readonly filesCsv?: string;
+}
+
+export type InspectWorkspaceDiffFn = (input: {
+  workspaceId: string;
+  candidateFiles?: string[];
+  repoPath?: string;
+  scope?: "all" | "evidence";
+}) => Promise<BoardInspectDiffOutput>;
+
+export interface OpenSmartWorkspaceDiffInMainPaneInput extends OpenWorkspaceDiffInMainPaneInput {
+  readonly inspectDiff?: InspectWorkspaceDiffFn | null;
+  readonly candidateFiles?: readonly string[];
+  readonly focusPath?: string;
+}
+
+export type ResolveWorkspaceFileFn = (input: {
+  workspaceId: string;
+  filePath?: string;
+}) => Promise<BoardResolveFileOutput>;
+
+export interface OpenSmartWorkspaceFileInMainPaneInput extends OpenWorkspaceFileInMainPaneInput {
+  readonly resolveFile?: ResolveWorkspaceFileFn | null;
+}
+
 export interface OpenWorkspacePanelResult {
   readonly ok: boolean;
   readonly openedInOtherWorkspace?: boolean;
+}
+
+interface CachedSmartFileResolveEntry {
+  readonly expiresAt: number;
+  readonly found: boolean;
+  readonly workspacePath: string | null;
+}
+
+let smartFileResolveCache = new WeakMap<
+  ResolveWorkspaceFileFn,
+  Map<string, CachedSmartFileResolveEntry>
+>();
+
+export function clearSmartWorkspaceFileResolveCacheForTests(): void {
+  smartFileResolveCache = new WeakMap();
+}
+
+function readSmartFileResolveCache(
+  resolveFile: ResolveWorkspaceFileFn,
+  cacheKey: string,
+): CachedSmartFileResolveEntry | null {
+  const byKey = smartFileResolveCache.get(resolveFile);
+  if (!byKey) return null;
+  const entry = byKey.get(cacheKey);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    byKey.delete(cacheKey);
+    return null;
+  }
+  return entry;
+}
+
+function writeSmartFileResolveCache(
+  resolveFile: ResolveWorkspaceFileFn,
+  cacheKey: string,
+  entry: CachedSmartFileResolveEntry,
+): void {
+  let byKey = smartFileResolveCache.get(resolveFile);
+  if (!byKey) {
+    byKey = new Map();
+    smartFileResolveCache.set(resolveFile, byKey);
+  }
+  if (byKey.size >= SMART_FILE_RESOLVE_CACHE_MAX_ENTRIES && !byKey.has(cacheKey)) {
+    const now = Date.now();
+    for (const [key, value] of byKey.entries()) {
+      if (value.expiresAt <= now) {
+        byKey.delete(key);
+      }
+    }
+    if (byKey.size >= SMART_FILE_RESOLVE_CACHE_MAX_ENTRIES) {
+      const oldestKey = byKey.keys().next().value;
+      if (oldestKey !== undefined) {
+        byKey.delete(oldestKey);
+      }
+    }
+  }
+  byKey.set(cacheKey, entry);
 }
 
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
@@ -224,27 +318,20 @@ function hideExplorersIfRequested(
   }
 }
 
-function navigateCrossWorkspaceIfNeeded(
+function focusCrossWorkspaceComposerBeforeOpen(
   client: Pick<PluginClientContext, "workspaceLayout"> & {
     readonly composers?: PluginClientContext["composers"];
   },
   targetWorkspaceId: string,
   currentWorkspaceId?: string,
-  hostId?: string,
   navigation?: OpenWorkspaceNavigation,
   targetAgentId?: string,
-): boolean {
-  if (!currentWorkspaceId || currentWorkspaceId === targetWorkspaceId) return false;
+): { readonly attempted: boolean; readonly promise: Promise<boolean> | null } {
+  if (!currentWorkspaceId || currentWorkspaceId === targetWorkspaceId) {
+    return { attempted: false, promise: null };
+  }
   if (typeof navigation?.openWorkspace === "function") {
-    try {
-      navigation.openWorkspace({
-        workspaceId: targetWorkspaceId,
-        ...(hostId ? { serverId: hostId } : {}),
-      });
-      return false;
-    } catch {
-      // Fall through to composer focus or openedInOtherWorkspace hint.
-    }
+    return { attempted: false, promise: null };
   }
   const cleanAgentId = typeof targetAgentId === "string" ? targetAgentId.trim() : "";
   if (cleanAgentId && typeof client.composers === "function") {
@@ -255,11 +342,54 @@ function navigateCrossWorkspaceIfNeeded(
         : (resolved as { focus?: () => unknown } | null | undefined);
       if (composer && typeof composer.focus === "function") {
         const focusResult = composer.focus();
-        if (focusResult && typeof (focusResult as PromiseLike<unknown>).then === "function") {
-          void Promise.resolve(focusResult).catch(() => {});
-        }
-        return false;
+        const promise =
+          focusResult && typeof (focusResult as PromiseLike<unknown>).then === "function"
+            ? Promise.resolve(focusResult).then(() => true, () => false)
+            : null;
+        return { attempted: true, promise };
       }
+    } catch {
+      // Fall through to openedInOtherWorkspace hint.
+    }
+  }
+  return { attempted: false, promise: null };
+}
+
+function restoreOpenedPanelAfterComposerFocus(
+  targetLayout: PluginWorkspaceLayout,
+  panelTarget: Parameters<PluginWorkspaceLayout["open"]>[0],
+  openedLocation: { readonly tabId?: string } | null | undefined,
+  focusPromise: Promise<boolean> | null,
+): void {
+  if (!focusPromise) return;
+  void focusPromise.then((focused) => {
+    if (!focused) return;
+    try {
+      if (openedLocation?.tabId && typeof targetLayout.focus === "function") {
+        targetLayout.focus(openedLocation.tabId);
+      } else {
+        targetLayout.open(panelTarget, { placement: { type: "focused" }, intent: "reveal" });
+      }
+    } catch {
+      // Ignore if target workspace layout is no longer available.
+    }
+  });
+}
+
+function navigateCrossWorkspaceWithNavigation(
+  targetWorkspaceId: string,
+  currentWorkspaceId?: string,
+  hostId?: string,
+  navigation?: OpenWorkspaceNavigation,
+): boolean {
+  if (!currentWorkspaceId || currentWorkspaceId === targetWorkspaceId) return false;
+  if (typeof navigation?.openWorkspace === "function") {
+    try {
+      navigation.openWorkspace({
+        workspaceId: targetWorkspaceId,
+        ...(hostId ? { serverId: hostId } : {}),
+      });
+      return false;
     } catch {
       // Fall through to openedInOtherWorkspace hint.
     }
@@ -300,19 +430,164 @@ export function openWorkspaceFileInMainPane(
       invokeOnErrorSafely(input.onError);
       return { ok: false };
     }
-    targetLayout.open(
-      { panelId: "paseo/file", params },
-      { placement: { type: "focused" } },
-    );
-    hideExplorersIfRequested(client, targetLayout, targetWorkspaceId, input.currentWorkspaceId, input.hideExplorer);
-    const openedInOtherWorkspace = navigateCrossWorkspaceIfNeeded(
+    const panelTarget = { panelId: "paseo/file", params } as const;
+    const composerFocus = focusCrossWorkspaceComposerBeforeOpen(
       client,
       targetWorkspaceId,
       input.currentWorkspaceId,
-      input.hostId,
       input.navigation,
       input.targetAgentId,
     );
+    const openedLocation = targetLayout.open(panelTarget, { placement: { type: "focused" } });
+    restoreOpenedPanelAfterComposerFocus(
+      targetLayout,
+      panelTarget,
+      openedLocation,
+      composerFocus.promise,
+    );
+    hideExplorersIfRequested(client, targetLayout, targetWorkspaceId, input.currentWorkspaceId, input.hideExplorer);
+    const openedInOtherWorkspace = composerFocus.attempted
+      ? false
+      : navigateCrossWorkspaceWithNavigation(
+          targetWorkspaceId,
+          input.currentWorkspaceId,
+          input.hostId,
+          input.navigation,
+        );
+    return openedInOtherWorkspace ? { ok: true, openedInOtherWorkspace: true } : { ok: true };
+  } catch {
+    invokeOnErrorSafely(input.onError);
+    return { ok: false };
+  }
+}
+
+/**
+ * Smart file opener: resolves nested sub-repository relative file paths via `boardResolveFileRpc`
+ * (with a short in-memory TTL cache) before opening Paseo's native `paseo/file` panel, falling back
+ * seamlessly to `openWorkspaceFileInMainPane` when resolution is unavailable or fails.
+ */
+export async function openSmartWorkspaceFileInMainPane(
+  client:
+    | (Pick<PluginClientContext, "workspaceLayout"> & {
+        readonly composers?: PluginClientContext["composers"];
+      })
+    | null
+    | undefined,
+  input: OpenSmartWorkspaceFileInMainPaneInput,
+): Promise<OpenWorkspacePanelResult> {
+  if (typeof input.resolveFile !== "function") {
+    return openWorkspaceFileInMainPane(client, input);
+  }
+
+  const targetWorkspaceId =
+    typeof input.targetWorkspaceId === "string" ? input.targetWorkspaceId.trim() : "";
+  const parsed = parseEvidenceFileTarget(input.path);
+  if (!targetWorkspaceId || !parsed) {
+    return openWorkspaceFileInMainPane(client, input);
+  }
+
+  const explicitOrParsedLineStart =
+    typeof input.lineStart === "number" && Number.isSafeInteger(input.lineStart) && input.lineStart >= 1
+      ? input.lineStart
+      : parsed.lineStart;
+  const cacheKey = `${targetWorkspaceId}\0${parsed.path}`;
+  const cached = readSmartFileResolveCache(input.resolveFile, cacheKey);
+  if (cached) {
+    if (cached.found && cached.workspacePath) {
+      return openWorkspaceFileInMainPane(client, {
+        ...input,
+        path: cached.workspacePath,
+        ...(explicitOrParsedLineStart !== undefined ? { lineStart: explicitOrParsedLineStart } : {}),
+      });
+    }
+    return openWorkspaceFileInMainPane(client, input);
+  }
+
+  try {
+    const resolved = await input.resolveFile({
+      workspaceId: targetWorkspaceId,
+      filePath: input.path,
+    });
+    const resolvedWorkspacePath =
+      resolved &&
+      resolved.found &&
+      typeof resolved.workspacePath === "string" &&
+      resolved.workspacePath.trim()
+        ? resolved.workspacePath.trim()
+        : null;
+    if (resolved && typeof resolved.found === "boolean") {
+      writeSmartFileResolveCache(input.resolveFile, cacheKey, {
+        expiresAt: Date.now() + SMART_FILE_RESOLVE_CACHE_TTL_MS,
+        found: Boolean(resolvedWorkspacePath),
+        workspacePath: resolvedWorkspacePath,
+      });
+    }
+    if (resolvedWorkspacePath) {
+      const resolvedLineStart =
+        explicitOrParsedLineStart ??
+        (typeof resolved.lineStart === "number" &&
+        Number.isSafeInteger(resolved.lineStart) &&
+        resolved.lineStart >= 1
+          ? resolved.lineStart
+          : undefined);
+      return openWorkspaceFileInMainPane(client, {
+        ...input,
+        path: resolvedWorkspacePath,
+        ...(resolvedLineStart !== undefined ? { lineStart: resolvedLineStart } : {}),
+      });
+    }
+  } catch {
+    // Fall back silently to native file opening when resolution fails or is unavailable.
+  }
+
+  return openWorkspaceFileInMainPane(client, input);
+}
+
+function openMainPanePanelTarget(
+  client:
+    | (Pick<PluginClientContext, "workspaceLayout"> & {
+        readonly composers?: PluginClientContext["composers"];
+      })
+    | null
+    | undefined,
+  input: OpenWorkspaceDiffInMainPaneInput,
+  panelTarget: Parameters<PluginWorkspaceLayout["open"]>[0],
+): OpenWorkspacePanelResult {
+  const targetWorkspaceId = typeof input.targetWorkspaceId === "string" ? input.targetWorkspaceId.trim() : "";
+  if (!targetWorkspaceId || !client || typeof client.workspaceLayout !== "function") {
+    invokeOnErrorSafely(input.onError);
+    return { ok: false };
+  }
+
+  try {
+    const targetLayout = client.workspaceLayout(targetWorkspaceId);
+    if (!targetLayout || typeof targetLayout.open !== "function") {
+      invokeOnErrorSafely(input.onError);
+      return { ok: false };
+    }
+    const composerFocus = focusCrossWorkspaceComposerBeforeOpen(
+      client,
+      targetWorkspaceId,
+      input.currentWorkspaceId,
+      input.navigation,
+      input.targetAgentId,
+    );
+    const openedLocation = targetLayout.open(panelTarget, { placement: { type: "focused" } });
+    restoreOpenedPanelAfterComposerFocus(
+      targetLayout,
+      panelTarget,
+      openedLocation,
+      composerFocus.promise,
+    );
+    hideExplorersIfRequested(client, targetLayout, targetWorkspaceId, input.currentWorkspaceId, input.hideExplorer);
+    const openedInOtherWorkspace = composerFocus.attempted
+      ? false
+      : navigateCrossWorkspaceWithNavigation(
+          targetWorkspaceId,
+          input.currentWorkspaceId,
+          input.hostId,
+          input.navigation,
+        );
     return openedInOtherWorkspace ? { ok: true, openedInOtherWorkspace: true } : { ok: true };
   } catch {
     invokeOnErrorSafely(input.onError);
@@ -335,36 +610,114 @@ export function openWorkspaceDiffInMainPane(
     | undefined,
   input: OpenWorkspaceDiffInMainPaneInput,
 ): OpenWorkspacePanelResult {
-  const targetWorkspaceId = typeof input.targetWorkspaceId === "string" ? input.targetWorkspaceId.trim() : "";
-  if (!targetWorkspaceId || !client || typeof client.workspaceLayout !== "function") {
-    invokeOnErrorSafely(input.onError);
-    return { ok: false };
+  return openMainPanePanelTarget(client, input, { panelId: "paseo/diff" } as const);
+}
+
+/**
+ * Opens Prism's read-only sub-repository / unborn-HEAD diff panel in the focused main pane.
+ */
+export function openSubrepoDiffInMainPane(
+  client:
+    | (Pick<PluginClientContext, "workspaceLayout"> & {
+        readonly composers?: PluginClientContext["composers"];
+      })
+    | null
+    | undefined,
+  input: OpenSubrepoDiffInMainPaneInput,
+): OpenWorkspacePanelResult {
+  const repoPath = typeof input.repoPath === "string" && input.repoPath.trim() ? input.repoPath.trim() : undefined;
+  const focusPath = typeof input.focusPath === "string" && input.focusPath.trim() ? input.focusPath.trim() : undefined;
+  const filesCsv = typeof input.filesCsv === "string" && input.filesCsv.trim() ? input.filesCsv.trim() : undefined;
+  const params: Record<string, string> = {};
+  if (repoPath) params.repoPath = repoPath;
+  if (focusPath) params.focusPath = focusPath;
+  if (filesCsv) params.filesCsv = filesCsv;
+  return openMainPanePanelTarget(client, input, {
+    panelId: SUBREPO_DIFF_PUBLIC_PANEL_ID,
+    params,
+  });
+}
+
+export function normalizeSmartDiffCandidateFiles(
+  candidateFiles?: readonly string[],
+): string[] {
+  if (!Array.isArray(candidateFiles) || candidateFiles.length === 0) return [];
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidateFiles) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    unique.push(trimmed);
+    if (unique.length >= MAX_SMART_DIFF_CANDIDATE_FILES) break;
+  }
+  return unique;
+}
+
+export function buildSubrepoDiffFilesCsv(
+  candidateFiles?: readonly string[],
+  resolvedFiles?: Readonly<Record<string, string>> | null,
+): string | undefined {
+  const normalized = normalizeSmartDiffCandidateFiles(candidateFiles);
+  if (normalized.length === 0) return undefined;
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  let totalLen = 0;
+  for (const filePath of normalized) {
+    const mapped = resolvedFiles?.[filePath]?.trim() || filePath;
+    if (!mapped || seen.has(mapped)) continue;
+    const extraLen = (parts.length > 0 ? 1 : 0) + mapped.length;
+    if (totalLen + extraLen > MAX_FILES_CSV_LENGTH) break;
+    seen.add(mapped);
+    parts.push(mapped);
+    totalLen += extraLen;
+  }
+  return parts.length > 0 ? parts.join(",") : undefined;
+}
+
+/**
+ * Smart diff router: inspects whether the workspace requires the read-only sub-repo / unborn-HEAD
+ * fallback panel and otherwise opens Paseo's native `paseo/diff` panel.
+ */
+export async function openSmartWorkspaceDiffInMainPane(
+  client:
+    | (Pick<PluginClientContext, "workspaceLayout"> & {
+        readonly composers?: PluginClientContext["composers"];
+      })
+    | null
+    | undefined,
+  input: OpenSmartWorkspaceDiffInMainPaneInput,
+): Promise<OpenWorkspacePanelResult> {
+  if (typeof input.inspectDiff !== "function") {
+    return openWorkspaceDiffInMainPane(client, input);
   }
 
-  try {
-    const targetLayout = client.workspaceLayout(targetWorkspaceId);
-    if (!targetLayout || typeof targetLayout.open !== "function") {
-      invokeOnErrorSafely(input.onError);
-      return { ok: false };
-    }
-    targetLayout.open(
-      { panelId: "paseo/diff" },
-      { placement: { type: "focused" } },
-    );
-    hideExplorersIfRequested(client, targetLayout, targetWorkspaceId, input.currentWorkspaceId, input.hideExplorer);
-    const openedInOtherWorkspace = navigateCrossWorkspaceIfNeeded(
-      client,
-      targetWorkspaceId,
-      input.currentWorkspaceId,
-      input.hostId,
-      input.navigation,
-      input.targetAgentId,
-    );
-    return openedInOtherWorkspace ? { ok: true, openedInOtherWorkspace: true } : { ok: true };
-  } catch {
-    invokeOnErrorSafely(input.onError);
-    return { ok: false };
+  const targetWorkspaceId = typeof input.targetWorkspaceId === "string" ? input.targetWorkspaceId.trim() : "";
+  if (!targetWorkspaceId) {
+    return openWorkspaceDiffInMainPane(client, input);
   }
+
+  const cleanCandidates = normalizeSmartDiffCandidateFiles(input.candidateFiles);
+  try {
+    const inspected = await input.inspectDiff({
+      workspaceId: targetWorkspaceId,
+      ...(cleanCandidates.length > 0 ? { candidateFiles: cleanCandidates } : {}),
+    });
+    if (inspected && inspected.mode === "subrepo_fallback") {
+      const filesCsv = buildSubrepoDiffFilesCsv(cleanCandidates, inspected.resolvedFiles);
+      return openSubrepoDiffInMainPane(client, {
+        ...input,
+        ...(inspected.repoPath ? { repoPath: inspected.repoPath } : {}),
+        ...(input.focusPath ? { focusPath: input.focusPath } : {}),
+        ...(filesCsv ? { filesCsv } : {}),
+      });
+    }
+  } catch {
+    // Fall back to Paseo's native diff panel when inspection fails or is unavailable.
+  }
+
+  return openWorkspaceDiffInMainPane(client, input);
 }
 
 /**
