@@ -1665,9 +1665,30 @@ export function buildWorkspaceBoardSnapshot(input: {
         : node.agent.createdAt;
 
     const cardWorkspace = node.agent.workspaceId ?? workspaceId;
-    const observedTiming = input.readOnly || cardWorkspace !== workspaceId
-      ? { statusChangedAt: persisted?.statusChangedAt ?? initialChangedAt, completedAt: fallbackCompletedAt }
-      : store.syncObservedCardStatus(matterId, workspaceId, cardStatus, initialChangedAt, fallbackCompletedAt, node.id);
+    let observedTiming: { statusChangedAt: string; completedAt: string | null };
+    if (input.readOnly || cardWorkspace !== workspaceId) {
+      const peeked = store.peekObservedCardStatus?.(matterId);
+      if (peeked && peeked.lastCardStatus === cardStatus) {
+        observedTiming = {
+          statusChangedAt: persisted?.statusChangedAt ?? peeked.statusChangedAt,
+          completedAt: cardStatus === "done" ? (peeked.completedAt ?? fallbackCompletedAt) : null,
+        };
+      } else {
+        observedTiming = {
+          statusChangedAt: persisted?.statusChangedAt ?? initialChangedAt,
+          completedAt: fallbackCompletedAt,
+        };
+      }
+    } else {
+      observedTiming = store.syncObservedCardStatus(
+        matterId,
+        workspaceId,
+        cardStatus,
+        initialChangedAt,
+        fallbackCompletedAt,
+        node.id,
+      );
+    }
     const statusChangedAt = observedTiming.statusChangedAt;
     const completedAt = cardArchived
       ? nonEmptyString(persisted?.completedAt) ??

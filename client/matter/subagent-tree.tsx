@@ -1,12 +1,17 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PluginAgentSnapshot } from "@getpaseo/plugin";
 import {
-  useAgent, useAgents, usePaseo, useTranslation,
+  useAgent, useAgents, usePaseo, useRpc, useTranslation,
   type AgentRef, type PluginChatFooterItemProps, type PluginClientContext,
 } from "@getpaseo/plugin/client";
 import { ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { StyleSheet, Text, View } from "react-native";
-import type { MatterAttentionItem, MatterCard, MatterSubagentItem } from "../../shared/matter-contracts";
+import {
+  boardRespondPermissionRpc,
+  type MatterAttentionItem,
+  type MatterCard,
+  type MatterSubagentItem,
+} from "../../shared/matter-contracts";
 import { isReviewAgent, sideChatSource } from "../companion/model";
 import { useCompanionPreferences } from "../settings";
 import { useSharedWorkspaceBoard } from "./board-store";
@@ -25,6 +30,11 @@ import { translateMatterGeneratedMessage } from "./generated-message";
 import { matterMessages } from "./messages";
 import { createRunStartTracker, formatMatterActivitySummary } from "./model";
 import { openMatterAgentFromClient, openMatterAgentInMainPane } from "./open-agent";
+import {
+  respondPermissionViaBoardRpc,
+  type BoardRespondPermissionInput,
+  type BoardRespondPermissionOutput,
+} from "./permission-rpc";
 import { useSharedSecondClock } from "./shared-clock";
 
 function openSubagentInMainPane(
@@ -52,6 +62,18 @@ function openSubagentInMainPane(
 
 const usePanelSecondClock: (active: boolean) => number =
   typeof useSharedSecondClock === "function" ? useSharedSecondClock : () => Date.now();
+
+function useOptionalTreeRpc<TInput, TOutput>(
+  contract: Parameters<typeof useRpc>[0] | undefined,
+): ((input: TInput) => Promise<TOutput>) | null {
+  if (typeof useRpc !== "function" || !contract) return null;
+  try {
+    const invoker = useRpc(contract as never);
+    return typeof invoker === "function" ? (invoker as (input: TInput) => Promise<TOutput>) : null;
+  } catch {
+    return null;
+  }
+}
 
 function helper(agent: PluginAgentSnapshot) {
   return agent.background || ("internal" in agent && agent.internal === true) || !!sideChatSource(agent) || isReviewAgent(agent);
@@ -219,7 +241,7 @@ export function createMatterSubagentTreeFooter(client: PluginClientContext) {
   return function MatterSubagentTreeFooter(props: PluginChatFooterItemProps) {
     const preferences = useCompanionPreferences();
     const self = useAgent(props.agentId, a => ({ ref: a.ref, hostId: a.hostId, workspaceId: a.workspaceId, title: a.title, helper: helper(a) }));
-    if (!preferences.enableMatterBoard || !preferences.enableSubagentTree || !self || self.hostId !== props.host.id || self.ref.hostId !== props.host.id || self.helper) return null;
+    if (!preferences.enableMatterBoard || !self || self.hostId !== props.host.id || self.ref.hostId !== props.host.id || self.helper) return null;
     return <Session key={JSON.stringify([props.host.id, self.workspaceId, props.agentId])} {...props} client={client}
       selfRef={self.ref} workspaceId={self.workspaceId} selfTitle={self.title} />;
   };
@@ -264,6 +286,10 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
   const { locale, t } = useTranslation(matterMessages);
   const paseo = usePaseo();
   const toast = typeof useToast === "function" ? useToast() : undefined;
+  const respondPermissionRpc = useOptionalTreeRpc<
+    BoardRespondPermissionInput,
+    BoardRespondPermissionOutput
+  >(boardRespondPermissionRpc);
   const mountedRef = useMountedRef();
   const colors = panelColors(theme);
   const [confirm, setConfirm] = useState<StopConfirmation>();
@@ -349,7 +375,8 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
     open: () => void,
     behavior: "allow" | "deny" = "allow",
   ) {
-    if (workspaceFor(id) !== workspaceId) { open(); return; }
+    const targetWorkspaceId = workspaceFor(id);
+    if (targetWorkspaceId !== workspaceId) { open(); return; }
     const key = requestKey(id, binding.requestId);
     if (!mountedRef.current || submitted.current.has(key) || !stillShown()) return;
     submitted.current.set(key, "sending");
@@ -364,10 +391,52 @@ function Panel({ client, workspaceId, agentId, selfTitle, theme, layout, tasks, 
         open();
         return;
       }
-      await agent.respondToPermission({ requestId: binding.requestId, response: { behavior } });
-      const after = (await agent.refresh())?.agent;
-      if (after?.id !== id || after.workspaceId !== workspaceId ||
-          after.pendingPermissions.some(r => r.id === binding.requestId)) throw new Error("approval unconfirmed");
+      const matched = before.pendingPermissions.find((req) => req.id === binding.requestId);
+      const expectedLabel =
+        (typeof matched?.title === "string" && matched.title.trim()) ||
+        (typeof matched?.name === "string" && matched.name.trim()) ||
+        undefined;
+      const expectedDescription =
+        typeof matched?.description === "string" && matched.description.trim()
+          ? matched.description.trim()
+          : undefined;
+      const fallbackDirect = async (): Promise<boolean> => {
+        await agent.respondToPermission({ requestId: binding.requestId, response: { behavior } });
+        const after = (await agent.refresh())?.agent;
+        return Boolean(
+          after?.id === id &&
+            after.workspaceId === workspaceId &&
+            !after.pendingPermissions.some((request) => request.id === binding.requestId),
+        );
+      };
+      const outcome =
+        typeof respondPermissionViaBoardRpc === "function"
+          ? await respondPermissionViaBoardRpc({
+              rpc: respondPermissionRpc,
+              input: {
+                workspaceId: targetWorkspaceId,
+                agentId: id,
+                requestId: binding.requestId,
+                behavior,
+                ...(expectedLabel ? { expectedLabel } : {}),
+                ...(expectedDescription ? { expectedDescription } : {}),
+              },
+              fallbackDirect,
+            })
+          : (await fallbackDirect())
+            ? { ok: true as const, usedFallback: true }
+            : { ok: false as const, issue: "actionFailed" as const, error: null, usedFallback: true };
+      if (!outcome.ok) {
+        if (mountedRef.current) {
+          if (outcome.issue === "stale") {
+            toast?.show?.(t("boardStale"), { variant: "info" });
+          } else {
+            toast?.error?.(t(behavior === "allow" ? "panelApprovalFailed" : "panelDenyFailed"));
+            open();
+          }
+        }
+        return;
+      }
       if (mountedRef.current) {
         toast?.show?.(
           behavior === "allow" ? "✓ " + t("panelAllowTool") : t("panelDenySuccess"),

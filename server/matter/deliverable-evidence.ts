@@ -3,12 +3,19 @@ import type { DeliverableEvidence, VerificationStatus } from "../../shared/matte
 export interface TimelineEntryLike {
   readonly turnId?: string | null;
   readonly item?: unknown;
+  readonly timestamp?: string | number | null;
+  readonly createdAt?: string | number | null;
+  readonly updatedAt?: string | number | null;
+  readonly seqStart?: number;
+  readonly seqEnd?: number;
 }
 
 export interface ExtractDeliverableEvidenceInput {
   readonly summaryText?: string | null;
   readonly timelineEntries?: readonly TimelineEntryLike[];
   readonly turnId?: string | null;
+  readonly multiTurn?: boolean;
+  readonly sinceMs?: number;
 }
 
 const MAX_CHANGED_FILES = 20;
@@ -316,16 +323,105 @@ function outputIndicatesFailure(output: string): boolean {
 function selectRelevantEntries(
   entries: readonly TimelineEntryLike[] | undefined,
   turnId?: string | null,
+  multiTurn = false,
+  sinceMs?: number,
 ): readonly TimelineEntryLike[] {
   if (!entries || entries.length === 0) return [];
   const trimmedTurnId = asNonEmptyString(turnId);
+  if (!multiTurn) {
+    if (trimmedTurnId) {
+      const hasAnyTurnId = entries.some((entry) => Boolean(asNonEmptyString(entry.turnId)));
+      if (hasAnyTurnId) {
+        return entries.filter((entry) => entry.turnId === trimmedTurnId);
+      }
+    }
+    return entries;
+  }
+
+  let lastTargetTurnIdx = -1;
   if (trimmedTurnId) {
-    const hasAnyTurnId = entries.some((entry) => Boolean(asNonEmptyString(entry.turnId)));
-    if (hasAnyTurnId) {
-      return entries.filter((entry) => entry.turnId === trimmedTurnId);
+    for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
+      if (asNonEmptyString(entries[idx]?.turnId) === trimmedTurnId) {
+        lastTargetTurnIdx = idx;
+        break;
+      }
     }
   }
-  return entries;
+
+  const boundedEntries =
+    lastTargetTurnIdx >= 0
+      ? entries.filter((entry, idx) => {
+          if (idx <= lastTargetTurnIdx) return true;
+          const entryTurnId = asNonEmptyString(entry?.turnId);
+          return !entryTurnId || entryTurnId === trimmedTurnId;
+        })
+      : entries;
+
+  if (typeof sinceMs !== "number" || !Number.isFinite(sinceMs) || sinceMs <= 0) {
+    return boundedEntries;
+  }
+
+  const turnMaxTimestamp = new Map<string, number>();
+  for (const entry of boundedEntries) {
+    const entryTurnId = asNonEmptyString(entry?.turnId);
+    const ts = readEntryTimestampMs(entry);
+    if (entryTurnId && ts !== null) {
+      const prev = turnMaxTimestamp.get(entryTurnId);
+      if (prev === undefined || ts > prev) {
+        turnMaxTimestamp.set(entryTurnId, ts);
+      }
+    }
+  }
+
+  return boundedEntries.filter((entry) => {
+    const entryTurnId = asNonEmptyString(entry?.turnId);
+    if (trimmedTurnId && entryTurnId === trimmedTurnId) {
+      return true;
+    }
+    if (entryTurnId) {
+      const maxTurnTs = turnMaxTimestamp.get(entryTurnId);
+      if (maxTurnTs !== undefined) {
+        return maxTurnTs >= sinceMs;
+      }
+      return true;
+    }
+    const entryTs = readEntryTimestampMs(entry);
+    if (entryTs !== null) {
+      return entryTs >= sinceMs;
+    }
+    return true;
+  });
+}
+
+function parseTimestampMs(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
+function readEntryTimestampMs(entry: TimelineEntryLike | null | undefined): number | null {
+  if (!entry) return null;
+  const direct =
+    parseTimestampMs(entry.timestamp) ??
+    parseTimestampMs(entry.updatedAt) ??
+    parseTimestampMs(entry.createdAt);
+  if (direct !== null) return direct;
+  const item = entry.item;
+  if (!isRecord(item)) return null;
+  return (
+    parseTimestampMs(item.timestamp) ??
+    parseTimestampMs(item.completedAt) ??
+    parseTimestampMs(item.updatedAt) ??
+    parseTimestampMs(item.startedAt) ??
+    parseTimestampMs(item.createdAt)
+  );
 }
 
 function readToolInput(item: Record<string, unknown>): Record<string, unknown> | null {
@@ -427,7 +523,12 @@ export function extractDeliverableEvidence(
   let latestTestMetrics: ParsedTestMetrics | null = null;
   let assistantFallbackText = "";
 
-  const entries = selectRelevantEntries(input.timelineEntries, input.turnId);
+  const entries = selectRelevantEntries(
+    input.timelineEntries,
+    input.turnId,
+    input.multiTurn === true,
+    input.sinceMs,
+  );
 
   for (const entry of entries) {
     const item = entry?.item;
@@ -549,7 +650,11 @@ export function extractDeliverableEvidence(
         categoryStatus.set("test", "failed");
       } else {
         const lastSegment = segments[segments.length - 1];
-        categoryStatus.set(classifyCommandCategory(lastSegment), "failed");
+        const failedCategory = classifyCommandCategory(lastSegment);
+        categoryStatus.set(failedCategory, "failed");
+        if (failedCategory === "test" && !parsedMetrics && latestTestMetrics && !latestTestMetrics.failed) {
+          latestTestMetrics = null;
+        }
       }
     }
   }
@@ -571,8 +676,10 @@ export function extractDeliverableEvidence(
       }
     }
 
+    const hasStructuredVerification =
+      categoryStatus.size > 0 || Boolean(latestTestMetrics && !latestTestMetrics.failed);
     const textMetrics = parseTestMetricsFromText(effectiveSummaryText);
-    if (textMetrics && (!latestTestMetrics || (textMetrics.failed && !latestTestMetrics.failed))) {
+    if (textMetrics && !hasStructuredVerification && !latestTestMetrics) {
       latestTestMetrics = textMetrics;
     }
 
@@ -635,6 +742,82 @@ export function extractDeliverableEvidence(
         priority.find((category) => passedCategories.includes(category)) ?? passedCategories[0];
       testSummary = defaultSummaryForCategory(primary, false);
     }
+  }
+
+  return {
+    changedFiles,
+    commands,
+    testSummary,
+    verificationStatus,
+  };
+}
+
+export function mergeDeliverableEvidence(
+  evidences: readonly DeliverableEvidence[],
+): DeliverableEvidence {
+  if (evidences.length === 0) {
+    return {
+      changedFiles: [],
+      commands: [],
+      testSummary: null,
+      verificationStatus: "unverified",
+    };
+  }
+
+  const changedFiles: string[] = [];
+  const changedFilesSeen = new Set<string>();
+  const commands: string[] = [];
+  const commandsSeen = new Set<string>();
+
+  let hasFailed = false;
+  let hasPassed = false;
+  const failedSummaries: string[] = [];
+  const passedSummaries: string[] = [];
+  const otherSummaries: string[] = [];
+
+  const pushUniqueSummary = (target: string[], raw: string | null | undefined) => {
+    const summary = asNonEmptyString(raw);
+    if (summary && !target.includes(summary)) {
+      target.push(summary);
+    }
+  };
+
+  for (const item of evidences) {
+    if (!item) continue;
+    for (const file of item.changedFiles ?? []) {
+      addUniqueCapped(changedFiles, changedFilesSeen, asNonEmptyString(file), MAX_CHANGED_FILES);
+    }
+    for (const cmd of item.commands ?? []) {
+      addUniqueCapped(commands, commandsSeen, asNonEmptyString(cmd), MAX_COMMANDS);
+    }
+    if (item.verificationStatus === "failed") {
+      hasFailed = true;
+      pushUniqueSummary(failedSummaries, item.testSummary);
+    } else if (item.verificationStatus === "passed") {
+      hasPassed = true;
+      pushUniqueSummary(passedSummaries, item.testSummary);
+    } else {
+      pushUniqueSummary(otherSummaries, item.testSummary);
+    }
+  }
+
+  const verificationStatus: VerificationStatus = hasFailed
+    ? "failed"
+    : hasPassed
+      ? "passed"
+      : "unverified";
+
+  let testSummary: string | null = null;
+  if (verificationStatus === "failed") {
+    testSummary =
+      failedSummaries.length > 0
+        ? failedSummaries.slice(0, 2).join(" · ")
+        : "verification failed";
+  } else if (verificationStatus === "passed") {
+    testSummary =
+      passedSummaries.length > 0 ? passedSummaries.slice(0, 2).join(" · ") : null;
+  } else {
+    testSummary = otherSummaries[0] ?? null;
   }
 
   return {

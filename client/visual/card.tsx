@@ -5,6 +5,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { visualMessages } from "./messages";
 import { buildThemeVars, wrapThemedVisualHtml } from "./theme-doc";
 import { companionIcons } from "../icons";
+import { MONOSPACE_FONT_FAMILY } from "../monospace-font";
 import { isDarkTheme } from "../status/comet-border";
 import { CompactButton, captionStyle, headingStyle } from "../ui-kit";
 import { copyWebText, downloadWebHtmlFile } from "../host-compat/env";
@@ -669,7 +670,7 @@ const styles = StyleSheet.create({
   },
   sourceCodeContent: { padding: 10 },
   sourceCodeText: {
-    fontFamily: "monospace",
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 11.5,
     lineHeight: 17,
   },

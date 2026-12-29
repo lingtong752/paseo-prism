@@ -1,5 +1,34 @@
 # Changelog
 
+## v1.3.0 (2026-12-29)
+
+### Highlights · 核心升级
+
+- **Deliverable Evidence Loop, Native File/Diff Jumps & Inline Acceptance · 交付证据闭环、原生文件/Diff 验收台与内联验收**：
+  - Added bounded multi-round server-side deliverable evidence collection with timeline read timeout protection and retry limits.
+  - Completion cards now stream real-time deliverable evidence, jump directly to Paseo's native `paseo/file` and `paseo/diff` panels (with clear fallback guidance when cross-workspace targets are unavailable), and support inline **Accept** / **Return for evidence** (**确认验收 / 退回补证**) backed by `resolutionToken` concurrency validation while strictly preserving the pure peer-Worker aggregate card safety boundary.
+- **Global Inbox Performance, Review Items, Single-Write-Source Approvals & Smart Notifications · 全局行动收件箱性能止血、待验收补齐与智能通知**：
+  - Filtered high-frequency `live-activity` noise with debounced coalescing, narrowed scans to active/unarchived workspaces, and fixed disconnect keep-alive and periodic reconciliation when only the Global Action Inbox is open.
+  - Added `review` items to the Global Action Inbox with strict priority `approval > error > decision > review` (**审批 > 异常 > 待决策 > 待验收**), surfacing deliverable summaries/evidence with one-click **Accept** (**确认验收**) and direct navigation.
+  - Unified approvals across the Task Board, live subagent tree, and Status Sidebar onto a single server-side write-source RPC (`boardRespondPermissionRpc`).
+  - Expanded native notifications to 4 deduplicated, throttled categories (**approval / error / decision / review** · **审批 / 异常 / 决策 / 待验收**) while enforcing the L1 noise firewall.
+- **Stability Hardening & Web/Native Fixes · 稳定性护城河与 Web/Native 双端体验修复**：
+  - Hardened `MatterBoardStore` with 600 ms write-flush debouncing, 60 s `pruneData` throttling, elimination of unnecessary baseline disk writes for ordinary sessions, and corrected archived soft-cap accounting.
+  - Web fixes: short-circuited streaming DOM mutation observation, added CSS Color 4 color parsing and word-boundary dark-theme detection to avoid false positives, ensured zero-FOUC multi-consumer dense chat typography leasing, and prevented right-edge overflow of the text-selection overlay on `<314px` narrow viewports.
+  - Native fixes: complete renderer teardown when the dense main-chat typography main toggle is disabled, uniform Markdown table column widths to prevent misalignment, copy-timer cleanup to prevent leaks, and safe cross-platform monospace font mapping.
+- **Settings & Prompt/Tool Slimming · 设置页与提示词大瘦身**：
+  - Converged the Settings first screen to **7 core controls** + **1 default-collapsed "Advanced orchestration (concurrency & role models)" drawer** (lazy-loading host providers/models only on first expand), folded the live subagent tree into `enableMatterBoard`, kept `enableSelectionBar` independent (desktop selection toolbar and mobile quick quote continue quoting and annotating into the main conversation when side chats are disabled, hiding only **Ask in side chat**), and moved sidebar density presets (**Compact / Standard / Full** + **Custom** badge + **Reset to default**) to the top of the Status Sidebar header's **Display settings** modal with 13 low-frequency card fields tucked into a default-collapsed **Custom card fields** drawer.
+  - Converged plugin settings storage from 4 stores to **3** (`preferences` device preferences including dense main-chat typography, `sidebar_display` sidebar display, and host `matter-orchestration` with `enableVisualReplies` as single source of truth), with seamless zero-error migration from v1.2 legacy configs.
+  - Converged server-side agent tools from 5 to **3** (`render_visual` retaining all 11 `--paseo-*` theme variables with single-source deduplication, `matter_update` adding `clearAttention: true` and retained on L0 for 2-layer direct-dispatch closeout, and `matter_spawn_agent` directly reporting live `maxL1Concurrency` / `maxL2Concurrency` caps on concurrency rejections), reduced L0/L1 system prompts and tool descriptions by over 45%, stopped mounting `render_visual` on L2 workers, consolidated 4 duplicate server lifecycle hooks, retired the redundant legacy side-chat command alias, and cleaned up dead `review-result` paths (keeping `/side` and `/visual-demo` intact).
+
+### Install / Upgrade · 安装与升级
+
+```bash
+paseo plugin install git:lingtong752/paseo-prism --ref v1.3.0
+```
+
+---
+
 ## v1.2.0 (2026-12-28)
 
 ### Highlights · 核心升级

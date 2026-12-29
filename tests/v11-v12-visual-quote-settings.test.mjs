@@ -17,15 +17,24 @@ import { measureVisualPayloadBytes } from "../server/visual-queue.ts";
 import { maxVisualPayloadBytes, publishVisualRpc, visualReplySchema } from "../shared/contracts.ts";
 import * as matterContracts from "../shared/matter-contracts.ts";
 import * as matterSettings from "../shared/matter-settings.ts";
+import * as preferencesSettingsMod from "../shared/preferences-settings.ts";
 import * as sidebarDisplay from "../shared/sidebar-display-settings.ts";
 import * as chatTypographySettings from "../shared/chat-typography-settings.ts";
 
 const isolation = registerHooks({
   resolve(specifier, context, next) {
     if (specifier === "./server/matter/register.ts") {
+      const stub = `export const registerMatterBoardServer = (server, _s, _c, opts = {}) => {
+        const cleanups = [];
+        if (opts.onTurnBefore) cleanups.push(server.addHook("agent.turn.before", opts.onTurnBefore));
+        if (opts.onTurnAfter) cleanups.push(server.addHook("agent.turn.after", opts.onTurnAfter));
+        if (opts.onCloseAfter) cleanups.push(server.addHook("agent.close.after", opts.onCloseAfter));
+        if (opts.onArchiveAfter) cleanups.push(server.addHook("agent.archive.after", opts.onArchiveAfter));
+        return () => { for (const fn of cleanups) fn?.(); };
+      };`;
       return {
         shortCircuit: true,
-        url: "data:text/javascript,export const registerMatterBoardServer = () => () => {}",
+        url: `data:text/javascript,${encodeURIComponent(stub)}`,
       };
     }
     return next(specifier, context);
@@ -330,6 +339,7 @@ test("visual-repair: buildVisualRepairPrompt 与 handleRepairVisual 支持原卡
   const { buildVisualRepairPrompt, VisualReplyCard } = loadTsx("client/visual/card.tsx", {
     react: renderer.react,
     "react/jsx-runtime": { jsx: renderer.jsx, jsxs: renderer.jsx, Fragment: renderer.Fragment },
+    "../monospace-font": { MONOSPACE_FONT_FAMILY: "monospace" },
     "react-native": {
       Pressable: "Pressable",
       StyleSheet: { create: (v) => v, hairlineWidth: 1 },
@@ -449,6 +459,7 @@ test("quick-quote: shouldShowQuickQuotePill 在宽屏 Web 隐藏、窄屏 compac
   const { shouldShowQuickQuotePill } = loadTsx("client/companion/quick-quote.tsx", {
     react: renderer.react,
     "react/jsx-runtime": { jsx: renderer.jsx, jsxs: renderer.jsx, Fragment: renderer.Fragment },
+    "../monospace-font": { MONOSPACE_FONT_FAMILY: "monospace" },
     "react-native": {
       ActivityIndicator: "ActivityIndicator",
       Pressable: "Pressable",
@@ -487,7 +498,11 @@ test("quick-quote: shouldShowQuickQuotePill 在宽屏 Web 隐藏、窄屏 compac
   assert.equal(shouldShowQuickQuotePill({ ...base, platform: "android", compact: true }), true);
   assert.equal(shouldShowQuickQuotePill({ ...base, platform: "ios", compact: false }), true);
   assert.equal(shouldShowQuickQuotePill({ ...base, platform: "web", compact: true, enableSelectionBar: false }), false);
-  assert.equal(shouldShowQuickQuotePill({ ...base, platform: "web", compact: true, enableCompanion: false }), false);
+  assert.equal(
+    shouldShowQuickQuotePill({ ...base, platform: "web", compact: true, enableCompanion: false }),
+    true,
+    "enableSelectionBar 已解耦 enableCompanion，关闭旁聊仍应展示快捷引用胶囊",
+  );
   assert.equal(shouldShowQuickQuotePill({ ...base, platform: "web", compact: true, isReviewer: true }), false);
   assert.equal(shouldShowQuickQuotePill({ ...base, platform: "web", compact: true, hasAgentMeta: false }), false);
 });
@@ -496,23 +511,28 @@ test("quick-quote: shouldShowQuickQuotePill 在宽屏 Web 隐藏、窄屏 compac
 // 3. 设置页「常用 + 高级折叠」认知收敛
 // ============================================================================
 
-test("settings: 侧栏显示高级选项默认折叠、展示已自定义摘要、支持展开编辑与一键恢复默认", async () => {
+test("settings: 侧栏 3 档预设、保留筛选态、老 v1/v2 配置平滑兼容与双语 /dispatch 降税校验", async () => {
   const renderer = createMiniRenderer();
-  const saves = [];
   const toastErrors = [];
-  let displayState = {
+  const prefState = {
     status: "ready",
-    values: { ...sidebarDisplay.defaultSidebarDisplayPrefs },
+    values: { ...preferencesSettingsMod.defaultPreferences },
     revision: "rev-1",
     saving: false,
     saveError: null,
     error: null,
     reload: async () => {},
-    save: async (values, revision) => {
-      saves.push({ values, revision });
-      displayState = { ...displayState, values, revision: `rev-${saves.length + 1}` };
-      return true;
-    },
+    save: async () => true,
+  };
+  const orchState = {
+    status: "ready",
+    values: { ...matterSettings.DEFAULT_MATTER_ORCHESTRATION_SETTINGS },
+    revision: "o1",
+    saving: false,
+    saveError: null,
+    error: null,
+    reload: async () => {},
+    save: async () => true,
   };
 
   const settingsMod = loadTsx("client/settings.tsx", {
@@ -521,19 +541,18 @@ test("settings: 侧栏显示高级选项默认折叠、展示已自定义摘要�
     react: renderer.react,
     "react/jsx-runtime": { jsx: renderer.jsx, jsxs: renderer.jsx, Fragment: renderer.Fragment },
     "react-native": {
-      Pressable: "Pressable",
       StyleSheet: { create: (v) => v, hairlineWidth: 1 },
       Text: "Text",
       View: "View",
     },
     "@getpaseo/plugin/client": {
-      useSettings: (def) => (def?.id === "sidebar_display" ? displayState : { status: "ready", values: {}, revision: "p1", save: async () => true, reload: async () => {} }),
+      useSettings: (def) =>
+        def?.id === "matter-orchestration" ? orchState : prefState,
       useTranslation: () => ({
         t: (key, vars) => (vars ? `${key}:${JSON.stringify(vars)}` : key),
       }),
     },
     "@getpaseo/plugin/client/ui": {
-      Icon: "Icon",
       ScrollView: "ScrollView",
       SettingsCard: "SettingsCard",
       SettingsSection: "SettingsSection",
@@ -542,110 +561,87 @@ test("settings: 侧栏显示高级选项默认折叠、展示已自定义摘要�
     },
     "../shared/matter-settings": matterSettings,
     "../shared/chat-typography-settings": chatTypographySettings,
+    "../shared/preferences-settings": preferencesSettingsMod,
+    "../shared/sidebar-display-settings": sidebarDisplay,
     "./chat-typography-bridge": { useSyncChatTypography: () => {} },
-    "./icons": { companionIcons: { chevronUp: {}, chevronDown: {} } },
     "./matter/settings-section": { MatterOrchestrationSettingsSection: "MatterOrchestrationSettingsSection" },
     "./messages": { prismMessages },
-    "./status/display-prefs": sidebarDisplay,
-    "./status/messages": { statusMessages },
     "./ui-kit": { CompactButton: "CompactButton", captionStyle: () => ({}), headingStyle: () => ({}) },
   });
 
-  const { SidebarDisplayAdvancedSection, summarizeSidebarDisplayCustomizations } = settingsMod;
+  // Sidebar display preset UI moved out of settings.tsx into sidebar-view.tsx top-bar modal
+  assert.equal("SidebarDisplayPresetSection" in settingsMod, false);
+  assert.equal("SidebarDisplayAdvancedSection" in settingsMod, false);
 
-  // Pure summary calculation ignores runtime filters and counts only display detail overrides
-  assert.deepEqual(
-    summarizeSidebarDisplayCustomizations({
+  // Pure preset detection & application keep hostFilter/projFilter untouched
+  assert.equal(
+    sidebarDisplay.detectSidebarDisplayPreset({
       ...sidebarDisplay.defaultSidebarDisplayPrefs,
       hostFilter: "remote-1",
       projFilter: "proj-a",
     }),
-    { customizedCount: 0, customizedKeys: [] },
+    "standard",
   );
-  assert.deepEqual(
-    summarizeSidebarDisplayCustomizations({
+  const compactPrefs = sidebarDisplay.applySidebarDisplayPreset(
+    { ...sidebarDisplay.defaultSidebarDisplayPrefs, hostFilter: "remote-1", projFilter: "proj-a" },
+    "compact",
+  );
+  assert.equal(sidebarDisplay.detectSidebarDisplayPreset(compactPrefs), "compact");
+  assert.equal(compactPrefs.hostFilter, "remote-1");
+  assert.equal(compactPrefs.projFilter, "proj-a");
+  assert.equal(compactPrefs.runningEffect, "subtle");
+  assert.equal(compactPrefs.waiting, true);
+  assert.equal(compactPrefs.branch, false);
+
+  const fullPrefs = sidebarDisplay.applySidebarDisplayPreset(compactPrefs, "full");
+  assert.equal(sidebarDisplay.detectSidebarDisplayPreset(fullPrefs), "full");
+  assert.equal(fullPrefs.showBackgroundWorkspaces, true);
+  assert.equal(fullPrefs.diffStat, true);
+  assert.equal(fullPrefs.hostFilter, "remote-1");
+
+  assert.equal(
+    sidebarDisplay.detectSidebarDisplayPreset({
       ...sidebarDisplay.defaultSidebarDisplayPrefs,
       groupMode: "status",
       diffStat: true,
     }),
-    { customizedCount: 2, customizedKeys: ["groupMode", "diffStat"] },
+    "custom",
   );
 
-  const renderNow = () =>
-    renderer.render(
-      renderer.jsx(SidebarDisplayAdvancedSection, { theme: mockTheme, compact: false }),
-    );
+  // Legacy v1/v2 sidebar_display JSON migrates smoothly without throwing
+  const legacyMigrated = sidebarDisplay.sidebarDisplaySettings.migrate(
+    {
+      groupMode: "host",
+      sortMode: "invalid-sort",
+      runningEffect: "breathe",
+      branch: true,
+      unknownLegacyFlag: "keep-calm",
+    },
+    1,
+  );
+  assert.equal(legacyMigrated.groupMode, "host");
+  assert.equal(legacyMigrated.sortMode, "created");
+  assert.equal(legacyMigrated.runningEffect, "breathe");
+  assert.equal(legacyMigrated.branch, true);
+  assert.equal("unknownLegacyFlag" in legacyMigrated, false);
+  assert.equal(sidebarDisplay.detectSidebarDisplayPreset(legacyMigrated), "custom");
+
+  // Bilingual message hygiene & /dispatch token reduction (>=45%)
+  const enMsg = prismMessages.resources.en;
+  const zhMsg = prismMessages.resources["zh-CN"];
+  assert.deepEqual(Object.keys(enMsg).sort(), Object.keys(zhMsg).sort());
+  assert.equal("btwDescription" in enMsg, false);
+  assert.equal("btwDescription" in zhMsg, false);
+  assert.equal(enMsg.sideSettingHint.includes("/btw"), false);
+  assert.equal(zhMsg.sideSettingHint.includes("/btw"), false);
+  assert.match(zhMsg.sideSettingHint, /手动清理/);
+  assert.equal(enMsg.dispatchDelegate.includes("{{agentId}}"), false);
+  assert.equal(zhMsg.dispatchDelegate.includes("{{agentId}}"), false);
+  assert.ok(enMsg.dispatchDelegate.length <= 1218, `en dispatchDelegate length=${enMsg.dispatchDelegate.length}`);
+  assert.ok(zhMsg.dispatchDelegate.length <= 577, `zh dispatchDelegate length=${zhMsg.dispatchDelegate.length}`);
 
   try {
-    // 1. Default collapsed with default summary
-    let tree = renderNow();
-    let nodes = collectNodes(tree);
-    assert.equal(
-      nodes.some((n) => n.props?.testID === "settings-sidebar-advanced-body"),
-      false,
-      "侧栏显示高级选项默认必须处于折叠态",
-    );
-    const summaryNode = nodes.find((n) => n.props?.testID === "settings-sidebar-advanced-summary");
-    assert.equal(textOf(summaryNode), "sidebarAdvancedSummaryDefault");
-
-    // 2. Click toggle to expand
-    const toggleBtn = nodes.find((n) => n.props?.testID === "settings-sidebar-advanced-toggle");
-    assert.equal(toggleBtn.props.accessibilityState.expanded, false);
-    toggleBtn.props.onPress();
-    tree = renderNow();
-    nodes = collectNodes(tree);
-    assert.ok(nodes.find((n) => n.props?.testID === "settings-sidebar-advanced-body"));
-    assert.equal(nodes.filter((n) => n.type === "SettingsSwitch").length, 13);
-
-    // 3. Customize groupMode -> "status" and branch -> true
-    nodes.find((n) => n.props?.testID === "settings-sidebar-group-status").props.onPress();
-    tree = renderNow();
-    await flushMicrotasks();
-    tree = renderNow();
-    assert.equal(saves.length, 1);
-    assert.equal(saves[0].values.groupMode, "status");
-
-    nodes = collectNodes(tree);
-    const branchSwitch = nodes.find((n) => n.type === "SettingsSwitch" && n.props.label === "sidebar.branch");
-    branchSwitch.props.onValueChange(true);
-    tree = renderNow();
-    await flushMicrotasks();
-    tree = renderNow();
-    assert.equal(saves.length, 2);
-    assert.equal(saves[1].values.branch, true);
-
-    nodes = collectNodes(tree);
-    assert.equal(
-      textOf(nodes.find((n) => n.props?.testID === "settings-sidebar-advanced-summary")),
-      'sidebarAdvancedSummaryCustom:{"count":2}',
-    );
-
-    // 4. Reset to defaults restores customizedCount to 0
-    const resetBtn = nodes.find((n) => n.props?.testID === "settings-sidebar-advanced-reset");
-    assert.ok(resetBtn);
-    resetBtn.props.onPress();
-    tree = renderNow();
-    await flushMicrotasks();
-    tree = renderNow();
-    assert.equal(saves.length, 3);
-    assert.equal(saves[2].values.groupMode, "project");
-    assert.equal(saves[2].values.branch, false);
-    assert.equal(
-      textOf(collectNodes(tree).find((n) => n.props?.testID === "settings-sidebar-advanced-summary")),
-      "sidebarAdvancedSummaryDefault",
-    );
-
-    // 5. Collapse again
-    collectNodes(tree).find((n) => n.props?.testID === "settings-sidebar-advanced-toggle").props.onPress();
-    tree = renderNow();
-    assert.equal(
-      collectNodes(tree).some((n) => n.props?.testID === "settings-sidebar-advanced-body"),
-      false,
-    );
-    assert.deepEqual(toastErrors, []);
-
-    // 6. Full CompanionSettingsScreen renders Core features + collapsed SidebarDisplayAdvancedSection + Orchestration
-    renderer.unmount();
+    // Full CompanionSettingsScreen renders Core modules (4 switches) + ChatTypography + Orchestration (no sidebar preset block)
     const screenTree = renderer.render(
       renderer.jsx(settingsMod.CompanionSettingsScreen, {
         theme: mockTheme,
@@ -654,15 +650,17 @@ test("settings: 侧栏显示高级选项默认折叠、展示已自定义摘要�
     );
     const screenNodes = collectNodes(screenTree);
     assert.ok(screenNodes.some((n) => n.type === "SettingsSection" && n.props?.title === "modules"));
-    assert.ok(screenNodes.some((n) => n.props?.testID === "settings-sidebar-advanced-toggle"));
-    assert.equal(screenNodes.some((n) => n.props?.testID === "settings-sidebar-advanced-body"), false);
+    assert.equal(screenNodes.filter((n) => n.type === "SettingsSwitch").length, 5);
+    assert.equal(screenNodes.some((n) => n.props?.testID === "settings-sidebar-preset-standard"), false);
+    assert.equal(screenNodes.some((n) => n.props?.testID === "settings-sidebar-advanced-toggle"), false);
     assert.ok(screenNodes.some((n) => n.type === "MatterOrchestrationSettingsSection"));
+    assert.deepEqual(toastErrors, []);
   } finally {
     renderer.unmount();
   }
 });
 
-test("settings-section: 并发上限与高级模型配置提供清晰分组摘要，支持一键折叠/展开且保持默认可达", async () => {
+test("settings-section: 高级编排统一抽屉默认折叠并展示并发+模型摘要，首次展开才懒加载并支持收起恢复", async () => {
   const renderer = createMiniRenderer();
   const settingsState = {
     status: "ready",
@@ -680,15 +678,19 @@ test("settings-section: 并发上限与高级模型配置提供清晰分组摘�
     reload: async () => {},
     save: async () => true,
   };
-  const stableRpc = async () => ({
-    providers: [],
-    selectedProvider: null,
-    models: [],
-    modes: [],
-    controls: [],
-    effectiveOptions: {},
-    error: null,
-  });
+  let rpcCallCount = 0;
+  const stableRpc = async () => {
+    rpcCallCount += 1;
+    return {
+      providers: [],
+      selectedProvider: null,
+      models: [],
+      modes: [],
+      controls: [],
+      effectiveOptions: {},
+      error: null,
+    };
+  };
 
   const mod = loadTsx("client/matter/settings-section.tsx", {
     react: renderer.react,
@@ -742,37 +744,37 @@ test("settings-section: 并发上限与高级模型配置提供清晰分组摘�
     tree = renderNow();
     let nodes = collectNodes(tree);
 
-    // Both groups are visible by default and show live summaries
-    assert.ok(nodes.find((n) => n.props?.testID === "matter-concurrency-body"));
-    assert.ok(nodes.find((n) => n.props?.testID === "matter-models-body"));
+    // Unified advanced drawer starts collapsed with live summary pill and zero provider RPC calls
+    assert.ok(nodes.find((n) => n.props?.testID === "matter-advanced-group"));
+    assert.equal(nodes.some((n) => n.props?.testID === "matter-advanced-body"), false);
+    assert.equal(rpcCallCount, 0);
     assert.equal(
-      textOf(nodes.find((n) => n.props?.testID === "matter-concurrency-summary")),
-      'orchestrationSummaryConcurrency:{"l1":"2","l2":"6"}',
-    );
-    assert.equal(
-      textOf(nodes.find((n) => n.props?.testID === "matter-models-summary")),
-      'orchestrationSummaryModels:{"l1":"codex/gpt-5","l2":"inherit"}',
+      textOf(nodes.find((n) => n.props?.testID === "matter-advanced-summary")),
+      'orchestrationAdvancedSummary:{"l1":"2","l2":"6","models":"L1 codex/gpt-5"}',
     );
 
-    // Collapse advanced models group -> body hides while summary stays visible
-    nodes.find((n) => n.props?.testID === "matter-models-toggle").props.onPress();
+    // First expand -> body becomes visible with both concurrency & role models, triggers 1 lazy RPC
+    nodes.find((n) => n.props?.testID === "matter-advanced-toggle").props.onPress();
+    tree = renderNow();
+    await flushMicrotasks();
     tree = renderNow();
     nodes = collectNodes(tree);
-    assert.equal(nodes.some((n) => n.props?.testID === "matter-models-body"), false);
-    assert.ok(nodes.find((n) => n.props?.testID === "matter-models-summary"));
-    assert.ok(nodes.find((n) => n.props?.testID === "matter-concurrency-body"));
+    assert.ok(nodes.find((n) => n.props?.testID === "matter-advanced-body"));
+    assert.ok(nodes.find((n) => n.props?.testID === "matter-l1-concurrency-input"));
+    assert.ok(nodes.find((n) => n.props?.testID === "matter-l2-concurrency-input"));
+    assert.equal(rpcCallCount, 1);
 
-    // Collapse concurrency group -> body hides; expand both back
-    nodes.find((n) => n.props?.testID === "matter-concurrency-toggle").props.onPress();
+    // Collapse -> body hides; expand back -> body reappears without duplicate RPC
+    nodes.find((n) => n.props?.testID === "matter-advanced-toggle").props.onPress();
     tree = renderNow();
-    assert.equal(collectNodes(tree).some((n) => n.props?.testID === "matter-concurrency-body"), false);
+    assert.equal(collectNodes(tree).some((n) => n.props?.testID === "matter-advanced-body"), false);
 
-    collectNodes(tree).find((n) => n.props?.testID === "matter-models-toggle").props.onPress();
-    collectNodes(tree).find((n) => n.props?.testID === "matter-concurrency-toggle").props.onPress();
+    collectNodes(tree).find((n) => n.props?.testID === "matter-advanced-toggle").props.onPress();
     tree = renderNow();
+    await flushMicrotasks();
     nodes = collectNodes(tree);
-    assert.ok(nodes.find((n) => n.props?.testID === "matter-concurrency-body"));
-    assert.ok(nodes.find((n) => n.props?.testID === "matter-models-body"));
+    assert.ok(nodes.find((n) => n.props?.testID === "matter-advanced-body"));
+    assert.equal(rpcCallCount, 1);
   } finally {
     renderer.unmount();
   }

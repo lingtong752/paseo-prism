@@ -1,6 +1,6 @@
 {
   "name": "paseo-prism",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Prism — dense main-chat hierarchy, forked side chats, inline quote & annotate, themed visual cards, aurora status sidebar with global action inbox, and multi-subagent task board for Paseo.",
   "license": "MIT",
   "type": "module",

@@ -3,10 +3,21 @@ import type {
   GlobalInboxSnapshot,
   GlobalWorkspaceSignal,
   MatterAttentionItem,
+  MatterCard,
 } from "../../shared/matter-contracts.ts";
+import {
+  MATTER_PARENT_LEAD_ID_LABEL,
+  MATTER_ROOT_AGENT_ID_LABEL,
+  type DeliveryResult,
+} from "../../shared/matter-domain.ts";
 import type { PaseoAgent } from "../paseo-types.ts";
-import { buildWorkspaceBoardSnapshot, isCompanionHelperAgent } from "./board-engine.ts";
-import { scopeAgentsFromList } from "./host-agent-cache.ts";
+import {
+  buildWorkspaceBoardSnapshot,
+  extractParentId,
+  isCompanionHelperAgent,
+} from "./board-engine.ts";
+import { mergeDeliverableEvidence } from "./deliverable-evidence.ts";
+import type { HostAgentDirectoryCache } from "./host-agent-cache.ts";
 import type { MatterBoardStore } from "./store.ts";
 
 export interface BuildGlobalInboxSnapshotInput {
@@ -14,6 +25,7 @@ export interface BuildGlobalInboxSnapshotInput {
   readonly store: MatterBoardStore;
   readonly revision: number;
   readonly nowIso?: string;
+  readonly hostCache?: HostAgentDirectoryCache;
 }
 
 const MAX_GLOBAL_INBOX_ITEMS = 50;
@@ -22,6 +34,7 @@ const INBOX_KIND_PRIORITY: Readonly<Record<GlobalInboxItem["kind"], number>> = {
   approval: 0,
   error: 1,
   decision: 2,
+  review: 3,
 };
 
 function nonEmptyString(value: unknown): string | null {
@@ -51,25 +64,106 @@ function workspaceUrgencyRank(signal: GlobalWorkspaceSignal): number {
   return 5;
 }
 
+function upsertInboxItem(itemsById: Map<string, GlobalInboxItem>, candidate: GlobalInboxItem): void {
+  const existing = itemsById.get(candidate.itemId);
+  if (!existing) {
+    itemsById.set(candidate.itemId, candidate);
+    return;
+  }
+  const existingNative = existing.workspaceId === existing.targetWorkspaceId;
+  const candidateNative = candidate.workspaceId === candidate.targetWorkspaceId;
+  if (
+    (!existingNative && candidateNative) ||
+    (existingNative === candidateNative &&
+      parseIsoMs(candidate.updatedAt) > parseIsoMs(existing.updatedAt))
+  ) {
+    itemsById.set(candidate.itemId, candidate);
+  }
+}
+
+function summarizeCardReviewEvidence(card: MatterCard): {
+  readonly verificationStatus: GlobalInboxItem["verificationStatus"];
+  readonly changedFileCount: number;
+  readonly testSummary: string | null;
+  readonly latestResult: DeliveryResult | null;
+} {
+  const results = Array.isArray(card.results) ? card.results : [];
+  if (results.length === 0) {
+    return {
+      verificationStatus: "unverified",
+      changedFileCount: 0,
+      testSummary: null,
+      latestResult: null,
+    };
+  }
+  const latestByAgent = new Map<string, DeliveryResult>();
+  let latestOverall: DeliveryResult | null = null;
+  for (const result of results) {
+    const prevAgent = latestByAgent.get(result.agentId);
+    if (!prevAgent || parseIsoMs(result.finishedAt) >= parseIsoMs(prevAgent.finishedAt)) {
+      latestByAgent.set(result.agentId, result);
+    }
+    if (!latestOverall || parseIsoMs(result.finishedAt) >= parseIsoMs(latestOverall.finishedAt)) {
+      latestOverall = result;
+    }
+  }
+  const latestEvidences = [...latestByAgent.values()]
+    .map((result) => result.evidence)
+    .filter((evidence): evidence is NonNullable<DeliveryResult["evidence"]> => Boolean(evidence));
+  if (latestEvidences.length === 0) {
+    return {
+      verificationStatus: "unverified",
+      changedFileCount: 0,
+      testSummary: null,
+      latestResult: latestOverall,
+    };
+  }
+  const merged = mergeDeliverableEvidence(latestEvidences);
+  return {
+    verificationStatus: merged.verificationStatus,
+    changedFileCount: merged.changedFiles.length,
+    testSummary: merged.testSummary,
+    latestResult: latestOverall,
+  };
+}
+
 export function buildGlobalInboxSnapshot(
   input: BuildGlobalInboxSnapshotInput,
 ): GlobalInboxSnapshot {
-  const { allAgents, store, revision } = input;
+  const { allAgents, store, revision, hostCache } = input;
   const nowIso = input.nowIso ?? new Date().toISOString();
-
   const visibleAgents = allAgents.filter((agent) => !isCompanionHelperAgent(agent));
+  const useHostCache =
+    Boolean(hostCache?.isLiveSubscribed()) &&
+    hostCache!.getStats().size === visibleAgents.length &&
+    visibleAgents.every((agent) => hostCache!.getAgent(agent.id) === agent);
   const agentsById = new Map<string, PaseoAgent>();
-  const workspaceIds = new Set<string>();
+  const candidateWorkspaceIds = new Set<string>();
   const liveWorkspaceSet = new Set<string>();
   const latestAgentActivityByWs = new Map<string, string>();
+  const localAgentsByWs = useHostCache ? null : new Map<string, PaseoAgent[]>();
+  const childrenByParent = useHostCache ? null : new Map<string, PaseoAgent[]>();
 
   for (const agent of visibleAgents) {
     agentsById.set(agent.id, agent);
     const wsId = nonEmptyString(agent.workspaceId);
     if (!wsId) continue;
-    workspaceIds.add(wsId);
+    if (localAgentsByWs) {
+      const list = localAgentsByWs.get(wsId) ?? [];
+      list.push(agent);
+      localAgentsByWs.set(wsId, list);
+    }
+    if (childrenByParent) {
+      const parentId = extractParentId(agent);
+      if (parentId) {
+        const children = childrenByParent.get(parentId) ?? [];
+        children.push(agent);
+        childrenByParent.set(parentId, children);
+      }
+    }
     if (!agent.archivedAt && agent.status !== "closed") {
       liveWorkspaceSet.add(wsId);
+      candidateWorkspaceIds.add(wsId);
       const candidateTs =
         nonEmptyString(agent.attentionTimestamp) ??
         nonEmptyString(agent.updatedAt) ??
@@ -80,21 +174,108 @@ export function buildGlobalInboxSnapshot(
           latestAgentActivityByWs.set(wsId, candidateTs);
         }
       }
+    } else if (!agent.archivedAt) {
+      candidateWorkspaceIds.add(wsId);
+    } else {
+      const persisted = store.getMatter(agent.id);
+      if (
+        persisted &&
+        !persisted.archived &&
+        !persisted.hidden &&
+        (persisted.needsUser ||
+          persisted.reportedStatus === "review" ||
+          persisted.reportedStatus === "waiting_user" ||
+          persisted.reportedStatus === "blocked")
+      ) {
+        candidateWorkspaceIds.add(wsId);
+      }
     }
   }
+
+  const addAncestorWorkspaces = (startAgent: PaseoAgent): void => {
+    const visited = new Set<string>([startAgent.id]);
+    const queue: string[] = [];
+    const enqueueHints = (
+      agentLike: PaseoAgent | undefined,
+      metaLabels?: Readonly<Record<string, string>>,
+    ): void => {
+      const hints = [
+        agentLike ? extractParentId(agentLike) : null,
+        nonEmptyString(agentLike?.labels?.[MATTER_PARENT_LEAD_ID_LABEL]),
+        nonEmptyString(agentLike?.labels?.[MATTER_ROOT_AGENT_ID_LABEL]),
+        nonEmptyString(metaLabels?.[MATTER_PARENT_LEAD_ID_LABEL]),
+        nonEmptyString(metaLabels?.[MATTER_ROOT_AGENT_ID_LABEL]),
+      ];
+      for (const parentId of hints) {
+        if (parentId && !visited.has(parentId)) {
+          visited.add(parentId);
+          queue.push(parentId);
+        }
+      }
+    };
+
+    const startMeta = store.getAgentSessionMeta(startAgent.id);
+    enqueueHints(startAgent, startMeta?.labels);
+
+    while (queue.length > 0) {
+      const ancestorId = queue.shift()!;
+      const ancestorAgent = agentsById.get(ancestorId);
+      const ancestorMeta = store.getAgentSessionMeta(ancestorId);
+      const ancestorWsId =
+        nonEmptyString(ancestorAgent?.workspaceId) ??
+        nonEmptyString(ancestorMeta?.workspaceId);
+      if (ancestorWsId) {
+        candidateWorkspaceIds.add(ancestorWsId);
+      }
+      if (ancestorAgent || ancestorMeta) {
+        enqueueHints(ancestorAgent, ancestorMeta?.labels);
+      }
+    }
+  };
+
+  for (const agent of visibleAgents) {
+    if (!agent.archivedAt) {
+      addAncestorWorkspaces(agent);
+    }
+  }
+
+  const resolveScopedAgents = (workspaceId: string): PaseoAgent[] => {
+    if (useHostCache && hostCache) {
+      return hostCache
+        .getScopedBoardAgents(workspaceId)
+        .filter((agent) => !isCompanionHelperAgent(agent));
+    }
+    const local = localAgentsByWs?.get(workspaceId) ?? [];
+    if (local.length === 0) return [];
+    const scoped = new Map<string, PaseoAgent>();
+    for (const agent of local) {
+      scoped.set(agent.id, agent);
+    }
+    for (const id of scoped.keys()) {
+      for (const child of childrenByParent?.get(id) ?? []) {
+        if (!scoped.has(child.id)) {
+          scoped.set(child.id, child);
+        }
+      }
+    }
+    return [...scoped.values()];
+  };
 
   const workspaces: GlobalWorkspaceSignal[] = [];
   const itemsById = new Map<string, GlobalInboxItem>();
 
-  const sortedWorkspaceIds = [...workspaceIds].sort((left, right) => left.localeCompare(right));
+  const sortedWorkspaceIds = [...candidateWorkspaceIds].sort((left, right) =>
+    left.localeCompare(right),
+  );
   for (const workspaceId of sortedWorkspaceIds) {
-    const scopedAgents = scopeAgentsFromList(visibleAgents, workspaceId);
+    const scopedAgents = resolveScopedAgents(workspaceId);
     const snapshot = buildWorkspaceBoardSnapshot({
       workspaceId,
       agents: scopedAgents,
       store,
       focusedAgentId: null,
       allAgents: visibleAgents,
+      ...(useHostCache && hostCache ? { hostCache } : {}),
       readOnly: true,
     });
 
@@ -174,20 +355,39 @@ export function buildGlobalInboxSnapshot(
           updatedAt: itemUpdatedAt,
         };
 
-        const existing = itemsById.get(itemId);
-        if (!existing) {
-          itemsById.set(itemId, candidate);
-        } else {
-          const existingNative = existing.workspaceId === existing.targetWorkspaceId;
-          const candidateNative = candidate.workspaceId === candidate.targetWorkspaceId;
-          if (
-            (!existingNative && candidateNative) ||
-            (existingNative === candidateNative &&
-              parseIsoMs(candidate.updatedAt) > parseIsoMs(existing.updatedAt))
-          ) {
-            itemsById.set(itemId, candidate);
-          }
-        }
+        upsertInboxItem(itemsById, candidate);
+      }
+
+      if (card.status === "review") {
+        const targetAgent = agentsById.get(card.agentId);
+        const targetWorkspaceId = nonEmptyString(targetAgent?.workspaceId) ?? card.workspaceId;
+        const reviewEvidence = summarizeCardReviewEvidence(card);
+        const reviewSummary =
+          nonEmptyString(card.summary) ??
+          nonEmptyString(reviewEvidence.latestResult?.headline) ??
+          card.title;
+        const reviewItem: GlobalInboxItem = {
+          itemId: `review:${card.matterId || card.agentId}`,
+          kind: "review",
+          workspaceId: card.workspaceId,
+          targetWorkspaceId,
+          agentId: card.agentId,
+          matterId: nonEmptyString(card.matterId),
+          matterTitle: card.title,
+          agentTitle: card.title,
+          summary: reviewSummary,
+          detail: nonEmptyString(reviewEvidence.latestResult?.excerpt) ?? null,
+          recommendation: nonEmptyString(card.recommendation),
+          permissionId: null,
+          permissionLabel: null,
+          resolutionToken: card.resolutionToken ?? store.resolutionToken(card),
+          verificationStatus: reviewEvidence.verificationStatus,
+          changedFileCount: reviewEvidence.changedFileCount,
+          testSummary: reviewEvidence.testSummary,
+          isPeerWorkerGroup: Boolean(card.isPeerWorkerGroup),
+          updatedAt: nonEmptyString(card.lastActivityAt) ?? nowIso,
+        };
+        upsertInboxItem(itemsById, reviewItem);
       }
     }
 

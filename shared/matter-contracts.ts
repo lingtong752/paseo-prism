@@ -444,7 +444,7 @@ export type GlobalWorkspaceSignal = z.infer<typeof globalWorkspaceSignalSchema>;
 
 export const globalInboxItemSchema = z.object({
   itemId: z.string(),
-  kind: z.enum(["approval", "decision", "error"]),
+  kind: z.enum(["approval", "error", "decision", "review"]),
   workspaceId: z.string(),
   targetWorkspaceId: z.string(),
   agentId: z.string(),
@@ -456,6 +456,11 @@ export const globalInboxItemSchema = z.object({
   recommendation: z.string().nullable().optional(),
   permissionId: z.string().nullable().optional(),
   permissionLabel: z.string().nullable().optional(),
+  resolutionToken: z.string().nullable().optional(),
+  verificationStatus: verificationStatusSchema.optional(),
+  changedFileCount: z.number().int().min(0).optional(),
+  testSummary: z.string().nullable().optional(),
+  isPeerWorkerGroup: z.boolean().optional(),
   updatedAt: z.string(),
 });
 export type GlobalInboxItem = z.infer<typeof globalInboxItemSchema>;
@@ -632,6 +637,7 @@ export const subagentBatchEntrySchema = z.object({
   agentId: z.string(),
   workspaceId: z.string(),
   matterId: z.string().nullable().optional(),
+  resultId: z.string().optional(),
   title: z.string(),
   titleMessage: generatedMessage,
   provider: z.string(),
@@ -644,6 +650,7 @@ export const subagentBatchEntrySchema = z.object({
   excerptMessage: generatedMessage,
   durationMs: z.number().int().min(0).nullable().optional(),
   finishedAt: z.string(),
+  evidence: deliverableEvidenceSchema.optional(),
 });
 export type SubagentBatchEntry = z.infer<typeof subagentBatchEntrySchema>;
 
@@ -651,5 +658,8 @@ export const subagentResultSchema = subagentBatchEntrySchema.extend({
   /** Present on unified batch completion tree cards (Scheme A). */
   batchId: z.string().optional(),
   entries: z.array(subagentBatchEntrySchema).optional(),
+  results: z.array(deliveryResultSchema).optional(),
+  acceptance: matterAcceptanceSummarySchema.optional(),
+  isPeerWorkerGroup: z.boolean().optional(),
 });
 export type SubagentResultPayload = z.infer<typeof subagentResultSchema>;

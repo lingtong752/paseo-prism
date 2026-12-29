@@ -16,6 +16,7 @@ import {
 import { matterMessages } from "../client/matter/messages.ts";
 import { prismMessages } from "../client/messages.ts";
 import { visualMessages } from "../client/visual/messages.ts";
+import { MatterBoardStore } from "../server/matter/store.ts";
 import { buildSmartDispatchGuidance, createMatterAgentTools } from "../server/matter/tools.ts";
 import { normalizeOrchestrationSettings } from "../shared/matter-settings.ts";
 
@@ -248,6 +249,7 @@ test("P2-1 QuickQuotePill: 宽屏桌面 Web 隐藏、窄屏 compact Web 与原�
     react: runtime.ReactMock,
     "react/jsx-runtime": runtime.jsxRuntime,
     "react-native": makeReactNativeMock(),
+    "../monospace-font": { MONOSPACE_FONT_FAMILY: "monospace" },
     "@getpaseo/plugin/client": {
       useAgent: (_id, selector) => selector(currentAgent),
       usePaseo: (() => {
@@ -381,6 +383,7 @@ test("P2-1 QuickQuotePill: 宽屏桌面 Web 隐藏、窄屏 compact Web 与原�
     react: popRuntime.ReactMock,
     "react/jsx-runtime": popRuntime.jsxRuntime,
     "react-native": makeReactNativeMock(),
+    "../monospace-font": { MONOSPACE_FONT_FAMILY: "monospace" },
     "@getpaseo/plugin/client": {
       useAgent: (_id, selector) => selector(currentAgent),
       usePaseo: () => stablePopPaseo,
@@ -563,6 +566,7 @@ test("P2-2 VisualReplyCard: 渲染报错条、跨端查看源码弹窗、一键�
       react: runtime.ReactMock,
       "react/jsx-runtime": runtime.jsxRuntime,
       "react-native": makeReactNativeMock(),
+      "../monospace-font": { MONOSPACE_FONT_FAMILY: "monospace" },
       "@getpaseo/plugin/client": {
         usePaseo: () => ({
           agents: {
@@ -671,6 +675,7 @@ test("P2-2 VisualReplyCard: 渲染报错条、跨端查看源码弹窗、一键�
     react: fallbackRuntime.ReactMock,
     "react/jsx-runtime": fallbackRuntime.jsxRuntime,
     "react-native": makeReactNativeMock(),
+    "../monospace-font": { MONOSPACE_FONT_FAMILY: "monospace" },
     "@getpaseo/plugin/client": {
       usePaseo: () => ({ agents: { ref: () => ({ send: async () => {} }) } }),
       useTranslation: () => ({ t: (k) => k }),
@@ -700,7 +705,7 @@ test("P2-2 VisualReplyCard: 渲染报错条、跨端查看源码弹窗、一键�
   );
 });
 
-test("P2-3 maxL1Concurrency: 服务端提示词与 matter_get_config 完整同步 L1/L2 并发配置", async () => {
+test("P2-3 maxL1Concurrency: 服务端提示词与 matter_spawn_agent 并发上限错误同步 L1/L2 并发配置（matter_get_config 已下线）", async () => {
   const capped = normalizeOrchestrationSettings({
     enableOrchestration: true,
     maxL1Concurrency: 2,
@@ -714,16 +719,90 @@ test("P2-3 maxL1Concurrency: 服务端提示词与 matter_get_config 完整同�
   assert.match(guidance, /maxL2Concurrency.*4/);
 
   const tools = createMatterAgentTools({
-    store: {},
+    store: new MatterBoardStore({ persist: false }),
+    notifyWorkspaceChanged() {},
     getOrchestrationSettings: () => capped,
   });
-  const getConfig = tools.find((tool) => tool.name === "matter_get_config");
-  assert.ok(getConfig);
-  const result = await getConfig.execute({}, { agent: { id: "l0-root", workspaceId: "ws1" } });
+  assert.equal(tools.find((tool) => tool.name === "matter_get_config"), undefined);
+  assert.equal(tools.find((tool) => tool.name === "matter_clear_attention"), undefined);
+
+  const spawnTool = tools.find((tool) => tool.name === "matter_spawn_agent");
+  assert.ok(spawnTool);
+  const root = {
+    id: "l0-root",
+    workspaceId: "ws1",
+    cwd: "/repo/ws1",
+    provider: "codex",
+    model: "gpt-5.4",
+    currentModeId: "full-access",
+    availableModes: [{ id: "full-access", permissionTier: "dangerous", isUnattended: true }],
+    status: "idle",
+    labels: {},
+    metadata: {},
+  };
+  const activeLeads = [
+    {
+      id: "lead-busy-1",
+      workspaceId: "ws1",
+      parentAgentId: "l0-root",
+      title: "Lead Slot 1",
+      status: "running",
+      labels: { "paseo.parent-agent-id": "l0-root", "matter.role": "lead" },
+      metadata: {},
+    },
+    {
+      id: "lead-busy-2",
+      workspaceId: "ws1",
+      parentAgentId: "l0-root",
+      title: "Lead Slot 2",
+      status: "running",
+      labels: { "paseo.parent-agent-id": "l0-root", "matter.role": "lead" },
+      metadata: {},
+    },
+  ];
+  const agentsById = new Map([[root.id, root], ...activeLeads.map((item) => [item.id, item])]);
+  const paseo = {
+    agents: {
+      ref: (id) => ({
+        refresh: async () => (agentsById.has(id) ? { agent: agentsById.get(id) } : null),
+      }),
+      list: async () => ({
+        entries: [...agentsById.values()].map((agent) => ({ agent })),
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        refresh: async () => ({ id: "ws1", workspaceDirectory: "/repo/ws1" }),
+        agents: {
+          create: async () => {
+            throw new Error("should not create when L1 concurrency cap is reached");
+          },
+        },
+      }),
+    },
+    providers: {
+      listModes: async () => ({ provider: "codex", modes: root.availableModes }),
+      listModels: async () => ({ provider: "codex", models: [{ id: "gpt-5.4", provider: "codex", isDefault: true }] }),
+    },
+  };
+  const result = await spawnTool.execute(
+    { title: "Third Lead", prompt: "Do work", role: "lead" },
+    { agent: root, paseo },
+  );
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.code, "concurrency_limit");
+  assert.equal(result.structuredContent.role, "lead");
+  assert.equal(result.structuredContent.limit, 2);
+  assert.equal(result.structuredContent.activeCount, 2);
   assert.equal(result.structuredContent.maxL1Concurrency, 2);
   assert.equal(result.structuredContent.maxL2Concurrency, 4);
-  assert.match(result.structuredContent.concurrencyLabel, /2 个 L1/);
-  assert.match(result.structuredContent.concurrencyLabel, /4 个 L2/);
+  assert.deepEqual(
+    result.structuredContent.activeChildren.map((child) => child.agentId),
+    ["lead-busy-1", "lead-busy-2"],
+  );
+  assert.match(result.text, /maxL1Concurrency=2/);
+  assert.match(result.text, /maxL2Concurrency=4/);
 });
 
 test("P2 双语对齐：companionMessages / visualMessages / matterMessages / prismMessages 键名与 {{...}} 插值 100% 双向一致", () => {

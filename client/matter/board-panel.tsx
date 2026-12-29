@@ -18,6 +18,7 @@ import {
   boardArchiveMatterRpc,
   boardClearAttentionRpc,
   boardCompleteMatterRpc,
+  boardRespondPermissionRpc,
   boardSendMessageRpc,
   boardGetRpc, boardSetSortOrderRpc, boardSetSortModeRpc,
   boardSetWorkspacePrefsRpc,
@@ -52,7 +53,18 @@ import {
   partitionBoardMattersV21,
   sanitizeMatterSummary,
 } from "./model";
-import { openMatterAgentInMainPane } from "./open-agent";
+import {
+  openMatterAgentInMainPane,
+  openWorkspaceDiffInMainPane,
+  openWorkspaceFileInMainPane,
+} from "./open-agent";
+import {
+  respondPermissionViaBoardRpc,
+  type BoardRespondPermissionInput,
+  type BoardRespondPermissionOutput,
+  type BoardRespondPermissionRpcFn,
+  type PermissionRespondOutcome,
+} from "./permission-rpc";
 import { useSharedSecondClock } from "./shared-clock";
 import { applySubsetOrderToFull, moveIdByDelta, sortMatterCards } from "./sort-order";
 
@@ -81,6 +93,18 @@ function Action(props: Parameters<typeof PanelAction>[0]) {
 const isPermission = (item: MatterAttentionItem) =>
   item.source === "permission" || item.source === "subagent_permission";
 const running = (status: string) => status === "running" || status === "initializing";
+
+function useOptionalBoardRpc<TInput, TOutput>(
+  contract: Parameters<typeof useRpc>[0] | undefined,
+): ((input: TInput) => Promise<TOutput>) | null {
+  if (typeof useRpc !== "function" || !contract) return null;
+  try {
+    const invoker = useRpc(contract as never);
+    return typeof invoker === "function" ? (invoker as (input: TInput) => Promise<TOutput>) : null;
+  } catch {
+    return null;
+  }
+}
 
 export function collectExpectedTurns(card: MatterCard): Record<string, string> {
   const expectedTurns: Record<string, string> = {};
@@ -162,6 +186,10 @@ function BoardDeliverableEvidenceBar({
   evidence,
   expanded,
   onToggleFiles,
+  onOpenFile,
+  onOpenDiff,
+  hoveredKey,
+  onHoverKey,
   colors,
   t,
 }: {
@@ -169,6 +197,10 @@ function BoardDeliverableEvidenceBar({
   evidence: BoardEvidenceSummary;
   expanded: boolean;
   onToggleFiles: () => void;
+  onOpenFile?: (filePath: string) => void;
+  onOpenDiff?: () => void;
+  hoveredKey?: string | null;
+  onHoverKey?: (key: string | null) => void;
   colors: Palette;
   t: MatterTranslate;
 }) {
@@ -192,6 +224,8 @@ function BoardDeliverableEvidenceBar({
           };
   const canExpandFiles = evidence.changedFiles.length > 0;
   const fileLabel = t("evidenceChangedFiles", { count: evidence.changedFileCount });
+  const diffHoverKey = `diff:${cardId}`;
+  const diffHovered = hoveredKey === diffHoverKey;
   return (
     <View style={styles.evidenceBlock} testID={`matter-evidence-bar-${cardId}`}>
       <View style={styles.evidenceRow}>
@@ -241,6 +275,33 @@ function BoardDeliverableEvidenceBar({
             </View>
           )
         ) : null}
+        {evidence.changedFileCount > 0 && onOpenDiff ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("evidenceViewDiff")}
+            hitSlop={4}
+            onPress={onOpenDiff}
+            onHoverIn={() => onHoverKey?.(diffHoverKey)}
+            onHoverOut={() => onHoverKey?.(null)}
+            style={({ pressed }) => [
+              styles.evidenceFilePill,
+              {
+                borderColor: diffHovered
+                  ? colors.running ?? "#4338ca"
+                  : colors.sep ?? "rgba(15, 23, 42, 0.12)",
+                backgroundColor: diffHovered
+                  ? (colors.marks?.running ?? "#4338ca") + "18"
+                  : colors.hoverBg ?? "rgba(15, 23, 42, 0.05)",
+                opacity: pressed ? 0.68 : 1,
+              },
+            ]}
+            testID={`matter-evidence-diff-${cardId}`}
+          >
+            <Text numberOfLines={1} style={[styles.evidenceFilePillText, { color: colors.running ?? "#4338ca" }]}>
+              {t("evidenceViewDiff")}
+            </Text>
+          </Pressable>
+        ) : null}
         {evidence.returnedCount > 0 ? (
           <View
             style={[styles.evidenceBadge, { backgroundColor: (colors.marks?.permission ?? "#a54a08") + "1a" }]}
@@ -266,16 +327,45 @@ function BoardDeliverableEvidenceBar({
           style={[styles.evidenceFilesList, { borderLeftColor: colors.sep ?? "rgba(15, 23, 42, 0.12)" }]}
           testID={`matter-evidence-files-list-${cardId}`}
         >
-          {evidence.changedFiles.map((filePath) => (
-            <Text
-              key={filePath}
-              selectable
-              numberOfLines={1}
-              style={[styles.evidenceFilePath, { color: colors.muted ?? "#535c6c" }]}
-            >
-              {filePath}
-            </Text>
-          ))}
+          {evidence.changedFiles.map((filePath, index) => {
+            const fileHoverKey = `file:${cardId}:${index}`;
+            const isHovered = hoveredKey === fileHoverKey;
+            return (
+              <Pressable
+                key={filePath}
+                accessibilityRole="button"
+                accessibilityLabel={t("evidenceOpenFile", { path: filePath })}
+                hitSlop={4}
+                disabled={!onOpenFile}
+                onPress={() => onOpenFile?.(filePath)}
+                onHoverIn={() => onHoverKey?.(fileHoverKey)}
+                onHoverOut={() => onHoverKey?.(null)}
+                style={({ pressed }) => [
+                  styles.evidenceFileBtn,
+                  isHovered && { backgroundColor: colors.hoverBg ?? "rgba(15, 23, 42, 0.06)" },
+                  pressed && { opacity: 0.68 },
+                ]}
+                testID={`matter-evidence-file-${cardId}-${index}`}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.evidenceFilePath,
+                    {
+                      color: onOpenFile
+                        ? isHovered
+                          ? colors.running ?? "#4338ca"
+                          : colors.text ?? "#18181b"
+                        : colors.muted ?? "#535c6c",
+                    },
+                    isHovered && styles.evidenceFilePathHovered,
+                  ]}
+                >
+                  {filePath}
+                </Text>
+              </Pressable>
+            );
+          })}
         </View>
       ) : null}
     </View>
@@ -432,6 +522,8 @@ interface LatestPanelActions {
   cardsByAgentId: Map<string, { card: MatterCard; section: readonly MatterCard[] }>;
   run: (agentId: string, action: () => Promise<void>) => Promise<void>;
   handleOpenAgent: (targetAgentId: string, targetWorkspace?: string) => void;
+  handleOpenEvidenceFile: (filePath: string, targetWorkspace?: string) => void;
+  handleOpenEvidenceDiff: (targetWorkspace?: string) => void;
   handleSendPrompt: (agentId: string) => void;
   handleReturnDeliverable: (card: MatterCard) => void;
   resolveMatter: (card: MatterCard, complete: boolean) => void;
@@ -611,6 +703,52 @@ function sampleBoardApproval(requests: Parameters<typeof sampleApproval>[0]): Bo
   return { ...binding, label, description: requests[0].description?.trim() };
 }
 
+async function submitApprovalWithOutcome(
+  handle: AgentHandle,
+  agentId: string,
+  workspaceId: string,
+  binding: BoardApproval,
+  stillShown: () => boolean,
+  behavior: "allow" | "deny" = "allow",
+  respondPermissionRpc?: BoardRespondPermissionRpcFn | null,
+): Promise<PermissionRespondOutcome> {
+  const before = (await handle.refresh())?.agent;
+  if (!stillShown() || before?.id !== agentId || before.workspaceId !== workspaceId ||
+      !matchesApproval(binding, before.pendingPermissions) ||
+      sampleBoardApproval(before.pendingPermissions)?.label !== binding.label) {
+    return { ok: false, issue: "stale", error: null, usedFallback: false };
+  }
+  const expectedLabel = binding.label?.trim() || undefined;
+  const expectedDescription = binding.description?.trim() || undefined;
+  const fallbackDirect = async (): Promise<boolean> => {
+    await handle.respondToPermission({ requestId: binding.requestId, response: { behavior } });
+    const after = (await handle.refresh())?.agent;
+    return Boolean(
+      after?.id === agentId &&
+        after.workspaceId === workspaceId &&
+        !after.pendingPermissions.some((request) => request.id === binding.requestId),
+    );
+  };
+  if (typeof respondPermissionViaBoardRpc === "function") {
+    return respondPermissionViaBoardRpc({
+      rpc: respondPermissionRpc,
+      input: {
+        workspaceId,
+        agentId,
+        requestId: binding.requestId,
+        behavior,
+        ...(expectedLabel ? { expectedLabel } : {}),
+        ...(expectedDescription ? { expectedDescription } : {}),
+      },
+      fallbackDirect,
+    });
+  }
+  const ok = await fallbackDirect();
+  return ok
+    ? { ok: true, usedFallback: true }
+    : { ok: false, issue: "actionFailed", error: null, usedFallback: true };
+}
+
 async function submitApproval(
   handle: AgentHandle,
   agentId: string,
@@ -618,15 +756,18 @@ async function submitApproval(
   binding: BoardApproval,
   stillShown: () => boolean,
   behavior: "allow" | "deny" = "allow",
-) {
-  const before = (await handle.refresh())?.agent;
-  if (!stillShown() || before?.id !== agentId || before.workspaceId !== workspaceId ||
-      !matchesApproval(binding, before.pendingPermissions) ||
-      sampleBoardApproval(before.pendingPermissions)?.label !== binding.label) return false;
-  await handle.respondToPermission({ requestId: binding.requestId, response: { behavior } });
-  const after = (await handle.refresh())?.agent;
-  return after?.id === agentId && after.workspaceId === workspaceId &&
-    !after.pendingPermissions.some(request => request.id === binding.requestId);
+  respondPermissionRpc?: BoardRespondPermissionRpcFn | null,
+): Promise<boolean> {
+  const outcome = await submitApprovalWithOutcome(
+    handle,
+    agentId,
+    workspaceId,
+    binding,
+    stillShown,
+    behavior,
+    respondPermissionRpc,
+  );
+  return outcome.ok;
 }
 
 function Approval({ card, id, hostId, workspaceId, colors, busy, connected, run, open, submitted, nested }: {
@@ -635,6 +776,10 @@ function Approval({ card, id, hostId, workspaceId, colors, busy, connected, run,
 }) {
   const { t } = useTranslation(matterMessages);
   const toast = typeof useToast === "function" ? useToast() : undefined;
+  const respondPermissionRpc = useOptionalBoardRpc<
+    BoardRespondPermissionInput,
+    BoardRespondPermissionOutput
+  >(boardRespondPermissionRpc);
   const handle = useBoardAgent(id, hostId, workspaceId);
   const requests = card.attentions.filter(item => isPermission(item) && item.agentId === id);
   const item = requests.length === 1 ? requests[0] : null;
@@ -674,19 +819,26 @@ function Approval({ card, id, hostId, workspaceId, colors, busy, connected, run,
       if (submitted.has(key) || shown.current !== binding) return;
       submitted.add(key);
       try {
-        const confirmed = await submitApproval(
+        const outcome = await submitApprovalWithOutcome(
           handle,
           id,
           workspaceId,
           binding,
           () => shown.current === binding,
           behavior,
+          respondPermissionRpc,
         );
-        if (!confirmed) throw new Error();
-        toast?.show?.(
-          t(behavior === "allow" ? "panelApprovalSuccess" : "panelDenySuccess"),
-          { variant: behavior === "allow" ? "success" : "info" },
-        );
+        if (outcome.ok) {
+          toast?.show?.(
+            t(behavior === "allow" ? "panelApprovalSuccess" : "panelDenySuccess"),
+            { variant: behavior === "allow" ? "success" : "info" },
+          );
+        } else if (outcome.issue === "stale") {
+          toast?.show?.(t("boardStale"), { variant: "info" });
+        } else {
+          toast?.error?.(t(behavior === "allow" ? "panelApprovalFailed" : "panelDenyFailed"));
+          if (shown.current) open();
+        }
       } catch {
         toast?.error?.(t(behavior === "allow" ? "panelApprovalFailed" : "panelDenyFailed"));
         if (shown.current) open();
@@ -740,8 +892,9 @@ function Approval({ card, id, hostId, workspaceId, colors, busy, connected, run,
 const MatterBoardCardView = memo(function MatterBoardCardView({
   card, hostId, platform, selected, compactActions, effectMode, theme, expanded, promptOpen,
   promptDraft, returnOpen, returnDraft, busy, connected, run, submitted, onToggle, onTogglePrompt, onPromptChange,
-  onSendPrompt, onToggleReturn, onReturnDraftChange, onSubmitReturn, onOpenAgent, onClearAttention, onComplete,
-  onArchive, onUnarchive, onAdoptRecommendation, onStopMatter, confirmingStop, moveUp, moveDown,
+  onSendPrompt, onToggleReturn, onReturnDraftChange, onSubmitReturn, onOpenAgent, onOpenEvidenceFile,
+  onOpenEvidenceDiff, onClearAttention, onComplete, onArchive, onUnarchive, onAdoptRecommendation, onStopMatter,
+  confirmingStop, moveUp, moveDown,
 }: {
   card: MatterCard;
   hostId: string;
@@ -767,6 +920,8 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
   onReturnDraftChange?: (text: string) => void;
   onSubmitReturn?: () => void;
   onOpenAgent(agentId: string, workspaceId: string): void;
+  onOpenEvidenceFile?: (filePath: string, workspaceId?: string) => void;
+  onOpenEvidenceDiff?: (workspaceId?: string) => void;
   onClearAttention(): void;
   onComplete(): void;
   onArchive(): void;
@@ -807,6 +962,7 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
   const [tasks, setTasks] = useState<TaskState | null>(null);
   const [archiveHovered, setArchiveHovered] = useState(false);
   const [evidenceFilesOpen, setEvidenceFilesOpen] = useState(false);
+  const [evidenceHoverKey, setEvidenceHoverKey] = useState<string | null>(null);
   useEffect(() => {
     setTasks(null);
     if (expanded && handle && connected && !card.archived && !isPeerWorkerGroup) {
@@ -905,6 +1061,10 @@ const MatterBoardCardView = memo(function MatterBoardCardView({
             evidence={evidenceSummary}
             expanded={evidenceFilesOpen}
             onToggleFiles={() => setEvidenceFilesOpen((prev) => !prev)}
+            onOpenFile={onOpenEvidenceFile ? (filePath) => onOpenEvidenceFile(filePath, card.workspaceId) : undefined}
+            onOpenDiff={onOpenEvidenceDiff ? () => onOpenEvidenceDiff(card.workspaceId) : undefined}
+            hoveredKey={evidenceHoverKey}
+            onHoverKey={setEvidenceHoverKey}
             colors={colors}
             t={t}
           />
@@ -1280,6 +1440,39 @@ export function createMatterBoardPanel(client: PluginClientContext) {
       }
     }
 
+    function handleOpenEvidenceFile(filePath: string, targetWorkspace = workspaceId) {
+      const openError = () => toast.error(t("openEvidenceFileError"));
+      if (typeof openWorkspaceFileInMainPane !== "function") {
+        openError();
+        return;
+      }
+      openWorkspaceFileInMainPane(client, {
+        path: filePath,
+        targetWorkspaceId: targetWorkspace || workspaceId,
+        currentWorkspaceId: workspaceId,
+        hostId: host.id,
+        hideExplorer: layout.compact,
+        navigation,
+        onError: openError,
+      });
+    }
+
+    function handleOpenEvidenceDiff(targetWorkspace = workspaceId) {
+      const openError = () => toast.error(t("openEvidenceDiffError"));
+      if (typeof openWorkspaceDiffInMainPane !== "function") {
+        openError();
+        return;
+      }
+      openWorkspaceDiffInMainPane(client, {
+        targetWorkspaceId: targetWorkspace || workspaceId,
+        currentWorkspaceId: workspaceId,
+        hostId: host.id,
+        hideExplorer: layout.compact,
+        navigation,
+        onError: openError,
+      });
+    }
+
     function toggleFilterMenu(kind: BoardFilterMenuKind) {
       setOpenFilterMenu((prev) => (prev === kind ? null : kind));
     }
@@ -1652,6 +1845,8 @@ export function createMatterBoardPanel(client: PluginClientContext) {
       cardsByAgentId,
       run,
       handleOpenAgent,
+      handleOpenEvidenceFile,
+      handleOpenEvidenceDiff,
       handleSendPrompt,
       handleReturnDeliverable,
       resolveMatter,
@@ -1674,6 +1869,22 @@ export function createMatterBoardPanel(client: PluginClientContext) {
       };
     }
     const stableOpenAgent = stableOpenAgentRef.current;
+
+    const stableOpenEvidenceFileRef = useRef<((filePath: string, targetWorkspace?: string) => void) | null>(null);
+    if (!stableOpenEvidenceFileRef.current) {
+      stableOpenEvidenceFileRef.current = (filePath, targetWorkspace) => {
+        latestPanelRef.current?.handleOpenEvidenceFile(filePath, targetWorkspace);
+      };
+    }
+    const stableOpenEvidenceFile = stableOpenEvidenceFileRef.current;
+
+    const stableOpenEvidenceDiffRef = useRef<((targetWorkspace?: string) => void) | null>(null);
+    if (!stableOpenEvidenceDiffRef.current) {
+      stableOpenEvidenceDiffRef.current = (targetWorkspace) => {
+        latestPanelRef.current?.handleOpenEvidenceDiff(targetWorkspace);
+      };
+    }
+    const stableOpenEvidenceDiff = stableOpenEvidenceDiffRef.current;
 
     const cardHandlersRef = useRef<Map<string, CardCallbackBag> | null>(null);
     if (!cardHandlersRef.current) {
@@ -2239,6 +2450,8 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                             onReturnDraftChange={callbacks.onReturnDraftChange}
                             onSubmitReturn={callbacks.onSubmitReturn}
                             onOpenAgent={stableOpenAgent}
+                            onOpenEvidenceFile={stableOpenEvidenceFile}
+                            onOpenEvidenceDiff={stableOpenEvidenceDiff}
                             onClearAttention={callbacks.onClearAttention}
                             onComplete={callbacks.onComplete}
                             onArchive={callbacks.onArchive}
@@ -2520,5 +2733,13 @@ const styles = StyleSheet.create({
   evidenceFilePillText: { fontSize: 10, lineHeight: 14, fontWeight: "500", fontVariant: ["tabular-nums"] },
   evidenceSummary: { flex: 1, minWidth: 80, fontSize: 10.5, lineHeight: 14 },
   evidenceFilesList: { borderLeftWidth: 2, paddingLeft: 7, gap: 1.5, marginTop: 1 },
+  evidenceFileBtn: {
+    alignSelf: "flex-start",
+    maxWidth: "100%",
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+    borderRadius: 4,
+  },
   evidenceFilePath: { fontSize: 10.5, lineHeight: 14 },
+  evidenceFilePathHovered: { textDecorationLine: "underline" },
 });

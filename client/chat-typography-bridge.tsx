@@ -1,40 +1,47 @@
 import { useEffect, useRef } from "react";
 import { useSettings, type PluginChatFooterItemProps } from "@getpaseo/plugin/client";
 import {
-  chatTypographySettings,
   defaultChatTypographyPrefs,
+  resolveEffectiveChatTypographyPrefs,
   type ChatTypographyPrefs,
 } from "../shared/chat-typography-settings";
+import {
+  extractChatTypographyPrefs,
+  preferencesSettings,
+} from "../shared/preferences-settings";
 import { acquireChatTypographyConsumer } from "./host-compat";
 
 export function useChatTypographyPrefs(): ChatTypographyPrefs {
-  const state = useSettings(chatTypographySettings);
-  return state.status === "ready" ? state.values : defaultChatTypographyPrefs;
+  const state = useSettings(preferencesSettings);
+  return state.status === "ready"
+    ? extractChatTypographyPrefs(state.values)
+    : defaultChatTypographyPrefs;
 }
 
-export function useSyncChatTypography(prefs: ChatTypographyPrefs, platform?: string): void {
+export function useSyncChatTypography(
+  prefs: ChatTypographyPrefs,
+  platform?: string,
+  ready = true,
+): void {
   const consumerRef = useRef<ReturnType<typeof acquireChatTypographyConsumer> | null>(null);
-  const enabledOnPlatform = !platform || platform === "web";
+  const shouldSync = ready && (!platform || platform === "web");
+  const effectivePrefs = resolveEffectiveChatTypographyPrefs(prefs);
 
   useEffect(() => {
-    if (!enabledOnPlatform) {
+    if (!shouldSync) {
       consumerRef.current?.release();
       consumerRef.current = null;
       return;
     }
     if (!consumerRef.current) {
-      consumerRef.current = acquireChatTypographyConsumer(prefs);
+      consumerRef.current = acquireChatTypographyConsumer(effectivePrefs);
     } else {
-      consumerRef.current.update(prefs);
+      consumerRef.current.update(effectivePrefs);
     }
   }, [
-    enabledOnPlatform,
-    prefs.enabled,
-    prefs.density,
-    prefs.quietProcessRails,
-    prefs.distinctLinks,
-    prefs.compactUserBubble,
-    prefs.compactTablesAndCode,
+    shouldSync,
+    effectivePrefs.enabled,
+    effectivePrefs.density,
   ]);
 
   useEffect(() => {
@@ -46,7 +53,9 @@ export function useSyncChatTypography(prefs: ChatTypographyPrefs, platform?: str
 }
 
 export function ChatTypographyBridge({ layout }: PluginChatFooterItemProps) {
-  const prefs = useChatTypographyPrefs();
-  useSyncChatTypography(prefs, layout.platform);
+  const state = useSettings(preferencesSettings);
+  const ready = state.status === "ready";
+  const prefs = ready ? extractChatTypographyPrefs(state.values) : defaultChatTypographyPrefs;
+  useSyncChatTypography(prefs, layout.platform, ready);
   return null;
 }

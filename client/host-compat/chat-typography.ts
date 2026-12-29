@@ -10,10 +10,6 @@ export const CHAT_TYPOGRAPHY_STYLE_ID = "paseo-prism-chat-typography";
 const DEFAULT_CHAT_TYPOGRAPHY_PREFS: Readonly<ChatTypographyPrefs> = {
   enabled: true,
   density: "efficient",
-  quietProcessRails: true,
-  distinctLinks: true,
-  compactUserBubble: true,
-  compactTablesAndCode: true,
 };
 
 interface DensityMetrics {
@@ -132,13 +128,8 @@ export function normalizeChatTypographyPrefs(
       ? prefs.density
       : DEFAULT_CHAT_TYPOGRAPHY_PREFS.density;
   return {
-    enabled: prefs?.enabled ?? DEFAULT_CHAT_TYPOGRAPHY_PREFS.enabled,
+    enabled: typeof prefs?.enabled === "boolean" ? prefs.enabled : DEFAULT_CHAT_TYPOGRAPHY_PREFS.enabled,
     density,
-    quietProcessRails: prefs?.quietProcessRails ?? DEFAULT_CHAT_TYPOGRAPHY_PREFS.quietProcessRails,
-    distinctLinks: prefs?.distinctLinks ?? DEFAULT_CHAT_TYPOGRAPHY_PREFS.distinctLinks,
-    compactUserBubble: prefs?.compactUserBubble ?? DEFAULT_CHAT_TYPOGRAPHY_PREFS.compactUserBubble,
-    compactTablesAndCode:
-      prefs?.compactTablesAndCode ?? DEFAULT_CHAT_TYPOGRAPHY_PREFS.compactTablesAndCode,
   };
 }
 
@@ -147,6 +138,7 @@ export function buildChatTypographyCss(prefsInput?: Partial<ChatTypographyPrefs>
   if (!prefs.enabled) return "";
 
   const m = DENSITY_METRICS[prefs.density];
+  const isCompactDensity = prefs.density !== "balanced";
   const sections: string[] = [];
 
   sections.push(`
@@ -278,8 +270,7 @@ ${ASSISTANT_TEXT} :not(a):not([data-paseo-markdown-tag="pre"]) > code {
 }
 `);
 
-  if (prefs.distinctLinks) {
-    sections.push(`
+  sections.push(`
 /* 3-track link distinction: external (soft accent + arrow), local file (neutral mono chip), anchor (dashed) */
 ${ASSISTANT_TEXT} a[href^="http://"],
 ${ASSISTANT_TEXT} a[href^="https://"],
@@ -347,9 +338,8 @@ ${ASSISTANT_TEXT} a[href^="#"]:hover {
   color: var(--prism-accent) !important;
 }
 `);
-  }
 
-  if (prefs.compactTablesAndCode) {
+  if (isCompactDensity) {
     sections.push(`
 /* Compact tables & fenced code blocks (Paseo renders code blocks via data-paseo-markdown-tag="pre") */
 ${ASSISTANT_TEXT} table {
@@ -400,8 +390,7 @@ ${ASSISTANT_TEXT} tbody tr:hover td {
 `);
   }
 
-  if (prefs.quietProcessRails) {
-    sections.push(`
+  sections.push(`
 /* Tier 3 process rails: flush-aligned with prose baseline; 1.5px left rail on collapsed top-level rows only (opacity 1) */
 [data-testid="tool-call-group"],
 [data-testid="tool-call-badge"],
@@ -435,9 +424,8 @@ ${ASSISTANT_TEXT} tbody tr:hover td {
   font-variant-numeric: tabular-nums;
 }
 `);
-  }
 
-  if (prefs.compactUserBubble) {
+  if (isCompactDensity) {
     sections.push(`
 /* Slim user bubble harmonized with Prism QuotedUserMessageCard */
 ${USER_BUBBLE} {
@@ -515,8 +503,36 @@ export function createChatTypographyController(): ChatTypographyController {
   };
 }
 
+interface ActiveTypographyConsumer {
+  readonly prefs: ChatTypographyPrefs;
+  readonly docInput?: Document | WebDomDocumentLike | null;
+}
+
 let sharedController: ChatTypographyController | null = null;
-const activeBridgeConsumers = new Set<symbol>();
+const activeBridgeConsumers = new Map<symbol, ActiveTypographyConsumer>();
+
+function getLatestActiveConsumer(): ActiveTypographyConsumer | null {
+  let latest: ActiveTypographyConsumer | null = null;
+  for (const entry of activeBridgeConsumers.values()) {
+    latest = entry;
+  }
+  return latest;
+}
+
+function syncActiveBridgeConsumers(): boolean {
+  const latest = getLatestActiveConsumer();
+  if (!latest) {
+    if (sharedController) {
+      sharedController.dispose();
+      sharedController = null;
+    }
+    return false;
+  }
+  if (!sharedController) {
+    sharedController = createChatTypographyController();
+  }
+  return sharedController.sync(latest.prefs, latest.docInput);
+}
 
 export function acquireChatTypographyConsumer(
   prefs: Partial<ChatTypographyPrefs> | null | undefined,
@@ -526,29 +542,28 @@ export function acquireChatTypographyConsumer(
   release(): void;
 } {
   const token = Symbol("prism-chat-typography-consumer");
-  activeBridgeConsumers.add(token);
-  if (!sharedController) {
-    sharedController = createChatTypographyController();
-  }
-  sharedController.sync(prefs, docInput);
+  activeBridgeConsumers.set(token, {
+    prefs: normalizeChatTypographyPrefs(prefs),
+    docInput,
+  });
+  syncActiveBridgeConsumers();
 
   let released = false;
   return {
     update(nextPrefs) {
       if (released) return false;
-      if (!sharedController) {
-        sharedController = createChatTypographyController();
-      }
-      return sharedController.sync(nextPrefs, docInput);
+      activeBridgeConsumers.delete(token);
+      activeBridgeConsumers.set(token, {
+        prefs: normalizeChatTypographyPrefs(nextPrefs),
+        docInput,
+      });
+      return syncActiveBridgeConsumers();
     },
     release() {
       if (released) return;
       released = true;
       activeBridgeConsumers.delete(token);
-      if (activeBridgeConsumers.size === 0 && sharedController) {
-        sharedController.dispose();
-        sharedController = null;
-      }
+      syncActiveBridgeConsumers();
     },
   };
 }

@@ -1,8 +1,19 @@
 import { companionIcons, inlineSvgMarkup } from "../icons.ts";
-import { pauseDomObserverDuring, subscribeDomMutations } from "./dom-observer.ts";
+import {
+  isTransparentCssColor,
+  parseCssColorTuple,
+  resolveSafeSurfaceRgb,
+  type SurfaceFallbackOptions,
+} from "./color.ts";
+import {
+  isIgnorableChatStreamingMutation,
+  pauseDomObserverDuring,
+  subscribeDomMutations,
+} from "./dom-observer.ts";
 import {
   getComputedWebStyle,
   getWebDocument,
+  getWebWindow,
   isWebElement,
   nearestWebElement,
   type WebDomDocumentLike,
@@ -549,50 +560,14 @@ ${HOST_SELECTORS.modalDialog}:has(${HOST_SELECTORS.visualModalBody}, ${HOST_SELE
 
 function isUsableColor(value: string | undefined | null): value is string {
   if (!value) return false;
-  const trimmed = value.trim().toLowerCase();
-  if (!trimmed || trimmed === "none" || trimmed === "transparent") return false;
-  if (/^rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)$/.test(trimmed)) return false;
-  return true;
-}
-
-function parseRgbTuple(color: string | null | undefined): [number, number, number, number] | null {
-  if (!color) return null;
-  const trimmed = color.trim().toLowerCase();
-  const rgbMatch = trimmed.match(
-    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/,
-  );
-  if (rgbMatch) {
-    return [
-      Number(rgbMatch[1]),
-      Number(rgbMatch[2]),
-      Number(rgbMatch[3]),
-      rgbMatch[4] === undefined ? 1 : Number(rgbMatch[4]),
-    ];
-  }
-  const hexMatch = trimmed.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/);
-  if (hexMatch) {
-    const raw = hexMatch[1];
-    if (raw.length === 3) {
-      return [
-        Number.parseInt(raw[0] + raw[0], 16),
-        Number.parseInt(raw[1] + raw[1], 16),
-        Number.parseInt(raw[2] + raw[2], 16),
-        1,
-      ];
-    }
-    return [
-      Number.parseInt(raw.slice(0, 2), 16),
-      Number.parseInt(raw.slice(2, 4), 16),
-      Number.parseInt(raw.slice(4, 6), 16),
-      1,
-    ];
-  }
-  return null;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return !isTransparentCssColor(trimmed);
 }
 
 export function isNeutralGrayColor(color: string | null | undefined): boolean {
   if (!isUsableColor(color)) return true;
-  const parsed = parseRgbTuple(color);
+  const parsed = parseCssColorTuple(color);
   if (!parsed) return false;
   const [red, green, blue, alpha] = parsed;
   if (!Number.isFinite(alpha) || alpha <= 0.01) return true;
@@ -612,8 +587,8 @@ function toHexByte(num: number): string {
 }
 
 function mixOpaqueHex(
-  surface: [number, number, number],
-  accent: [number, number, number],
+  surface: readonly [number, number, number],
+  accent: readonly [number, number, number],
   ratio: number,
 ): string {
   const inv = 1 - ratio;
@@ -624,16 +599,17 @@ function mixOpaqueHex(
 }
 
 function colorLuminance(hex: string): number {
-  const [red, green, blue] = parseRgbTuple(hex)!.slice(0, 3).map((channel) => {
+  const parsed = parseCssColorTuple(hex) ?? [0, 0, 0, 1];
+  const [red, green, blue] = parsed.slice(0, 3).map((channel) => {
     const norm = channel / 255;
     return norm <= 0.04045 ? norm / 12.92 : ((norm + 0.055) / 1.055) ** 2.4;
   });
   return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
 }
 
-function readableAccent(accent: [number, number, number], bg: string): string {
+function readableAccent(accent: readonly [number, number, number], bg: string): string {
   const base = colorLuminance(bg) + 0.05;
-  const target: [number, number, number] = base >= 0.225 ? [0, 0, 0] : [255, 255, 255];
+  const target: readonly [number, number, number] = base >= 0.225 ? [0, 0, 0] : [255, 255, 255];
   for (let step = 0; step < 20; step += 1) {
     const candidate = mixOpaqueHex(accent, target, step / 20);
     const ratio = (colorLuminance(candidate) + 0.05) / base;
@@ -653,14 +629,15 @@ export interface OpaqueActivePillTokens {
 export function buildOpaqueActivePillTokens(
   accentColor: string,
   surfaceColor?: string | null,
+  fallback?: string | null | SurfaceFallbackOptions,
 ): OpaqueActivePillTokens & { readonly fg: string; readonly hoverFg: string } {
-  const parsedSurface = parseRgbTuple(surfaceColor);
-  const surface: [number, number, number] =
-    parsedSurface && parsedSurface[3] >= 0.9
-      ? [parsedSurface[0], parsedSurface[1], parsedSurface[2]]
-      : [255, 255, 255];
-  const parsedAccent = parseRgbTuple(accentColor) ?? [37, 99, 235, 1];
-  const accent: [number, number, number] = [parsedAccent[0], parsedAccent[1], parsedAccent[2]];
+  const surface = resolveSafeSurfaceRgb(surfaceColor, fallback);
+  const parsedAccent = parseCssColorTuple(accentColor) ?? [37, 99, 235, 1];
+  const accent: readonly [number, number, number] = [
+    parsedAccent[0],
+    parsedAccent[1],
+    parsedAccent[2],
+  ];
   const luma = (0.299 * surface[0] + 0.587 * surface[1] + 0.114 * surface[2]) / 255;
   const dark = luma < 0.45;
   const bg = mixOpaqueHex(surface, accent, dark ? 0.16 : 0.09);
@@ -705,6 +682,88 @@ function inferStatusAccentFromText(text: string): string | null {
   return null;
 }
 
+const DARK_THEME_TOKEN_RE = /(?:^|[\s_-])dark(?:$|[\s_-])/;
+const LIGHT_THEME_TOKEN_RE = /(?:^|[\s_-])light(?:$|[\s_-])/;
+
+function detectDarkThemeFromAttrOrClass(element: WebDomElementLike | null | undefined): boolean | null {
+  if (!element) return null;
+  const dataTheme = (element.getAttribute?.("data-theme") ?? "").trim().toLowerCase();
+  if (dataTheme) {
+    if (DARK_THEME_TOKEN_RE.test(dataTheme)) return true;
+    if (LIGHT_THEME_TOKEN_RE.test(dataTheme)) return false;
+  }
+  const className = (element.getAttribute?.("class") ?? "").trim().toLowerCase();
+  if (className) {
+    const tokens = className.split(/\s+/);
+    if (tokens.includes("dark") || tokens.includes("theme-dark")) return true;
+    if (tokens.includes("light") || tokens.includes("theme-light")) return false;
+  }
+  return null;
+}
+
+function isDarkDocumentTheme(
+  element: WebDomElementLike,
+  doc: WebDomDocumentLike,
+  scope?: unknown,
+): boolean {
+  let current: WebDomElementLike | null | undefined = element;
+  let hops = 0;
+  while (current && hops < 16) {
+    const detected = detectDarkThemeFromAttrOrClass(current);
+    if (detected !== null) return detected;
+    current = current.parentElement;
+    hops += 1;
+  }
+  for (const root of [doc.body, doc.documentElement]) {
+    const detected = detectDarkThemeFromAttrOrClass(root);
+    if (detected !== null) return detected;
+  }
+  for (const node of [doc.documentElement, doc.body, element]) {
+    if (!node) continue;
+    const style = getComputedWebStyle(node, scope);
+    if (!style) continue;
+    const scheme = (style.colorScheme ?? style["color-scheme"] ?? "").trim().toLowerCase();
+    if (!scheme) continue;
+    const hasDark = /\bdark\b/.test(scheme);
+    const hasLight = /\blight\b/.test(scheme);
+    if (hasDark && !hasLight) return true;
+    if (hasLight && !hasDark) return false;
+  }
+  for (const node of [doc.body, doc.documentElement]) {
+    if (!node) continue;
+    const style = getComputedWebStyle(node, scope);
+    if (!style) continue;
+    const fg = parseCssColorTuple(style.color);
+    if (fg && fg[3] >= 0.5) {
+      const fgLuma = (0.299 * fg[0] + 0.587 * fg[1] + 0.114 * fg[2]) / 255;
+      if (fgLuma >= 0.55) return true;
+      if (fgLuma <= 0.45) return false;
+    }
+  }
+  const win = doc.defaultView ?? getWebWindow(scope, doc);
+  if (typeof win?.matchMedia === "function") {
+    try {
+      if (win.matchMedia("(prefers-color-scheme: dark)")?.matches) return true;
+    } catch {
+      // Ignore matchMedia errors in partial mock environments.
+    }
+  }
+  return false;
+}
+
+function readComputedCssVar(
+  style: Record<string, string> | null,
+  name: string,
+): string | undefined {
+  if (!style) return undefined;
+  const withGetter = style as unknown as { getPropertyValue?: (prop: string) => string };
+  if (typeof withGetter.getPropertyValue === "function") {
+    const val = withGetter.getPropertyValue(name);
+    if (val) return val;
+  }
+  return style[name];
+}
+
 function resolveOpaqueSurfaceColor(
   element: WebDomElementLike,
   doc: WebDomDocumentLike,
@@ -714,16 +773,22 @@ function resolveOpaqueSurfaceColor(
   let hops = 0;
   while (current && hops < 16) {
     const bg = getComputedWebStyle(current, scope)?.backgroundColor;
-    const parsed = parseRgbTuple(bg);
+    const parsed = parseCssColorTuple(bg);
     if (typeof bg === "string" && parsed && parsed[3] >= 0.95) return bg;
     current = current.parentElement ?? null;
     hops += 1;
   }
   for (const fallback of [doc.body, doc.documentElement]) {
     if (!fallback) continue;
-    const bg = getComputedWebStyle(fallback, scope)?.backgroundColor;
-    const parsed = parseRgbTuple(bg);
+    const style = getComputedWebStyle(fallback, scope);
+    const bg = style?.backgroundColor;
+    const parsed = parseCssColorTuple(bg);
     if (typeof bg === "string" && parsed && parsed[3] >= 0.95) return bg;
+    for (const cssVar of ["--colors-surface0", "--colors-surface1", "--colors-background"]) {
+      const rawVar = readComputedCssVar(style, cssVar);
+      const parsedVar = parseCssColorTuple(rawVar);
+      if (typeof rawVar === "string" && parsedVar && parsedVar[3] >= 0.95) return rawVar;
+    }
   }
   return null;
 }
@@ -744,7 +809,8 @@ function applyActivePillTone(
     element.setAttribute?.(PILL_TONE_ATTR, "active");
   }
   const surface = resolveOpaqueSurfaceColor(element, doc, scope);
-  const tokens = buildOpaqueActivePillTokens(accent, surface);
+  const dark = isDarkDocumentTheme(element, doc, scope);
+  const tokens = buildOpaqueActivePillTokens(accent, surface, { dark });
   setStylePropIfChanged(element, PILL_ACCENT_VAR, tokens.fg);
   setStylePropIfChanged(element, PILL_HOVER_ACCENT_VAR, tokens.hoverFg);
   setStylePropIfChanged(element, PILL_BG_VAR, tokens.bg);
@@ -946,6 +1012,7 @@ function mountPillHarmonyInstance(doc: WebDomDocumentLike, scope?: unknown): () 
 
   const combinedSelector = `${HOST_SELECTORS.subagentHeader}, ${HOST_SELECTORS.parentAgentPill}`;
   const affectsPills = (record: MutationRecord): boolean => {
+    if (isIgnorableChatStreamingMutation(record)) return false;
     const target = nearestWebElement(record.target);
     if (!target) return false;
     if (target.closest?.(combinedSelector)) return true;
@@ -956,12 +1023,17 @@ function mountPillHarmonyInstance(doc: WebDomDocumentLike, scope?: unknown): () 
       }
       return false;
     }
-    return (
-      record.type === "childList" &&
-      Array.from(record.addedNodes ?? []).some((node) => {
-        return isWebElement(node) && Boolean(node.matches?.(combinedSelector) || node.querySelector?.(combinedSelector));
-      })
-    );
+    if (record.type === "childList") {
+      const matchesPillList = (nodes: Iterable<Node> | ArrayLike<Node> | null | undefined) =>
+        Array.from(nodes ?? []).some((node) => {
+          return (
+            isWebElement(node) &&
+            Boolean(node.matches?.(combinedSelector) || node.querySelector?.(combinedSelector))
+          );
+        });
+      return matchesPillList(record.addedNodes) || matchesPillList(record.removedNodes);
+    }
+    return false;
   };
 
   const unsubscribeObserver = subscribeDomMutations(

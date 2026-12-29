@@ -529,7 +529,7 @@ test("D6 Store stat-fingerprint: 正常落盘免全量重读，外部并发写�
 // ──────────────────────────────────────────────────────────────────────────────
 // Deliverable 3: L0 fallback guidance role alignment
 // ──────────────────────────────────────────────────────────────────────────────
-test("D3: L0 原生回退提示词不再写死 matter.role=lead，按角色区分 lead/worker 且保持精简", () => {
+test("D3: L0/L1 派发提示词移除冗长 create_agent 回退手册，按角色区分 lead/worker 且保持精简", () => {
   const settings = normalizeOrchestrationSettings({ enableOrchestration: true, maxL2Concurrency: 3 });
   const l0Guidance = buildSmartDispatchGuidance(
     {
@@ -549,9 +549,10 @@ test("D3: L0 原生回退提示词不再写死 matter.role=lead，按角色区�
     l0Guidance.includes(`"matter.role": "lead", "${MATTER_ROOT_AGENT_ID_LABEL}": "root-l0"`),
     false,
   );
-  assert.ok(l0Guidance.includes(`"matter.role": "lead" | "worker"`));
-  assert.ok(l0Guidance.includes(`"${MATTER_ROOT_AGENT_ID_LABEL}": "root-l0"`));
-  assert.ok(l0Guidance.includes(`"${MATTER_PARENT_LEAD_ID_LABEL}": "root-l0"`));
+  assert.ok(l0Guidance.includes(`role="worker"`));
+  assert.ok(l0Guidance.includes(`role="lead"`));
+  assert.ok(l0Guidance.includes("create_agent"));
+  assert.equal(l0Guidance.includes("get_agent_status"), false);
 
   const l1Guidance = buildLeadParallelGuidance(
     {
@@ -567,9 +568,9 @@ test("D3: L0 原生回退提示词不再写死 matter.role=lead，按角色区�
     },
     settings,
   );
-  assert.ok(
-    l1Guidance.includes(`"matter.role": "worker", "${MATTER_PARENT_LEAD_ID_LABEL}": "lead-1"`),
-  );
+  assert.ok(l1Guidance.includes(`role="worker"`));
+  assert.ok(l1Guidance.includes("create_agent"));
+  assert.equal(l1Guidance.includes("get_agent_status"), false);
 });
 
 // ──────────────────────────────────────────────────────────────────────────────

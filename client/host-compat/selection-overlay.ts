@@ -12,9 +12,54 @@ import { acquireLease } from "./lease.ts";
 import { HOST_SELECTORS } from "./selectors.ts";
 
 export const SELECTION_OVERLAY_ID = "paseo-companion-selection-bar";
+export const SELECTION_OVERLAY_SAFE_MARGIN_PX = 12;
+const DEFAULT_ESTIMATED_BAR_WIDTH_PX = 290;
 const SELECTION_DISPATCHER_LEASE_KEY = "selection-overlay:dispatcher";
 const SELECTION_TEST_ID = "paseo-selection-cite-bar";
 const EXCLUDED_SELECTOR = `#${SELECTION_OVERLAY_ID}, textarea, input, [contenteditable='true']`;
+
+export interface SelectionOverlayLayoutInput {
+  readonly rectTop: number;
+  readonly rectLeft: number;
+  readonly viewportWidth: number;
+  readonly measuredWidth?: number;
+  readonly safeMargin?: number;
+}
+
+export interface SelectionOverlayLayout {
+  readonly safeMargin: number;
+  readonly maxWidth: number;
+  readonly effectiveWidth: number;
+  readonly left: number;
+  readonly top: number;
+}
+
+export function computeSelectionOverlayLayout(
+  input: SelectionOverlayLayoutInput,
+): SelectionOverlayLayout {
+  const safeMargin = Math.max(0, input.safeMargin ?? SELECTION_OVERLAY_SAFE_MARGIN_PX);
+  const viewportWidth =
+    Number.isFinite(input.viewportWidth) && input.viewportWidth > 0 ? input.viewportWidth : 1024;
+  const maxWidth = Math.max(0, Math.floor(viewportWidth - safeMargin * 2));
+  const measured =
+    typeof input.measuredWidth === "number" && Number.isFinite(input.measuredWidth) && input.measuredWidth > 0
+      ? input.measuredWidth
+      : 0;
+  const rawWidth = measured > 0 ? measured : Math.min(DEFAULT_ESTIMATED_BAR_WIDTH_PX, maxWidth);
+  const effectiveWidth = Math.min(rawWidth, maxWidth);
+  const maxLeft = Math.max(safeMargin, Math.floor(viewportWidth - effectiveWidth - safeMargin));
+  const rawLeft = Number.isFinite(input.rectLeft) ? input.rectLeft : safeMargin;
+  const left = Math.max(safeMargin, Math.min(Math.round(rawLeft), maxLeft));
+  const rawTop = Number.isFinite(input.rectTop) ? input.rectTop - 44 : safeMargin;
+  const top = Math.round(Math.max(safeMargin, rawTop));
+  return {
+    safeMargin,
+    maxWidth,
+    effectiveWidth: Math.round(effectiveWidth),
+    left,
+    top,
+  };
+}
 
 export interface SelectionOverlayThemeColors {
   readonly accent: string;
@@ -94,6 +139,9 @@ function styleButton(
   button.style.cursor = "pointer";
   button.style.whiteSpace = "nowrap";
   button.style.lineHeight = "1.2";
+  button.style.maxWidth = "100%";
+  button.style.minWidth = "0";
+  button.style.boxSizing = "border-box";
 }
 
 function mountDispatcher(doc: WebDomDocumentLike, win: WebDomWindowLike): SelectionDispatcher & {
@@ -152,7 +200,8 @@ function mountDispatcher(doc: WebDomDocumentLike, win: WebDomWindowLike): Select
       bar.style.padding = "5px";
       bar.style.borderRadius = "9px";
       bar.style.boxShadow = "0 8px 24px rgba(0,0,0,0.18)";
-      bar.style.top = `${Math.round(Math.max(12, rect.top - 44))}px`;
+      bar.style.boxSizing = "border-box";
+      bar.style.top = `${Math.round(Math.max(SELECTION_OVERLAY_SAFE_MARGIN_PX, rect.top - 44))}px`;
     }
     bindUpdate(() => {
       const colors = owner.getColors();
@@ -163,11 +212,28 @@ function mountDispatcher(doc: WebDomDocumentLike, win: WebDomWindowLike): Select
     });
 
     const positionBar = () => {
-      const measured = bar.getBoundingClientRect?.().width ?? 0;
-      const width = Math.max(290, measured);
       const viewportWidth = win.innerWidth ?? 1024;
-      const left = Math.min(Math.max(12, rect.left), Math.max(12, viewportWidth - width - 12));
-      if (bar.style) bar.style.left = `${Math.round(left)}px`;
+      const preMaxWidth = Math.max(
+        0,
+        Math.floor(viewportWidth - SELECTION_OVERLAY_SAFE_MARGIN_PX * 2),
+      );
+      if (bar.style) {
+        bar.style.maxWidth = `${preMaxWidth}px`;
+        bar.style.left = `${SELECTION_OVERLAY_SAFE_MARGIN_PX}px`;
+      }
+      const measured = bar.getBoundingClientRect?.().width ?? 0;
+      const layout = computeSelectionOverlayLayout({
+        rectTop: rect.top,
+        rectLeft: rect.left,
+        viewportWidth,
+        measuredWidth: measured,
+        safeMargin: SELECTION_OVERLAY_SAFE_MARGIN_PX,
+      });
+      if (bar.style) {
+        bar.style.maxWidth = `${layout.maxWidth}px`;
+        bar.style.left = `${layout.left}px`;
+        bar.style.top = `${layout.top}px`;
+      }
     };
 
     const setButtonIconLabel = (
@@ -196,6 +262,9 @@ function mountDispatcher(doc: WebDomDocumentLike, win: WebDomWindowLike): Select
       row.style.display = "flex";
       row.style.alignItems = "center";
       row.style.gap = "5px";
+      row.style.flexWrap = "wrap";
+      row.style.maxWidth = "100%";
+      row.style.boxSizing = "border-box";
     }
 
     const citeBtn = doc.createElement("button");
@@ -223,6 +292,9 @@ function mountDispatcher(doc: WebDomDocumentLike, win: WebDomWindowLike): Select
         noteRow.style.display = "flex";
         noteRow.style.alignItems = "center";
         noteRow.style.gap = "5px";
+        noteRow.style.flexWrap = "wrap";
+        noteRow.style.maxWidth = "100%";
+        noteRow.style.boxSizing = "border-box";
       }
 
       const input = doc.createElement!("input");
@@ -233,7 +305,11 @@ function mountDispatcher(doc: WebDomDocumentLike, win: WebDomWindowLike): Select
         input.setAttribute?.("aria-label", labels.noteAriaLabel);
       });
       if (input.style) {
-        input.style.width = "210px";
+        input.style.flex = "1 1 auto";
+        input.style.width = "min(210px, 100%)";
+        input.style.minWidth = "0";
+        input.style.maxWidth = "100%";
+        input.style.boxSizing = "border-box";
         input.style.borderRadius = "6px";
         input.style.padding = "5px 8px";
         input.style.fontSize = "12px";

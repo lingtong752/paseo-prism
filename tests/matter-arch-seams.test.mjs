@@ -274,7 +274,7 @@ test("multi-peer matter: resolveMatter rejects when sibling peer is running, arc
   }
 });
 
-test("matter tools: spawn ensures store loaded, enforces maxL1Concurrency with activeChildren slots, and allows cross-workspace matter_update/clear_attention by L0 ancestor only", async () => {
+test("matter tools: spawn ensures store loaded, enforces maxL1Concurrency with activeChildren slots, and allows cross-workspace matter_update (including clearAttention) by L0 ancestor only", async () => {
   const root = makeAgent({ id: "l0-root", workspaceId: "ws-a", labels: { "matter.role": "root" } });
   const crossLead = makeAgent({
     id: "l1-remote",
@@ -321,7 +321,8 @@ test("matter tools: spawn ensures store loaded, enforces maxL1Concurrency with a
   });
   const spawnTool = tools.find((item) => item.name === "matter_spawn_agent");
   const updateTool = tools.find((item) => item.name === "matter_update");
-  const clearTool = tools.find((item) => item.name === "matter_clear_attention");
+  assert.equal(tools.find((item) => item.name === "matter_clear_attention"), undefined);
+  assert.equal(tools.find((item) => item.name === "matter_get_config"), undefined);
 
   // 1. maxL1Concurrency blocks when l1-busy occupies the single slot and lists occupying children
   const capped = await spawnTool.execute(
@@ -330,13 +331,15 @@ test("matter tools: spawn ensures store loaded, enforces maxL1Concurrency with a
   );
   assert.equal(capped.isError, true);
   assert.equal(capped.structuredContent.code, "concurrency_limit");
+  assert.equal(capped.structuredContent.maxL1Concurrency, 1);
+  assert.equal(capped.structuredContent.maxL2Concurrency, 2);
   assert.equal(capped.structuredContent.activeChildren.length, 1);
   assert.equal(capped.structuredContent.activeChildren[0].agentId, "l1-busy");
   assert.match(capped.text, /Existing Busy Lead/);
   // Store must now be loaded even on first spawn call
   assert.equal(store.isLoaded(), true);
 
-  // 2. L0 in ws-a can matter_update & matter_clear_attention its cross-workspace L1 in ws-b
+  // 2. L0 in ws-a can matter_update & clearAttention its cross-workspace L1 in ws-b
   const updated = await updateTool.execute(
     {
       agentId: "l1-remote",
@@ -350,11 +353,12 @@ test("matter tools: spawn ensures store loaded, enforces maxL1Concurrency with a
   assert.equal(updated.isError, undefined);
   assert.equal(store.getMatterById("matter-cross")?.needsUser, true);
 
-  const cleared = await clearTool.execute(
-    { agentId: "l1-remote", matterId: "matter-cross" },
+  const cleared = await updateTool.execute(
+    { agentId: "l1-remote", matterId: "matter-cross", clearAttention: true },
     { agent: root, paseo, notifications },
   );
   assert.equal(cleared.isError, undefined);
+  assert.equal(cleared.structuredContent.cleared, true);
   assert.equal(store.getMatterById("matter-cross")?.needsUser, false);
 
   // 3. Unrelated agent in ws-b is still strictly rejected
@@ -362,6 +366,13 @@ test("matter tools: spawn ensures store loaded, enforces maxL1Concurrency with a
     () =>
       updateTool.execute(
         { agentId: "unrelated-b", summary: "hijack" },
+        { agent: root, paseo, notifications },
+      ),
+  );
+  await assert.rejects(
+    () =>
+      updateTool.execute(
+        { agentId: "unrelated-b", clearAttention: true },
         { agent: root, paseo, notifications },
       ),
   );
@@ -413,7 +424,7 @@ test("server visual toggle sync, worker prompt lean-down, and L1 lead side chat 
     try {
       const openHook = hooks.get("agent.open.before")[0];
 
-      // L2 worker omits VISUAL_DESIGN_PROMPT_HINT
+      // L2 worker mounts neither render_visual tool nor VISUAL_DESIGN_PROMPT_HINT
       const workerReq = {
         agentId: "l2-worker",
         workspaceId: "ws-1",
@@ -425,8 +436,60 @@ test("server visual toggle sync, worker prompt lean-down, and L1 lead side chat 
         capabilities: { tools: true, appendSystemPrompt: true },
       };
       const workerOut = await openHook({ request: workerReq }, { paseo });
-      assert.equal(workerOut.tools.some((t) => t.name === "render_visual"), true);
+      assert.equal(workerOut.tools.some((t) => t.name === "render_visual"), false);
       assert.equal((workerOut.appendSystemPrompt ?? []).some((s) => s.includes("render_visual")), false);
+
+      // L2 worker identified via metadata also omits render_visual tool & prompt hint
+      const workerMetaOut = await openHook(
+        {
+          request: {
+            ...workerReq,
+            agentId: "l2-worker-meta",
+            labels: {},
+            metadata: { "matter.role": "worker" },
+          },
+        },
+        { paseo },
+      );
+      assert.equal(workerMetaOut.tools.some((t) => t.name === "render_visual"), false);
+      assert.equal((workerMetaOut.appendSystemPrompt ?? []).some((s) => s.includes("render_visual")), false);
+
+      // L0 / normal session and L1 lead still mount render_visual tool & prompt hint
+      const normalOut = await openHook(
+        {
+          request: {
+            agentId: "main-root",
+            workspaceId: "ws-1",
+            cwd: "/tmp/ws-1",
+            purpose: "turn",
+            tools: [],
+            labels: {},
+            metadata: {},
+            capabilities: { tools: true, appendSystemPrompt: true },
+          },
+        },
+        { paseo },
+      );
+      assert.equal(normalOut.tools.some((t) => t.name === "render_visual"), true);
+      assert.equal((normalOut.appendSystemPrompt ?? []).some((s) => s.includes("render_visual")), true);
+
+      const leadOut = await openHook(
+        {
+          request: {
+            agentId: "l1-lead",
+            workspaceId: "ws-1",
+            cwd: "/tmp/ws-1",
+            purpose: "turn",
+            tools: [],
+            labels: { "matter.role": "lead" },
+            metadata: {},
+            capabilities: { tools: true, appendSystemPrompt: true },
+          },
+        },
+        { paseo },
+      );
+      assert.equal(leadOut.tools.some((t) => t.name === "render_visual"), true);
+      assert.equal((leadOut.appendSystemPrompt ?? []).some((s) => s.includes("render_visual")), true);
 
       // Side chat forked from L1 lead gets parent history tools
       const sideOut = await openHook(
@@ -445,6 +508,7 @@ test("server visual toggle sync, worker prompt lean-down, and L1 lead side chat 
         },
         { paseo },
       );
+      assert.equal(sideOut.tools.some((t) => t.name === "render_visual"), true);
       assert.equal(sideOut.tools.some((t) => t.name === "read_parent_history"), true);
       assert.equal(sideOut.tools.some((t) => t.name === "get_parent_latest_updates"), true);
 

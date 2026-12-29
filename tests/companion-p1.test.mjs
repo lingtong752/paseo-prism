@@ -439,7 +439,7 @@ test("resolveOrCreateSideChat 与 launchSideChat：已有空壳始终定位复�
   assert.equal(secondConcurrent.reused, true);
   existingTimelineEntries = [];
 
-  // 4. 通过 index.client.tsx 的 /side、/btw、Mod+Alt+A 验证 launchSideChat 行为
+  // 4. 通过 index.client.tsx 的 /side、Mod+Alt+A 验证 launchSideChat 行为（确认 /btw 已下线且 /visual-demo 保留）
   parentSeq = 25;
   const contributions = new Map();
   const toasts = [];
@@ -474,6 +474,9 @@ test("resolveOrCreateSideChat 与 launchSideChat：已有空壳始终定位复�
     "./client/messages": { prismMessages },
   });
   clientPlugin.default(client);
+  assert.equal(contributions.has("btw"), false);
+  assert.equal(contributions.has("side"), true);
+  assert.equal(contributions.has("visual-demo"), true);
 
   const parentSnapshot = {
     id: "main-1",
@@ -496,9 +499,9 @@ test("resolveOrCreateSideChat 与 launchSideChat：已有空壳始终定位复�
   assert.equal(opened.at(-1).id, "aside-reusable");
   assert.equal(toasts.length, 2);
 
-  // /btw 带具体提问：同样复用已有空旁聊并把问题发入其中（不留孤儿空壳）
+  // /side 带具体提问：同样复用已有空旁聊并把问题发入其中（不留孤儿空壳）
   parentSeq = 28;
-  await contributions.get("btw").onSubmit({ agent: parentSnapshot, args: "帮我检查日志", workspaceLayout: wsLayout, paseo });
+  await contributions.get("side").onSubmit({ agent: parentSnapshot, args: "帮我检查日志", workspaceLayout: wsLayout, paseo });
   assert.equal(createdCount, 2);
   assert.equal(opened.at(-1).id, "aside-reusable");
   assert.deepEqual(JSON.parse(JSON.stringify(metadataPatches.at(-1))), { id: "aside-reusable", patch: { [forkSeqKey]: 28 } });

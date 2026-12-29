@@ -16,7 +16,11 @@ import {
 } from "../../shared/matter-contracts.ts";
 import { MATTER_ID_LABEL, type DeliverableEvidence } from "../../shared/matter-domain.ts";
 import { extractCompletionConclusion } from "./activity-probe.ts";
-import { extractDeliverableEvidence, type TimelineEntryLike } from "./deliverable-evidence.ts";
+import {
+  extractDeliverableEvidence,
+  mergeDeliverableEvidence,
+  type TimelineEntryLike,
+} from "./deliverable-evidence.ts";
 import {
   extractParentId,
   fetchHostAgents,
@@ -30,6 +34,26 @@ import type { MatterBoardStore } from "./store.ts";
 const TTL_MS = 30 * 60_000;
 const DELIVERED_TTL_MS = 24 * 60 * 60_000;
 const MAX_DELIVERED_IDS = 500;
+const DEFAULT_TIMELINE_TIMEOUT_MS = 2500;
+const DEFAULT_APPEND_TIMEOUT_MS = 5_000;
+const DEFAULT_EVIDENCE_MAX_TURNS = 6;
+const DEFAULT_EVIDENCE_MAX_PAGES = 2;
+const DEFAULT_EVIDENCE_BUDGET_MS = 3000;
+const DEFAULT_MAX_RETRIES = 5;
+const DEFAULT_RETRY_BACKOFF_MS = 1000;
+const MAX_RETRY_BACKOFF_MS = 60_000;
+
+export interface BatchSettledEvent {
+  readonly batchId: string;
+  readonly parentAgentId: string;
+  readonly matterId: string | null;
+  readonly title: string;
+  readonly headline: string;
+  readonly outcome: "completed" | "failed";
+  readonly entries: readonly SubagentBatchEntry[];
+  readonly evidence: DeliverableEvidence;
+  readonly isPeerWorkerGroup: boolean;
+}
 
 export function pendingCompletionBatchesFilePath(): string {
   return join(prismPluginDataDir(), "pending-completion-batches.json");
@@ -44,16 +68,28 @@ export interface CompletionBatchesOptions {
   readonly ttlMs?: number;
   readonly deliveredTtlMs?: number;
   readonly hostCache?: Pick<HostAgentDirectoryCache, "isLiveSubscribed" | "getAllAgents">;
+  readonly timelineTimeoutMs?: number;
+  readonly appendTimeoutMs?: number;
+  readonly evidenceMaxTurns?: number;
+  readonly evidenceMaxPages?: number;
+  readonly evidenceBudgetMs?: number;
+  readonly evidenceLookbackMs?: number;
+  readonly maxRetries?: number;
+  readonly retryBackoffMs?: number;
+  readonly onBatchSettled?: (event: BatchSettledEvent) => void | Promise<void>;
 }
 
 export interface PersistedPendingBatch {
   readonly id: string;
   readonly parent: string;
   readonly matterId?: string | null;
+  readonly startedAt?: number;
   readonly updated: number;
   readonly revision: number;
   readonly accepting: boolean;
   readonly sealed: boolean;
+  readonly retryCount?: number;
+  readonly nextRetryAt?: number;
   readonly active: ReadonlyArray<readonly [string, string]>;
   readonly terminated: readonly string[];
   readonly entries: ReadonlyArray<readonly [string, SubagentBatchEntry]>;
@@ -74,6 +110,7 @@ interface Batch {
   parent: string;
   matterId: string | null;
   paseo: PaseoApi | null;
+  startedAt: number;
   updated: number;
   revision: number;
   active: Map<string, string>;
@@ -83,11 +120,111 @@ interface Batch {
   entries: Map<string, SubagentBatchEntry>;
   resultIds: Map<string, string>;
   sealed: boolean;
+  retryCount: number;
+  nextRetryAt: number;
   recovered?: boolean;
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parsePersistedEvidence(raw: unknown): DeliverableEvidence | undefined {
+  if (!isObjectRecord(raw)) return undefined;
+  const verificationStatus =
+    raw.verificationStatus === "passed" ||
+    raw.verificationStatus === "failed" ||
+    raw.verificationStatus === "unverified"
+      ? raw.verificationStatus
+      : null;
+  if (!verificationStatus) return undefined;
+  const changedFiles = Array.isArray(raw.changedFiles)
+    ? raw.changedFiles.filter((item): item is string => typeof item === "string" && item.trim().length > 0).slice(0, 20)
+    : [];
+  const commands = Array.isArray(raw.commands)
+    ? raw.commands.filter((item): item is string => typeof item === "string" && item.trim().length > 0).slice(0, 6)
+    : [];
+  const testSummary =
+    typeof raw.testSummary === "string" && raw.testSummary.trim().length > 0
+      ? raw.testSummary.trim()
+      : null;
+  return {
+    changedFiles,
+    commands,
+    testSummary,
+    verificationStatus,
+  };
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+function readTimelineEntryTimestampMs(entry: TimelineEntryLike | null | undefined): number | null {
+  if (!entry) return null;
+  const parseCandidate = (value: unknown): number | null => {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+    if (typeof value === "string" && value.trim()) {
+      const ms = Date.parse(value.trim());
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    }
+    return null;
+  };
+  const direct =
+    parseCandidate(entry.timestamp) ??
+    parseCandidate(entry.updatedAt) ??
+    parseCandidate(entry.createdAt);
+  if (direct !== null) return direct;
+  const item = entry.item;
+  if (!isObjectRecord(item)) return null;
+  return (
+    parseCandidate(item.timestamp) ??
+    parseCandidate(item.completedAt) ??
+    parseCandidate(item.updatedAt) ??
+    parseCandidate(item.startedAt) ??
+    parseCandidate(item.createdAt)
+  );
+}
+
+function trimTimelineEntriesToRecentTurns(
+  entries: readonly TimelineEntryLike[],
+  maxTurns: number,
+  requiredTurnId?: string | null,
+): readonly TimelineEntryLike[] {
+  if (entries.length === 0 || maxTurns <= 0) return entries;
+  const turnOrder: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const tid = typeof entry?.turnId === "string" ? entry.turnId.trim() : "";
+    if (!tid || seen.has(tid)) continue;
+    seen.add(tid);
+    turnOrder.push(tid);
+  }
+  if (turnOrder.length <= maxTurns) return entries;
+  const keptTurns = new Set(turnOrder.slice(-maxTurns));
+  if (requiredTurnId && requiredTurnId.trim()) {
+    keptTurns.add(requiredTurnId.trim());
+  }
+  return entries.filter((entry) => {
+    const tid = typeof entry?.turnId === "string" ? entry.turnId.trim() : "";
+    return !tid || keptTurns.has(tid);
+  });
 }
 
 function parsePersistedEntry(raw: unknown): SubagentBatchEntry | null {
@@ -111,6 +248,7 @@ function parsePersistedEntry(raw: unknown): SubagentBatchEntry | null {
     agentId: raw.agentId,
     workspaceId: raw.workspaceId,
     ...(typeof raw.matterId === "string" || raw.matterId === null ? { matterId: raw.matterId } : {}),
+    ...(typeof raw.resultId === "string" && raw.resultId.trim() ? { resultId: raw.resultId.trim() } : {}),
     title: raw.title,
     ...(isObjectRecord(raw.titleMessage) ? { titleMessage: raw.titleMessage as MatterGeneratedMessage } : {}),
     provider: raw.provider,
@@ -123,6 +261,7 @@ function parsePersistedEntry(raw: unknown): SubagentBatchEntry | null {
     ...(isObjectRecord(raw.excerptMessage) ? { excerptMessage: raw.excerptMessage as MatterGeneratedMessage } : {}),
     durationMs,
     finishedAt: raw.finishedAt,
+    ...(parsePersistedEvidence(raw.evidence) ? { evidence: parsePersistedEvidence(raw.evidence) } : {}),
   };
   return entry;
 }
@@ -170,10 +309,17 @@ function parsePersistedBatch(raw: unknown, forceSealed: boolean): PersistedPendi
     id: raw.id.trim(),
     parent: raw.parent.trim(),
     ...(parsedMatterId !== null ? { matterId: parsedMatterId } : {}),
+    ...(typeof raw.startedAt === "number" && Number.isFinite(raw.startedAt) ? { startedAt: raw.startedAt } : {}),
     updated: typeof raw.updated === "number" && Number.isFinite(raw.updated) ? raw.updated : Date.now(),
     revision: typeof raw.revision === "number" && Number.isFinite(raw.revision) ? raw.revision : 0,
     accepting: forceSealed ? false : raw.accepting === true,
     sealed: forceSealed || raw.sealed === true,
+    ...(typeof raw.retryCount === "number" && Number.isFinite(raw.retryCount) && raw.retryCount >= 0
+      ? { retryCount: Math.floor(raw.retryCount) }
+      : {}),
+    ...(typeof raw.nextRetryAt === "number" && Number.isFinite(raw.nextRetryAt) && raw.nextRetryAt >= 0
+      ? { nextRetryAt: raw.nextRetryAt }
+      : {}),
     active: forceSealed ? [] : active,
     terminated,
     entries,
@@ -196,6 +342,14 @@ export class CompletionBatches {
   private readonly now: () => number;
   private readonly ttlMs: number;
   private readonly deliveredTtlMs: number;
+  private readonly timelineTimeoutMs: number;
+  private readonly appendTimeoutMs: number;
+  private readonly evidenceMaxTurns: number;
+  private readonly evidenceMaxPages: number;
+  private readonly evidenceBudgetMs: number;
+  private readonly maxRetries: number;
+  private readonly retryBackoffMs: number;
+  private readonly onBatchSettled?: (event: BatchSettledEvent) => void | Promise<void>;
   private readonly persistToDisk: boolean;
   private readonly filePath: string;
   private readonly writer: SerializedJsonWriter | null;
@@ -216,6 +370,17 @@ export class CompletionBatches {
     this.now = options.now ?? Date.now;
     this.ttlMs = Math.max(1, options.ttlMs ?? TTL_MS);
     this.deliveredTtlMs = Math.max(this.ttlMs, options.deliveredTtlMs ?? DELIVERED_TTL_MS);
+    this.timelineTimeoutMs = Math.max(1, options.timelineTimeoutMs ?? DEFAULT_TIMELINE_TIMEOUT_MS);
+    this.appendTimeoutMs = Math.max(1, options.appendTimeoutMs ?? DEFAULT_APPEND_TIMEOUT_MS);
+    this.evidenceMaxTurns = Math.max(1, Math.floor(options.evidenceMaxTurns ?? DEFAULT_EVIDENCE_MAX_TURNS));
+    this.evidenceMaxPages = Math.max(1, Math.floor(options.evidenceMaxPages ?? DEFAULT_EVIDENCE_MAX_PAGES));
+    this.evidenceBudgetMs = Math.max(
+      this.timelineTimeoutMs,
+      options.evidenceBudgetMs ?? DEFAULT_EVIDENCE_BUDGET_MS,
+    );
+    this.maxRetries = Math.max(1, Math.floor(options.maxRetries ?? DEFAULT_MAX_RETRIES));
+    this.retryBackoffMs = Math.max(0, options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS);
+    this.onBatchSettled = options.onBatchSettled;
     this.persistToDisk = options.persist ?? (Boolean(options.filePath) || store.isPersistenceEnabled());
     this.filePath = options.filePath ?? pendingCompletionBatchesFilePath();
     this.writer = this.persistToDisk
@@ -256,10 +421,13 @@ export class CompletionBatches {
       id: batch.id,
       parent: batch.parent,
       ...(batch.matterId !== null ? { matterId: batch.matterId } : {}),
+      startedAt: batch.startedAt,
       updated: batch.updated,
       revision: batch.revision,
       accepting: batch.accepting,
       sealed: batch.sealed,
+      ...(batch.retryCount > 0 ? { retryCount: batch.retryCount } : {}),
+      ...(batch.nextRetryAt > 0 ? { nextRetryAt: batch.nextRetryAt } : {}),
       active: [...batch.active.entries()],
       terminated: [...batch.terminated],
       entries: [...batch.entries.entries()],
@@ -445,6 +613,7 @@ export class CompletionBatches {
         parent: candidate.parent,
         matterId: candidate.matterId ?? null,
         paseo: this.paseo,
+        startedAt: candidate.startedAt ?? candidate.updated,
         updated: candidate.updated,
         revision: candidate.revision,
         active: new Map(candidate.active),
@@ -454,6 +623,8 @@ export class CompletionBatches {
         entries: remainingEntries,
         resultIds: remainingResultIds,
         sealed: candidate.sealed,
+        retryCount: candidate.retryCount ?? 0,
+        nextRetryAt: 0,
         recovered: true,
       });
       restored += 1;
@@ -628,9 +799,10 @@ export class CompletionBatches {
       return batch;
     }
     const batch: Batch = {
-      id: randomUUID(), parent, matterId, paseo, updated: this.now(), revision: 0,
+      id: randomUUID(), parent, matterId, paseo, startedAt: this.now(), updated: this.now(), revision: 0,
       active: new Map(), preparing: new Set(), terminated: new Set(),
       accepting: true, entries: new Map(), resultIds: new Map(), sealed: false,
+      retryCount: 0, nextRetryAt: 0,
     };
     this.batches.set(batch.id, batch);
     return batch;
@@ -652,6 +824,124 @@ export class CompletionBatches {
     batch.revision++;
     batch.updated = this.now();
     this.persistBatchSnapshot(batch, "running");
+  }
+
+  private async fetchBoundedMultiTurnTimeline(
+    paseo: PaseoApi,
+    agentId: string,
+    turnId: string,
+    sinceMs: number | undefined,
+  ): Promise<{
+    readonly conclusion: ReturnType<typeof extractCompletionConclusion>;
+    readonly entries: readonly TimelineEntryLike[];
+  }> {
+    const timeline = paseo.agents.ref(agentId)?.timeline;
+    if (!timeline || typeof timeline.refetch !== "function") {
+      return { conclusion: null, entries: [] };
+    }
+
+    const startedClockMs = Date.now();
+    const remainingBudgetMs = () => Math.max(0, this.evidenceBudgetMs - (Date.now() - startedClockMs));
+
+    let tailEntries: TimelineEntryLike[] = [];
+    let conclusion: ReturnType<typeof extractCompletionConclusion> = null;
+    let page: Awaited<ReturnType<typeof timeline.refetch>> | null = null;
+
+    try {
+      const pageTimeout = Math.min(this.timelineTimeoutMs, Math.max(1, remainingBudgetMs()));
+      page = await withTimeout(
+        timeline.refetch({
+          direction: "tail",
+          projection: "projected",
+          limit: this.evidenceMaxTurns,
+          wholeTurns: true,
+        }),
+        pageTimeout,
+        "timeline.refetch(tail)",
+      );
+      if (!page || page.error || !Array.isArray(page.entries)) {
+        return { conclusion: null, entries: [] };
+      }
+      tailEntries = page.entries as TimelineEntryLike[];
+      conclusion = extractCompletionConclusion(page.entries, turnId);
+    } catch {
+      // Missing or timed-out timeline data never justifies borrowing an earlier turn or hanging settlement.
+      return { conclusion: null, entries: [] };
+    }
+
+    let allEntries: TimelineEntryLike[] = [...tailEntries];
+    const seenTurns = new Set<string>();
+    const collectTurns = (items: readonly TimelineEntryLike[]) => {
+      for (const item of items) {
+        const tid = typeof item?.turnId === "string" ? item.turnId.trim() : "";
+        if (tid) seenTurns.add(tid);
+      }
+    };
+    collectTurns(allEntries);
+
+    let pagesFetched = 1;
+    let currentPage = page as {
+      hasOlder?: boolean;
+      startCursor?: { epoch: string; seq: number } | null;
+      entries?: readonly TimelineEntryLike[];
+      error?: unknown;
+    };
+
+    while (
+      pagesFetched < this.evidenceMaxPages &&
+      currentPage.hasOlder === true &&
+      currentPage.startCursor != null &&
+      seenTurns.size < this.evidenceMaxTurns &&
+      remainingBudgetMs() > 0
+    ) {
+      if (sinceMs !== undefined) {
+        const timestamps = allEntries
+          .map((item) => readTimelineEntryTimestampMs(item))
+          .filter((ms): ms is number => ms !== null);
+        if (timestamps.length > 0 && Math.min(...timestamps) < sinceMs) {
+          break;
+        }
+      }
+      const remainingTurns = Math.max(1, this.evidenceMaxTurns - seenTurns.size);
+      const pageTimeout = Math.min(this.timelineTimeoutMs, Math.max(1, remainingBudgetMs()));
+      try {
+        const olderPage = await withTimeout(
+          timeline.refetch({
+            direction: "before",
+            cursor: currentPage.startCursor,
+            projection: "projected",
+            limit: remainingTurns,
+            wholeTurns: true,
+          }),
+          pageTimeout,
+          "timeline.refetch(before)",
+        );
+        pagesFetched += 1;
+        if (!olderPage || olderPage.error || !Array.isArray(olderPage.entries) || olderPage.entries.length === 0) {
+          break;
+        }
+        const olderEntries = olderPage.entries as TimelineEntryLike[];
+        const existingSeqs = new Set(
+          allEntries
+            .map((item) => (typeof item.seqStart === "number" ? item.seqStart : null))
+            .filter((seq): seq is number => seq !== null),
+        );
+        const nonOverlappingOlder = olderEntries.filter(
+          (item) => typeof item.seqStart !== "number" || !existingSeqs.has(item.seqStart),
+        );
+        if (nonOverlappingOlder.length === 0) break;
+        allEntries = [...nonOverlappingOlder, ...allEntries];
+        collectTurns(nonOverlappingOlder);
+        currentPage = olderPage as typeof currentPage;
+      } catch {
+        break;
+      }
+    }
+
+    return {
+      conclusion,
+      entries: trimTimelineEntriesToRecentTurns(allEntries, this.evidenceMaxTurns, turnId),
+    };
   }
 
   async finish(
@@ -678,7 +968,7 @@ export class CompletionBatches {
     if (runtime?.batchDelivered || this.delivered.has(key) || prior?.sealed || prior?.entries.has(key) ||
         (!outcome && !prior?.active.has(agent.id))) {
       // A close/archive can release an earlier sibling even without a turn.before.
-      return this.enqueue(agent.parentAgentId);
+      return this.enqueue(agent.parentAgentId, { respectBackoff: true });
     }
 
     // Reserve synchronously before reading the timeline. A concurrent sibling cannot
@@ -695,18 +985,37 @@ export class CompletionBatches {
     const completed = outcome?.kind === "completed";
     let conclusion = null;
     let turnTimelineEntries: readonly TimelineEntryLike[] = [];
+    const existingBatchStartedMs = Date.parse(this.store.getExecutionBatch(batch.id)?.startedAt ?? "");
+    const candidateBatchStartMs = [batch.startedAt, existingBatchStartedMs, startedAt].filter(
+      (ms) => Number.isFinite(ms) && ms > 0,
+    );
+    const earliestBatchStartMs =
+      candidateBatchStartMs.length > 0 ? Math.min(...candidateBatchStartMs) : undefined;
+    const prevUpperBoundMs =
+      Number.isFinite(startedAt) && startedAt > 0 ? startedAt : earliestBatchStartMs;
+    const prevDeliveredFinishedAtMs =
+      this.store.getLatestDeliveryResultFinishedAtMs?.(agent.id, prevUpperBoundMs) ?? null;
+    const prevLowerBoundMs =
+      prevDeliveredFinishedAtMs !== null
+        ? Number.isFinite(startedAt) && prevDeliveredFinishedAtMs < startedAt
+          ? prevDeliveredFinishedAtMs + 1
+          : prevDeliveredFinishedAtMs
+        : null;
+    const evidenceSinceMs =
+      earliestBatchStartMs !== undefined
+        ? prevLowerBoundMs !== null
+          ? Math.max(earliestBatchStartMs, prevLowerBoundMs)
+          : earliestBatchStartMs
+        : prevLowerBoundMs ?? undefined;
     if (completed && turnId) {
-      try {
-        const page = await paseo.agents.ref(agent.id).timeline.refetch({
-          direction: "tail", projection: "projected", limit: 1, wholeTurns: true,
-        });
-        if (!page.error) {
-          turnTimelineEntries = Array.isArray(page.entries) ? page.entries : [];
-          conclusion = extractCompletionConclusion(page.entries, turnId);
-        }
-      } catch {
-        // Missing timeline data never justifies borrowing an earlier turn.
-      }
+      const collected = await this.fetchBoundedMultiTurnTimeline(
+        paseo,
+        agent.id,
+        turnId,
+        evidenceSinceMs,
+      );
+      conclusion = collected.conclusion;
+      turnTimelineEntries = collected.entries;
     }
     batch.preparing.delete(key);
     if (!this.batches.has(batch.id) || batch.active.get(agent.id) !== key || batch.entries.has(key)) return;
@@ -743,20 +1052,7 @@ export class CompletionBatches {
       Number.isFinite(trustedEndMs) && Number.isFinite(startedAt) && trustedEndMs >= startedAt
         ? trustedEndMs - startedAt
         : null;
-    const entry: SubagentBatchEntry = {
-      agentId: agent.id, workspaceId: agent.workspaceId, matterId, title: title || "子智能体",
-      ...(!title && { titleMessage: { key: "subagentTitle" } }),
-      provider: agent.provider, model: this.store.getAgentSessionMeta(agent.id)?.model ?? null,
-      // Legacy timeline clients have two outcomes. Interrupted work must never appear successful.
-      outcome: completed ? "completed" : "failed", turnOutcome, headline,
-      excerpt: conclusion?.excerpt ?? headline,
-      ...(message && { headlineMessage: message, excerptMessage: message }),
-      durationMs,
-      finishedAt,
-    };
-    batch.entries.set(key, entry);
     const resultId = `${batch.id}:${agent.id}:${turnId ?? finishedAt}`;
-    batch.resultIds.set(key, resultId);
     const rawSummaryText =
       outcome?.kind === "failed"
         ? outcome.error.message
@@ -767,14 +1063,30 @@ export class CompletionBatches {
       summaryText: rawSummaryText,
       timelineEntries: turnTimelineEntries,
       turnId,
+      multiTurn: true,
+      ...(evidenceSinceMs !== undefined ? { sinceMs: evidenceSinceMs } : {}),
     });
+    const entry: SubagentBatchEntry = {
+      agentId: agent.id, workspaceId: agent.workspaceId, matterId, resultId, title: title || "子智能体",
+      ...(!title && { titleMessage: { key: "subagentTitle" } }),
+      provider: agent.provider, model: this.store.getAgentSessionMeta(agent.id)?.model ?? null,
+      // Legacy timeline clients have two outcomes. Interrupted work must never appear successful.
+      outcome: completed ? "completed" : "failed", turnOutcome, headline,
+      excerpt: conclusion?.excerpt ?? headline,
+      ...(message && { headlineMessage: message, excerptMessage: message }),
+      durationMs,
+      finishedAt,
+      evidence,
+    };
+    batch.entries.set(key, entry);
+    batch.resultIds.set(key, resultId);
     this.ensureDeliveryResultRecorded(batch.id, resultId, entry, evidence);
     batch.active.delete(agent.id);
     batch.updated = this.now();
     batch.revision++;
     this.persistBatchSnapshot(batch, "running");
     this.schedulePersist();
-    await this.enqueue(batch.parent);
+    await this.enqueue(batch.parent, { respectBackoff: true });
   }
 
   private ensureDeliveryResultRecorded(
@@ -813,11 +1125,15 @@ export class CompletionBatches {
     const timeline = paseo.agents.ref(parentAgentId)?.timeline;
     if (!timeline || typeof timeline.refetch !== "function") return false;
     try {
-      const page = await timeline.refetch({
-        direction: "tail",
-        projection: "projected",
-        limit: 20,
-      });
+      const page = await withTimeout(
+        timeline.refetch({
+          direction: "tail",
+          projection: "projected",
+          limit: 20,
+        }),
+        this.timelineTimeoutMs,
+        "timeline.refetch(parent-dedup)",
+      );
       if (!page || page.error || !Array.isArray(page.entries)) return false;
       const expectedId = "subagent-batch-" + batchId;
       return page.entries.some((entry) => {
@@ -829,11 +1145,19 @@ export class CompletionBatches {
     }
   }
 
-  private enqueue(parent: string): Promise<void> {
+  private enqueue(
+    parent: string,
+    options?: { readonly respectBackoff?: boolean; readonly now?: number },
+  ): Promise<void> {
+    const respectBackoff = options?.respectBackoff ?? true;
     const previous = this.chains.get(parent) ?? Promise.resolve();
     const work = previous.then(async () => {
       for (const batch of [...this.batches.values()]) {
         if (batch.parent !== parent || batch.active.size || !batch.entries.size) continue;
+        const currentNow = options?.now ?? this.now();
+        if (respectBackoff && batch.nextRetryAt && batch.nextRetryAt > currentNow) {
+          continue;
+        }
         try {
           await this.settle(batch);
         } catch (error) {
@@ -894,10 +1218,75 @@ export class CompletionBatches {
     return agents.filter((agent) => !excluded.has(agent.id));
   }
 
+  private computeIsPeerWorkerGroup(
+    batch: Batch,
+    entries: readonly SubagentBatchEntry[],
+  ): boolean {
+    if (entries.length <= 1) return false;
+    const distinctMatterIds = new Set<string>();
+    let allHaveMatterId = true;
+    for (const entry of entries) {
+      const mid = typeof entry.matterId === "string" ? entry.matterId.trim() : "";
+      if (!mid) {
+        allHaveMatterId = false;
+      } else {
+        distinctMatterIds.add(mid);
+      }
+    }
+    if (!allHaveMatterId || distinctMatterIds.size !== 1) {
+      return true;
+    }
+    if (this.isParentLead(batch.parent)) {
+      return false;
+    }
+    const sharedMatterId = [...distinctMatterIds][0];
+    const persisted = this.store.getMatter(sharedMatterId);
+    const memberRoles = entries.map((entry) => {
+      const meta = this.store.getAgentSessionMeta(entry.agentId);
+      return (meta?.role ?? meta?.labels?.["matter.role"])?.trim().toLowerCase() ?? "";
+    });
+    if (memberRoles.every((role) => role === "worker")) {
+      return true;
+    }
+    const hasLeadMember =
+      memberRoles.some((role) => role === "lead") ||
+      Boolean(
+        persisted?.leadAgentId &&
+          entries.some((entry) => entry.agentId === persisted.leadAgentId),
+      );
+    return !hasLeadMember;
+  }
+
+  private dropExhaustedBatch(batch: Batch, error?: unknown): void {
+    console.warn("[matter-board] batch dropped after max retries", batch.id, batch.retryCount, error);
+    const droppedAt = this.now();
+    this.deliveredBatchIds.set(batch.id, droppedAt);
+    for (const [key, entry] of batch.entries) {
+      this.delivered.set(key, droppedAt);
+      this.store.recordBatchDelivery(entry.agentId, batch.id);
+      const resultId =
+        entry.resultId ?? batch.resultIds.get(key) ?? `${batch.id}:${entry.agentId}:${entry.finishedAt}`;
+      this.ensureDeliveryResultRecorded(batch.id, resultId, entry, entry.evidence);
+    }
+    for (const agentId of batch.active.keys()) {
+      this.store.recordBatchDelivery(agentId, batch.id);
+    }
+    this.persistBatchSnapshot(batch, "settled");
+    this.batches.delete(batch.id);
+    this.pruneDelivered(droppedAt);
+  }
+
   private async settle(batch: Batch): Promise<void> {
     if (this.deliveredBatchIds.has(batch.id)) {
       this.batches.delete(batch.id);
       this.schedulePersist();
+      return;
+    }
+    if (batch.retryCount >= this.maxRetries) {
+      this.dropExhaustedBatch(batch);
+      if (!this.disposed) {
+        await this.flushSave(true);
+      }
       return;
     }
     const paseo = batch.paseo ?? this.paseo;
@@ -934,23 +1323,95 @@ export class CompletionBatches {
       ? await this.isBatchAlreadyOnParentTimeline(paseo, batch.parent, batch.id)
       : false;
 
+    const enrichedEntries: SubagentBatchEntry[] = [];
+    for (const [key, entry] of batch.entries) {
+      const resultId =
+        entry.resultId ?? batch.resultIds.get(key) ?? `${batch.id}:${entry.agentId}:${entry.finishedAt}`;
+      batch.resultIds.set(key, resultId);
+      const resolvedEvidence =
+        entry.evidence ??
+        this.store.getDeliveryResult(resultId)?.evidence ??
+        extractDeliverableEvidence({ summaryText: entry.excerpt || entry.headline });
+      const enriched: SubagentBatchEntry = {
+        ...entry,
+        resultId,
+        evidence: resolvedEvidence,
+      };
+      batch.entries.set(key, enriched);
+      enrichedEntries.push(enriched);
+    }
+
+    const last = enrichedEntries.reduce((a, b) =>
+      Date.parse(a.finishedAt) > Date.parse(b.finishedAt) ? a : b,
+    );
+    const topResultId = last.resultId ?? `${batch.id}:${last.agentId}:${last.finishedAt}`;
+    const aggregatedEvidence =
+      enrichedEntries.length === 1
+        ? enrichedEntries[0].evidence!
+        : mergeDeliverableEvidence(
+            enrichedEntries
+              .map((item) => item.evidence)
+              .filter((item): item is DeliverableEvidence => Boolean(item)),
+          );
+    const batchMatterId =
+      batch.matterId ??
+      last.matterId ??
+      enrichedEntries.find((item) => item.matterId)?.matterId ??
+      null;
+    const batchOutcome: "completed" | "failed" = enrichedEntries.some(
+      (entry) => entry.outcome === "failed",
+    )
+      ? "failed"
+      : "completed";
+    const isPeerWorkerGroup = this.computeIsPeerWorkerGroup(batch, enrichedEntries);
+    const cardTitle =
+      enrichedEntries.length > 1 ? enrichedEntries.length + " 个子智能体" : last.title;
+
     // Timeline reads can settle out of order. The last response may have finished first.
     if (!alreadyDelivered) {
-      const last = entries.reduce((a, b) => Date.parse(a.finishedAt) > Date.parse(b.finishedAt) ? a : b);
-      await paseo.agents.ref(batch.parent).timeline.append({
-        type: "plugin", id: "subagent-batch-" + batch.id, kind: subagentResultKind,
-        version: subagentResultVersion,
-        data: {
-          ...last,
-          ...(entries.length > 1 && {
-            title: entries.length + " 个子智能体",
-            titleMessage: { key: "batchTitle", values: { count: entries.length } },
+      try {
+        await withTimeout(
+          paseo.agents.ref(batch.parent).timeline.append({
+            type: "plugin",
+            id: "subagent-batch-" + batch.id,
+            kind: subagentResultKind,
+            version: subagentResultVersion,
+            data: {
+              ...last,
+              ...(enrichedEntries.length > 1 && {
+                title: cardTitle,
+                titleMessage: { key: "batchTitle", values: { count: enrichedEntries.length } },
+              }),
+              matterId: batchMatterId,
+              resultId: topResultId,
+              outcome: batchOutcome,
+              durationMs: batchDurationMs(enrichedEntries),
+              batchId: batch.id,
+              entries: enrichedEntries,
+              evidence: aggregatedEvidence,
+              isPeerWorkerGroup,
+            },
           }),
-          outcome: entries.some((entry) => entry.outcome === "failed") ? "failed" : "completed",
-          durationMs: batchDurationMs(entries),
-          batchId: batch.id, entries,
-        },
-      });
+          this.appendTimeoutMs,
+          "timeline.append",
+        );
+      } catch (error) {
+        batch.retryCount += 1;
+        if (batch.retryCount >= this.maxRetries) {
+          this.dropExhaustedBatch(batch, error);
+          if (!this.disposed) {
+            await this.flushSave(true);
+          }
+          return;
+        }
+        const backoffMs =
+          this.retryBackoffMs > 0
+            ? Math.min(MAX_RETRY_BACKOFF_MS, this.retryBackoffMs * 2 ** (batch.retryCount - 1))
+            : 0;
+        batch.nextRetryAt = this.now() + backoffMs;
+        batch.updated = this.now();
+        throw error;
+      }
     }
 
     const deliveredAt = this.now();
@@ -958,8 +1419,9 @@ export class CompletionBatches {
     for (const [key, entry] of batch.entries) {
       this.delivered.set(key, deliveredAt);
       this.store.recordBatchDelivery(entry.agentId, batch.id);
-      const resultId = batch.resultIds.get(key) ?? `${batch.id}:${entry.agentId}:${entry.finishedAt}`;
-      this.ensureDeliveryResultRecorded(batch.id, resultId, entry);
+      const resultId =
+        entry.resultId ?? batch.resultIds.get(key) ?? `${batch.id}:${entry.agentId}:${entry.finishedAt}`;
+      this.ensureDeliveryResultRecorded(batch.id, resultId, entry, entry.evidence);
     }
     this.persistBatchSnapshot(batch, "settled");
     this.batches.delete(batch.id);
@@ -967,9 +1429,30 @@ export class CompletionBatches {
     if (!this.disposed) {
       await this.flushSave(true);
     }
+    if (!alreadyDelivered && this.onBatchSettled) {
+      try {
+        await this.onBatchSettled({
+          batchId: batch.id,
+          parentAgentId: batch.parent,
+          matterId: batchMatterId,
+          title: cardTitle,
+          headline: last.headline,
+          outcome: batchOutcome,
+          entries: enrichedEntries,
+          evidence: aggregatedEvidence,
+          isPeerWorkerGroup,
+        });
+      } catch {
+        // Best-effort settlement callback
+      }
+    }
   }
 
-  async sweep(now = this.now(), paseo?: PaseoApi): Promise<void> {
+  async sweep(
+    now = this.now(),
+    paseo?: PaseoApi,
+    options?: { readonly ignoreBackoff?: boolean },
+  ): Promise<void> {
     if (paseo) this.attachPaseo(paseo);
     await this.ensureHydrated();
     const parents = new Set<string>();
@@ -977,6 +1460,11 @@ export class CompletionBatches {
     for (const batch of [...this.batches.values()]) {
       if (this.deliveredBatchIds.has(batch.id)) {
         this.batches.delete(batch.id);
+        stateChanged = true;
+        continue;
+      }
+      if (batch.retryCount >= this.maxRetries) {
+        this.dropExhaustedBatch(batch);
         stateChanged = true;
         continue;
       }
@@ -1000,11 +1488,18 @@ export class CompletionBatches {
           stateChanged = true;
         }
       }
+      if (!options?.ignoreBackoff && batch.nextRetryAt > now) {
+        continue;
+      }
       if (!batch.active.size && batch.entries.size > 0 && (batch.paseo ?? this.paseo)) {
         parents.add(batch.parent);
       }
     }
     if (stateChanged) this.schedulePersist();
-    await Promise.all([...parents].map((parent) => this.enqueue(parent)));
+    await Promise.all(
+      [...parents].map((parent) =>
+        this.enqueue(parent, { respectBackoff: !options?.ignoreBackoff, now }),
+      ),
+    );
   }
 }

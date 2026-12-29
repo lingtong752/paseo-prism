@@ -1,5 +1,9 @@
-import type { PluginAgentCommandContext, PluginClientContext } from "@getpaseo/plugin/client";
-import { z } from "zod";
+import type {
+  PluginAgentCommandContext,
+  PluginChatFooterItemProps,
+  PluginClientContext,
+  PluginSurfaceProps,
+} from "@getpaseo/plugin/client";
 import { citeAttachmentSource, companionMessages } from "./client/companion/messages";
 import { canDispatchFromAgent } from "./client/companion/model";
 import {
@@ -23,9 +27,12 @@ import {
   denseAssistantMessageKind,
   denseAssistantMessageSchema,
   denseAssistantMessageVersion,
+  getNativeChatTypographyResolvedEnabled,
   getRuntimePlatformOs,
+  NativeChatTypographySync,
   NativeDenseAssistantMessage,
   shouldTransformNativeAssistantMessage,
+  subscribeNativeChatTypographyEnabled,
 } from "./client/native-chat-renderer";
 import { createMatterBoardPanel } from "./client/matter/board-panel";
 import { createSubagentResultCard } from "./client/matter/completion-card";
@@ -36,15 +43,16 @@ import { prismMessages } from "./client/messages";
 import {
   CompanionSettingsScreen,
   getLatestCompanionPreferences,
+  getLatestVisualRepliesEnabled,
   preferenceMessageKey,
   useCompanionPreferences,
+  useVisualRepliesEnabled,
+  visualRepliesMessageKey,
 } from "./client/settings";
 import { createStatusFlowSidebarView } from "./client/status/sidebar-view";
 import { CompanionWorkspaceStatusBadge } from "./client/status/workspace-badge";
 import { createVisualDemo, VisualReplyCard } from "./client/visual/card";
 import {
-  legacyReviewResultKind,
-  legacyReviewResultVersion,
   legacySideChatSourceKey,
   publishVisualRpc,
   quotedUserMessageKind,
@@ -99,6 +107,32 @@ function isDispatchBlockedAgent(agent: PluginAgentCommandContext["agent"] | null
   );
 }
 
+function shouldMountNativeTypographySync(layoutPlatform?: string): boolean {
+  const runtimeOs = typeof getRuntimePlatformOs === "function" ? getRuntimePlatformOs() : "web";
+  if (runtimeOs === "web") return false;
+  if (layoutPlatform === "web") return false;
+  return true;
+}
+
+function PrismSettingsScreen(props: PluginSurfaceProps) {
+  return (
+    <>
+      {shouldMountNativeTypographySync(props.layout?.platform) ? <NativeChatTypographySync /> : null}
+      <CompanionSettingsScreen {...props} />
+    </>
+  );
+}
+
+function PrismChatTypographyFooter(props: PluginChatFooterItemProps) {
+  useVisualRepliesEnabled();
+  return (
+    <>
+      <ChatTypographyBridge {...props} />
+      {shouldMountNativeTypographySync(props.layout?.platform) ? <NativeChatTypographySync /> : null}
+    </>
+  );
+}
+
 export default function contribute(client: PluginClientContext) {
   const cleanups: (() => void)[] = [];
   const { i18n } = client;
@@ -110,7 +144,7 @@ export default function contribute(client: PluginClientContext) {
       id: "preferences",
       title: prismMessages.message("brand"),
       icon: companionIcons.settings,
-      Component: CompanionSettingsScreen,
+      Component: PrismSettingsScreen,
     }),
   );
 
@@ -233,7 +267,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addChatFooterItem({
       id: "prism-chat-typography",
-      Component: ChatTypographyBridge,
+      Component: PrismChatTypographyFooter,
     }),
   );
 
@@ -295,8 +329,24 @@ export default function contribute(client: PluginClientContext) {
 
   // Native iOS / Android dense hierarchy renderer for completed assistant messages
   // (Desktop & Web stay on pure CSS via ChatTypographyBridge so host DOM & selection-overlay stay 100% intact).
-  cleanups.push(
-    client.addTimelineTransformer({
+  let disposeNativeDenseTransformer: (() => void) | null = null;
+  let isPluginDisposed = false;
+
+  const syncNativeDenseChatTransformer = (enabled: boolean) => {
+    if (
+      isPluginDisposed ||
+      !enabled ||
+      (typeof getRuntimePlatformOs === "function" && getRuntimePlatformOs() === "web")
+    ) {
+      const cleanup = disposeNativeDenseTransformer;
+      disposeNativeDenseTransformer = null;
+      if (typeof cleanup === "function") {
+        cleanup();
+      }
+      return;
+    }
+    if (disposeNativeDenseTransformer) return;
+    const maybeCleanup = client.addTimelineTransformer({
       id: "prism-native-dense-chat",
       query: { itemType: "assistant_message" },
       transform({ item, phase }) {
@@ -320,8 +370,21 @@ export default function contribute(client: PluginClientContext) {
           ],
         };
       },
-    }),
+    });
+    disposeNativeDenseTransformer = typeof maybeCleanup === "function" ? maybeCleanup : () => {};
+  };
+
+  syncNativeDenseChatTransformer(getNativeChatTypographyResolvedEnabled() === true);
+  const unsubscribeNativeTypography = subscribeNativeChatTypographyEnabled(
+    syncNativeDenseChatTransformer,
   );
+  cleanups.push(() => {
+    isPluginDisposed = true;
+    if (typeof unsubscribeNativeTypography === "function") {
+      unsubscribeNativeTypography();
+    }
+    syncNativeDenseChatTransformer(false);
+  });
 
   cleanups.push(
     client.addTimelineRenderer({
@@ -332,16 +395,6 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
-  // Silently hide legacy `review-result` items in older conversations instead of showing Paseo's unavailable placeholder.
-  cleanups.push(
-    client.addTimelineRenderer({
-      kind: legacyReviewResultKind,
-      version: legacyReviewResultVersion,
-      schema: z.unknown(),
-      Component: () => null,
-    }),
-  );
-
   // Inline Timeline Renderer: Theme-Aware HTML/Chart Visual Replies
   cleanups.push(
     client.addTimelineRenderer({
@@ -349,14 +402,14 @@ export default function contribute(client: PluginClientContext) {
       version: visualReplyVersion,
       schema: visualReplySchema,
       Component: (props) => {
-        const preferences = useCompanionPreferences();
-        if (!preferences.enableVisualReplies) return null;
+        const visualRepliesEnabled = useVisualRepliesEnabled();
+        if (!visualRepliesEnabled) return null;
         return <VisualReplyCard {...props} />;
       },
     }),
   );
 
-  // Slash commands: /side & /btw (instant forked side chat in native Explorer tab)
+  // Slash command: /side (instant forked side chat in native Explorer tab)
   async function launchSideChat({ agent, workspaceLayout, paseo }: PluginAgentCommandContext, question = "") {
     if (!getLatestCompanionPreferences().enableCompanion) {
       throw new Error(i18n.t(prismMessages, preferenceMessageKey("sideDisabled")));
@@ -396,23 +449,13 @@ export default function contribute(client: PluginClientContext) {
 
   cleanups.push(
     client.addSlashCommand({
-      name: "btw",
-      description: prismMessages.message("btwDescription"),
-      argumentHint: prismMessages.message("sideHint"),
-      context: "agent",
-      onSubmit: (context) => launchSideChat(context, context.args.trim()),
-    }),
-  );
-
-  cleanups.push(
-    client.addSlashCommand({
       name: "visual",
       description: prismMessages.message("visualDescription"),
       argumentHint: prismMessages.message("visualHint"),
       context: "agent",
       onSubmit: async ({ agent, args, paseo }) => {
-        if (!getLatestCompanionPreferences().enableVisualReplies) {
-          throw new Error(i18n.t(prismMessages, preferenceMessageKey("visualDisabled")));
+        if (!getLatestVisualRepliesEnabled()) {
+          throw new Error(i18n.t(prismMessages, visualRepliesMessageKey()));
         }
         const topic = args.trim() || i18n.t(prismMessages, "visualTopic");
         await paseo.agents.ref(agent.id).send(
@@ -429,8 +472,8 @@ export default function contribute(client: PluginClientContext) {
       argumentHint: prismMessages.message("demoHint"),
       context: "agent",
       onSubmit: async ({ agent, rpc, args }) => {
-        if (!getLatestCompanionPreferences().enableVisualReplies) {
-          throw new Error(i18n.t(prismMessages, preferenceMessageKey("visualDisabled")));
+        if (!getLatestVisualRepliesEnabled()) {
+          throw new Error(i18n.t(prismMessages, visualRepliesMessageKey()));
         }
         const title = args.trim();
         if (title.length > 160) throw new Error(i18n.t(prismMessages, "demoTitleTooLong"));
@@ -485,8 +528,7 @@ export default function contribute(client: PluginClientContext) {
         await paseo.agents.ref(agent.id).send(
           [
             i18n.t(prismMessages, "dispatchIntro"),
-            i18n.t(prismMessages, "dispatchReadConfig"),
-            i18n.t(prismMessages, "dispatchDelegate", { agentId: agent.id }),
+            i18n.t(prismMessages, "dispatchDelegate"),
             task,
           ].join("\n"),
         );

@@ -11,6 +11,7 @@ import { prismMessages } from "../client/messages.ts";
 import { statusMessages } from "../client/status/messages.ts";
 import * as chatTypographySettings from "../shared/chat-typography-settings.ts";
 import * as matterSettings from "../shared/matter-settings.ts";
+import * as preferencesSettingsMod from "../shared/preferences-settings.ts";
 import * as sidebarDisplay from "../shared/sidebar-display-settings.ts";
 import {
   acquireChatTypographyConsumer,
@@ -283,48 +284,56 @@ const mockTheme = {
   },
 };
 
-test("chat-typography-settings: 默认值、Schema 边界与自定义微调计数准确", () => {
-  assert.equal(chatTypographySettings.chatTypographySettings.id, "chat-typography");
-  assert.equal(chatTypographySettings.chatTypographySettings.scope, "device");
-  assert.equal(chatTypographySettings.chatTypographySettings.version, 1);
+test("chat-typography-settings: 并入 preferences v2、默认值与老 4 项布尔配置自动剥离兼容", () => {
+  assert.equal("chatTypographySettings" in chatTypographySettings, false);
+  assert.equal("CHAT_TYPOGRAPHY_DENSITY_PRESETS" in chatTypographySettings, false);
+  assert.equal("resolveChatTypographyDensityPreset" in chatTypographySettings, false);
+  assert.equal("summarizeChatTypographyCustomizations" in chatTypographySettings, false);
+
+  assert.equal(preferencesSettingsMod.preferencesSettings.id, "preferences");
+  assert.equal(preferencesSettingsMod.preferencesSettings.scope, "device");
+  assert.equal(preferencesSettingsMod.preferencesSettings.version, 2);
+  assert.equal(preferencesSettingsMod.defaultPreferences.chatTypographyEnabled, true);
+  assert.equal(preferencesSettingsMod.defaultPreferences.chatTypographyDensity, "efficient");
   assert.deepEqual(chatTypographySettings.defaultChatTypographyPrefs, {
     enabled: true,
     density: "efficient",
-    quietProcessRails: true,
-    distinctLinks: true,
-    compactUserBubble: true,
-    compactTablesAndCode: true,
   });
 
-  assert.deepEqual(chatTypographySettings.summarizeChatTypographyCustomizations(null), {
-    customizedCount: 0,
-    customizedKeys: [],
+  // Legacy persisted JSON with old 4 fine-tune booleans parses cleanly and strips obsolete keys
+  const legacyParsed = chatTypographySettings.chatTypographySchema.safeParse({
+    enabled: true,
+    density: "balanced",
+    quietProcessRails: false,
+    distinctLinks: false,
+    compactUserBubble: true,
+    compactTablesAndCode: false,
+    obsoleteKey: "ignored",
   });
+  assert.equal(legacyParsed.success, true);
+  assert.deepEqual(legacyParsed.data, {
+    enabled: true,
+    density: "balanced",
+  });
+
   assert.deepEqual(
-    chatTypographySettings.summarizeChatTypographyCustomizations({
-      enabled: false,
-      density: "tight",
-      quietProcessRails: true,
-      distinctLinks: false,
-      compactUserBubble: true,
-      compactTablesAndCode: false,
+    preferencesSettingsMod.extractChatTypographyPrefs({
+      chatTypographyEnabled: false,
+      chatTypographyDensity: "tight",
     }),
-    {
-      customizedCount: 2,
-      customizedKeys: ["distinctLinks", "compactTablesAndCode"],
-    },
+    { enabled: false, density: "tight" },
   );
+  assert.deepEqual(chatTypographySettings.resolveEffectiveChatTypographyPrefs({ density: "unknown" }), {
+    enabled: true,
+    density: "efficient",
+  });
   assert.deepEqual(normalizeChatTypographyPrefs({ density: "unknown" }), {
     enabled: true,
     density: "efficient",
-    quietProcessRails: true,
-    distinctLinks: true,
-    compactUserBubble: true,
-    compactTablesAndCode: true,
   });
 });
 
-test("buildChatTypographyCss: 100% 跟随宿主主题变量、严守高密主次设计红线与三档密度/四项微调", () => {
+test("buildChatTypographyCss: 100% 跟随宿主主题变量、严守高密主次设计红线与三档密度联动", () => {
   assert.equal(buildChatTypographyCss({ enabled: false }), "");
 
   const efficientCss = buildChatTypographyCss({ enabled: true, density: "efficient" });
@@ -374,13 +383,17 @@ test("buildChatTypographyCss: 100% 跟随宿主主题变量、严守高密主次
   assert.ok(efficientCss.includes("font-size: 13.5px !important;") && efficientCss.includes("line-height: 1.48 !important;"));
   assert.ok(balancedCss.includes("font-size: 14px !important;") && balancedCss.includes("line-height: 1.56 !important;"));
 
-  // 四项微调开关均可独立关闭对应规则段
-  assert.ok(!buildChatTypographyCss({ quietProcessRails: false }).includes('data-testid="tool-call-group"'));
-  assert.ok(!buildChatTypographyCss({ distinctLinks: false }).includes('a[href^="https://"]::after'));
-  assert.ok(!buildChatTypographyCss({ compactUserBubble: false }).includes('data-testid="user-message"'));
-  const noTableCodeCss = buildChatTypographyCss({ compactTablesAndCode: false });
-  assert.ok(!noTableCodeCss.includes('[data-testid="assistant-message"] [data-paseo-markdown-tag="pre"]'));
-  assert.ok(!noTableCodeCss.includes("border-collapse: collapse"));
+  // 三档密度自动收敛：tight / efficient 启用紧凑表格、代码块与用户气泡；balanced 自动放宽同时保留过程轨与三轨链接
+  assert.ok(tightCss.includes('data-testid="user-message"'));
+  assert.ok(tightCss.includes('[data-testid="assistant-message"] [data-paseo-markdown-tag="pre"]'));
+  assert.ok(tightCss.includes("border-collapse: collapse"));
+  assert.ok(efficientCss.includes('data-testid="user-message"'));
+  assert.ok(efficientCss.includes("border-collapse: collapse"));
+  assert.ok(balancedCss.includes('data-testid="tool-call-group"'));
+  assert.ok(balancedCss.includes('a[href^="https://"]::after'));
+  assert.ok(!balancedCss.includes('data-testid="user-message"'));
+  assert.ok(!balancedCss.includes('[data-testid="assistant-message"] [data-paseo-markdown-tag="pre"]'));
+  assert.ok(!balancedCss.includes("border-collapse: collapse"));
 });
 
 test("chat-typography controller & consumer: 挂载、热更新、多消费方引用计数、禁用卸载与非 Web 静默降级", () => {
@@ -460,9 +473,10 @@ test("ChatTypographyBridge: Web 端同步注入，iOS/Android 原生端静默跳
     react: renderer.react,
     "react/jsx-runtime": { jsx: renderer.jsx, jsxs: renderer.jsx, Fragment: renderer.Fragment },
     "@getpaseo/plugin/client": {
-      useSettings: () => ({ status: "ready", values: { ...chatTypographySettings.defaultChatTypographyPrefs } }),
+      useSettings: () => ({ status: "ready", values: { ...preferencesSettingsMod.defaultPreferences } }),
     },
     "../shared/chat-typography-settings": chatTypographySettings,
+    "../shared/preferences-settings": preferencesSettingsMod,
     "./host-compat": {
       acquireChatTypographyConsumer: (prefs) => {
         events.push({ type: "acquire", density: prefs.density });
@@ -492,18 +506,19 @@ test("ChatTypographyBridge: Web 端同步注入，iOS/Android 原生端静默跳
   ]);
 });
 
-test("ChatTypographySettingsSection: 总开关、三档密度、默认折叠微调区、摘要计数、恢复默认与双语对齐", async () => {
+test("ChatTypographySettingsSection: 总开关、三档密度联动预设写入、移除微调抽屉与双语对齐", async () => {
   const enKeys = Object.keys(prismMessages.resources.en).filter((k) => k.startsWith("chatTypography")).sort();
   const zhKeys = Object.keys(prismMessages.resources["zh-CN"]).filter((k) => k.startsWith("chatTypography")).sort();
   assert.deepEqual(zhKeys, enKeys, "en 与 zh-CN 的 chatTypography 键名必须 100% 对齐");
-  assert.ok(enKeys.length >= 16);
+  assert.equal(enKeys.length, 12);
+  assert.equal(enKeys.includes("chatTypographyFineTune"), false);
 
   const renderer = createMiniRenderer();
   const saves = [];
   const synced = [];
-  let typoState = {
+  let prefState = {
     status: "ready",
-    values: { ...chatTypographySettings.defaultChatTypographyPrefs },
+    values: { ...preferencesSettingsMod.defaultPreferences },
     revision: "rev-1",
     saving: false,
     saveError: null,
@@ -511,7 +526,7 @@ test("ChatTypographySettingsSection: 总开关、三档密度、默认折叠微�
     reload: async () => {},
     save: async (values, revision) => {
       saves.push({ values, revision });
-      typoState = { ...typoState, values, revision: `rev-${saves.length + 1}` };
+      prefState = { ...prefState, values, revision: `rev-${saves.length + 1}` };
       return true;
     },
   };
@@ -522,22 +537,20 @@ test("ChatTypographySettingsSection: 总开关、三档密度、默认折叠微�
     react: renderer.react,
     "react/jsx-runtime": { jsx: renderer.jsx, jsxs: renderer.jsx, Fragment: renderer.Fragment },
     "react-native": {
-      Pressable: "Pressable",
       StyleSheet: { create: (v) => v, hairlineWidth: 1 },
       Text: "Text",
       View: "View",
     },
     "@getpaseo/plugin/client": {
       useSettings: (def) =>
-        def?.id === "chat-typography"
-          ? typoState
+        def?.id === "preferences"
+          ? prefState
           : { status: "ready", values: {}, revision: "p1", save: async () => true, reload: async () => {} },
       useTranslation: () => ({
         t: (key, vars) => (vars ? `${key}:${JSON.stringify(vars)}` : key),
       }),
     },
     "@getpaseo/plugin/client/ui": {
-      Icon: "Icon",
       ScrollView: "ScrollView",
       SettingsCard: "SettingsCard",
       SettingsSection: "SettingsSection",
@@ -546,24 +559,29 @@ test("ChatTypographySettingsSection: 总开关、三档密度、默认折叠微�
     },
     "../shared/matter-settings": matterSettings,
     "../shared/chat-typography-settings": chatTypographySettings,
+    "../shared/preferences-settings": preferencesSettingsMod,
+    "../shared/sidebar-display-settings": sidebarDisplay,
     "./chat-typography-bridge": {
       useSyncChatTypography: (prefs, platform) => synced.push({ prefs: { ...prefs }, platform }),
     },
-    "./icons": { companionIcons: { chevronUp: {}, chevronDown: {} } },
     "./matter/settings-section": { MatterOrchestrationSettingsSection: "MatterOrchestrationSettingsSection" },
     "./messages": { prismMessages },
-    "./status/display-prefs": sidebarDisplay,
-    "./status/messages": { statusMessages },
     "./ui-kit": { CompactButton: "CompactButton", captionStyle: () => ({}), headingStyle: () => ({}) },
   });
 
   const { ChatTypographySettingsSection } = settingsMod;
-  const render = () =>
-    renderer.renderComponent(ChatTypographySettingsSection, {
+  const render = () => {
+    let node = renderer.renderComponent(ChatTypographySettingsSection, {
       theme: mockTheme,
       compact: false,
       platform: "web",
     });
+    let depth = 0;
+    while (node && typeof node === "object" && typeof node.type === "function") {
+      node = renderer.renderComponent(node.type, node.props, `chat-typo-${depth++}`);
+    }
+    return node;
+  };
 
   const flush = async () => {
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 0));
@@ -571,50 +589,43 @@ test("ChatTypographySettingsSection: 总开关、三档密度、默认折叠微�
     tree = render();
   };
 
-  // 初始态：细节微调默认折叠，摘要显示默认
+  // 初始态：仅保留 1 个总开关 + 3 档紧凑度按钮，无折叠微调抽屉
   let tree = render();
+  assert.equal(findNodes(tree, (n) => n.type === "SettingsSwitch").length, 1);
+  assert.equal(findNodes(tree, (n) => n.props?.testID === "settings-chat-typography-advanced-toggle").length, 0);
   assert.equal(findNodes(tree, (n) => n.props?.testID === "settings-chat-typography-advanced-body").length, 0);
-  const summaryNode = findNodes(tree, (n) => n.props?.testID === "settings-chat-typography-advanced-summary")[0];
-  assert.equal(summaryNode.props.children, "sidebarAdvancedSummaryDefault");
   assert.equal(synced.at(-1)?.platform, "web");
 
-  // 切换密度为 tight
+  // 切换密度为 balanced：写入 preferences.chatTypographyDensity
+  const balancedBtn = findNodes(tree, (n) => n.props?.testID === "settings-chat-density-balanced")[0];
+  balancedBtn.props.onPress();
+  tree = render();
+  await flush();
+  assert.deepEqual(saves.at(-1)?.values, {
+    ...preferencesSettingsMod.defaultPreferences,
+    chatTypographyEnabled: true,
+    chatTypographyDensity: "balanced",
+  });
+  assert.equal(synced.at(-1)?.prefs.density, "balanced");
+
+  // 切换密度为 tight：更新 preferences.chatTypographyDensity
   const tightBtn = findNodes(tree, (n) => n.props?.testID === "settings-chat-density-tight")[0];
   tightBtn.props.onPress();
   tree = render();
   await flush();
-  assert.equal(saves.at(-1)?.values.density, "tight");
+  assert.deepEqual(saves.at(-1)?.values, {
+    ...preferencesSettingsMod.defaultPreferences,
+    chatTypographyEnabled: true,
+    chatTypographyDensity: "tight",
+  });
   assert.equal(synced.at(-1)?.prefs.density, "tight");
 
-  // 展开微调区，关闭“外链与本地文件芯片分流”
-  const toggleBtn = findNodes(tree, (n) => n.props?.testID === "settings-chat-typography-advanced-toggle")[0];
-  toggleBtn.props.onPress();
-  tree = render();
-  const body = findNodes(tree, (n) => n.props?.testID === "settings-chat-typography-advanced-body")[0];
-  assert.ok(body, "点击后应展开微调区");
-  const switches = findNodes(body, (n) => n.type === "SettingsSwitch");
-  assert.equal(switches.length, 4);
-  switches[1].props.onValueChange(false);
-  tree = render();
-  await flush();
-  assert.equal(saves.at(-1)?.values.distinctLinks, false);
-  const customSummary = findNodes(tree, (n) => n.props?.testID === "settings-chat-typography-advanced-summary")[0];
-  assert.equal(customSummary.props.children, 'sidebarAdvancedSummaryCustom:{"count":1}');
-
-  // 一键恢复默认
-  const resetBtn = findNodes(tree, (n) => n.props?.testID === "settings-chat-typography-reset")[0];
-  assert.ok(resetBtn);
-  resetBtn.props.onPress();
-  tree = render();
-  await flush();
-  assert.equal(saves.at(-1)?.values.distinctLinks, true);
-
-  // 关闭总开关后，密度按钮和微调开关全部联动禁用
+  // 关闭总开关后，3 档密度按钮全部联动禁用
   const mainSwitch = findNodes(tree, (n) => n.type === "SettingsSwitch")[0];
   mainSwitch.props.onValueChange(false);
   tree = render();
   await flush();
-  assert.equal(saves.at(-1)?.values.enabled, false);
+  assert.equal(saves.at(-1)?.values.chatTypographyEnabled, false);
   const tightAfterOff = findNodes(tree, (n) => n.props?.testID === "settings-chat-density-tight")[0];
   assert.equal(tightAfterOff.props.disabled, true);
 });
@@ -684,7 +695,7 @@ test("NativeDenseAssistantMessage: 仅原生端完成态生效、实时响应开
   const openedUrls = [];
   const copiedTexts = [];
   const toasts = [];
-  let prefs = { ...chatTypographySettings.defaultChatTypographyPrefs };
+  let prefs = { ...preferencesSettingsMod.defaultPreferences };
 
   const nativeMod = loadTsx("client/native-chat-renderer.tsx", {
     zod: { z },
@@ -711,6 +722,7 @@ test("NativeDenseAssistantMessage: 仅原生端完成态生效、实时响应开
       useToast: () => ({ show: (msg) => toasts.push(msg), error: (msg) => toasts.push(`err:${msg}`) }),
     },
     "../shared/chat-typography-settings": chatTypographySettings,
+    "../shared/preferences-settings": preferencesSettingsMod,
     "./messages": { prismMessages },
     "./native-chat-markdown": nativeChatMarkdown,
   });
@@ -780,7 +792,7 @@ test("NativeDenseAssistantMessage: 仅原生端完成态生效、实时响应开
   assert.equal(mathTree.type, "NativeHostMarkdown");
 
   // 关闭总开关立即回退宿主 Markdown
-  prefs = { ...prefs, enabled: false };
+  prefs = { ...prefs, chatTypographyEnabled: false };
   const disabledTree = render();
   assert.equal(disabledTree.type, "NativeHostMarkdown");
 });

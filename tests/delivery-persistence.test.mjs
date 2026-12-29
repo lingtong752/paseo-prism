@@ -208,7 +208,15 @@ test("index.server.ts 重启恢复：空闲会话自动补发且按时间线去�
   const isolation = registerHooks({
     resolve(specifier, context, next) {
       if (specifier === "./server/matter/register.ts") {
-        return { shortCircuit: true, url: "data:text/javascript,export const registerMatterBoardServer = () => () => {}" };
+        const stub = `export const registerMatterBoardServer = (server, _s, _c, opts = {}) => {
+          const cleanups = [];
+          if (opts.onTurnBefore) cleanups.push(server.addHook("agent.turn.before", opts.onTurnBefore));
+          if (opts.onTurnAfter) cleanups.push(server.addHook("agent.turn.after", opts.onTurnAfter));
+          if (opts.onCloseAfter) cleanups.push(server.addHook("agent.close.after", opts.onCloseAfter));
+          if (opts.onArchiveAfter) cleanups.push(server.addHook("agent.archive.after", opts.onArchiveAfter));
+          return () => { for (const fn of cleanups) fn?.(); };
+        };`;
+        return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(stub)}` };
       }
       return next(specifier, context);
     },

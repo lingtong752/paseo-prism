@@ -815,8 +815,6 @@ test("/dispatch blocks worker, side chat, and background/review helper with frie
       "./client/icons": { companionIcons: {} },
       "./client/messages": { prismMessages },
       "./shared/contracts": {
-        legacyReviewResultKind: "legacy-review",
-        legacyReviewResultVersion: 1,
         legacySideChatSourceKey,
         publishVisualRpc: {},
         quotedUserMessageKind: "quoted",

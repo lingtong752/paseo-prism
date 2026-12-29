@@ -160,12 +160,8 @@ function readSideChatSourceId(metadata?: Readonly<Record<string, unknown>>): str
   return typeof source === "string" && source.trim() ? source.trim() : null;
 }
 
-const VISUAL_DESIGN_PROMPT_HINT = [
-  "[Interactive Visual Mockup Rule] The `render_visual` tool is attached in this session. ",
-  "Whenever the user asks for a UI design mockup, interactive prototype, before/after comparison, chart, or architecture diagram, ",
-  "call `render_visual` with self-contained mobile-friendly responsive HTML/CSS/SVG/JS (preferring Paseo `--paseo-*` theme variables, `minmax(0, 1fr)` grids, wrapped controls, and never substituting ASCII wireframes). ",
-  "Paseo displays the cards after your final reply. Use ordinary text in the reply, without renderer-specific file markers.",
-].join("");
+const VISUAL_DESIGN_PROMPT_HINT =
+  "[Visual] For UI mockups, prototypes, comparisons, charts, or diagrams, call `render_visual` (no ASCII wireframes or file markers).";
 
 // The SDK allows null turn IDs. Never let an absent ID turn a scoped flush into flush-all.
 const anonymousTurn = "";
@@ -220,31 +216,25 @@ async function persistForkCursorBounded(
 function createRenderVisualTool(visualQueue: PendingVisualQueue, activeTurns: ReadonlyMap<string, string>) {
   return defineAgentTool({
     name: "render_visual",
-    title: "Render Interactive Visual Card",
-    description: [
-      "Render an interactive HTML/SVG/CSS/JS visual card (UI design mockup, before/after comparison, interactive prototype, chart, architecture diagram, or table) inline inside the user's Paseo chat timeline.",
-      "Whenever the user asks for a UI design mockup, interactive prototype, or visual comparison, call this tool with rich interactive HTML instead of ASCII wireframes.",
-      "Cards are flushed automatically right below your final assistant reply when the turn completes so they are never hidden inside collapsed tool calls.",
-      "Use self-contained HTML without external CDN links.",
-      "Prefer Paseo theme CSS variables so the card automatically adapts to light and dark mode:",
-      "--paseo-bg, --paseo-surface, --paseo-surface-2, --paseo-text, --paseo-muted, --paseo-border, --paseo-accent, --paseo-accent-fg, --paseo-success, --paseo-warning, --paseo-danger.",
-    ].join(" "),
+    title: "Render Visual Card",
+    description:
+      "Render an interactive HTML/SVG/CSS/JS card inline below your final reply on turn end. Self-contained, mobile-responsive (`minmax(0, 1fr)` grids, wrapped controls, <= 46 KB, no external URLs/CDNs). Theme vars: --paseo-bg, --paseo-surface, --paseo-surface-2, --paseo-text, --paseo-muted, --paseo-border, --paseo-accent, --paseo-accent-fg, --paseo-success, --paseo-warning, --paseo-danger.",
     input: z.object({
-      title: z.string().trim().min(1).max(160).describe("Short title shown in the visual card header"),
-      subtitle: z.string().max(240).optional().describe("Optional one-line subtitle"),
+      title: z.string().trim().min(1).max(160).describe("Card header title"),
+      subtitle: z.string().max(240).optional().describe("Optional subtitle"),
       html: z
         .string()
         .min(1)
         .max(maxVisualHtmlBytes)
-        .describe("Self-contained HTML/CSS/SVG/JS fragment (<= 46 KB, no external URLs)"),
-      height: z.number().int().min(100).max(900).optional().describe("Optional initial height in pixels"),
+        .describe("HTML/CSS/SVG/JS (<=46KB, no external URLs)"),
+      height: z.number().int().min(100).max(900).optional().describe("Initial height in px"),
       id: z
         .string()
         .trim()
         .min(1)
         .max(80)
         .optional()
-        .describe("Optional stable ID; reusing an ID updates the existing card in place"),
+        .describe("Stable ID; reuse updates card in place"),
     }),
     async execute(input, { agent, paseo, signal }) {
       const card = visualCard(input);
@@ -304,14 +294,14 @@ function createParentHistoryTools(
 
   const readParentHistoryTool = defineAgentTool({
     name: "read_parent_history",
-    title: "Read Parent Conversation History",
+    title: "Read Parent History",
     description:
-      "Retrieve verbatim messages or tool summaries from the parent main conversation by keyword query or seq range (useful when earlier turns were omitted from the initial fork summary).",
+      "Read verbatim messages/tool summaries from the parent chat by keyword or seq range.",
     input: z.object({
-      query: z.string().max(200).optional().describe("Optional keyword to filter parent messages"),
-      fromSeq: z.number().int().nonnegative().optional().describe("Optional minimum seq number"),
-      toSeq: z.number().int().nonnegative().optional().describe("Optional maximum seq number"),
-      limit: z.number().int().min(1).max(30).optional().describe("Max entries to return (default 12)"),
+      query: z.string().max(200).optional().describe("Keyword filter"),
+      fromSeq: z.number().int().nonnegative().optional().describe("Min seq"),
+      toSeq: z.number().int().nonnegative().optional().describe("Max seq"),
+      limit: z.number().int().min(1).max(30).optional().describe("Max entries (default 12)"),
     }),
     async execute(input, { paseo, agent }) {
       if (!await allowed(paseo, agent)) return denied;
@@ -325,16 +315,16 @@ function createParentHistoryTools(
 
   const getParentLatestUpdatesTool = defineAgentTool({
     name: "get_parent_latest_updates",
-    title: "Get Latest Parent Conversation Updates",
+    title: "Get Parent Updates",
     description:
-      "Fetch new messages or tool activity added to the parent main conversation after this side chat forked.",
+      "Fetch new parent chat messages/tool activity added after forking.",
     input: z.object({
       sinceSeq: z
         .number()
         .int()
         .nonnegative()
         .optional()
-        .describe("Fetch entries strictly after this seq (defaults to fork point)"),
+        .describe("Strictly after seq (default: fork point)"),
     }),
     async execute(input, { paseo, agent }) {
       if (!await allowed(paseo, agent)) return denied;
@@ -639,12 +629,25 @@ export default function contribute(server: PluginServerContext) {
       request.metadata[reviewSourceKey].trim().length > 0;
     const isNonInteractiveBackground = Boolean(request.background) && !parentAgentId;
     const requestLabels = (request as { labels?: Readonly<Record<string, string>> }).labels;
+    const nestedMatterMetadata = request.metadata.matter;
+    const nestedMatterRole =
+      nestedMatterMetadata &&
+      typeof nestedMatterMetadata === "object" &&
+      !Array.isArray(nestedMatterMetadata)
+        ? (nestedMatterMetadata as Record<string, unknown>).role
+        : undefined;
     const isWorkerSubagent =
       requestLabels?.["matter.role"]?.trim().toLowerCase() === "worker" ||
       (typeof request.metadata["matter.role"] === "string" &&
-        request.metadata["matter.role"].trim().toLowerCase() === "worker");
-    const visualAllowed = visualRepliesEnabled && !isLegacyReviewer && !isNonInteractiveBackground &&
-      canTools && !disabledTools.has(renderVisualTool.name);
+        request.metadata["matter.role"].trim().toLowerCase() === "worker") ||
+      (typeof nestedMatterRole === "string" && nestedMatterRole.trim().toLowerCase() === "worker");
+    const visualAllowed =
+      visualRepliesEnabled &&
+      !isLegacyReviewer &&
+      !isNonInteractiveBackground &&
+      !isWorkerSubagent &&
+      canTools &&
+      !disabledTools.has(renderVisualTool.name);
     if (visualAllowed && !tools.some(tool => tool.name === renderVisualTool.name)) {
       tools.push(renderVisualTool);
     }
@@ -653,7 +656,6 @@ export default function contribute(server: PluginServerContext) {
     let patchedMetadata: Readonly<Record<string, unknown>> | undefined;
     if (
       visualAllowed &&
-      !isWorkerSubagent &&
       request.capabilities?.appendSystemPrompt &&
       !appendSystemPrompt.some((part) => part.includes("render_visual"))
     ) {
@@ -723,43 +725,6 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
-  // Auto-derive a concise semantic title from the user's first side-chat message.
-  const removeTurnBeforeHook = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
-    activeTurns.set(agent.id, turnId ?? anonymousTurn);
-    scheduleVisualRecovery(paseo);
-    if (!readSideChatSourceId(agent.metadata)) return;
-    const hasCustomTitle =
-      typeof agent.metadata[asideTitleKey] === "string" && agent.metadata[asideTitleKey].trim().length > 0;
-    const alreadyMarked = agent.metadata[asideHasMessagesKey] === true;
-    if (hasCustomTitle && alreadyMarked) return;
-
-    try {
-      const patch: Record<string, string | boolean> = {};
-      if (!alreadyMarked) {
-        patch[asideHasMessagesKey] = true;
-      }
-      if (!hasCustomTitle && isGenericAsideTitle(agent.title)) {
-        const tl = await paseo.agents
-          .ref(agent.id)
-          .timeline.refetch({ direction: "tail", projection: "projected", limit: 20 })
-          .catch(() => null);
-        const firstUser = tl?.entries.find(
-          (entry) => entry.item.type === "user_message" && typeof entry.item.text === "string" && entry.item.text.trim(),
-        );
-        const rawText = firstUser && firstUser.item.type === "user_message" ? firstUser.item.text : "";
-        const derived = rawText ? deriveAdaptiveAsideTitle(rawText, 24) : null;
-        if (derived) {
-          patch[asideTitleKey] = derived;
-        }
-      }
-      if (Object.keys(patch).length > 0) {
-        await paseo.agents.ref(agent.id).setMetadata(patch);
-      }
-    } catch {
-      // Never block a user's turn if auto-titling fails.
-    }
-  });
-
   // RPC: Publish inline visual card into timeline (#5).
   server.handle(publishVisualRpc, async (input, { paseo }) => {
     scheduleVisualRecovery(paseo);
@@ -777,49 +742,81 @@ export default function contribute(server: PluginServerContext) {
     return cite.search(input, context);
   });
 
-  const removeTurnAfterVisualHook = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
-    const id = turnId ?? anonymousTurn;
-    if (activeTurns.get(agent.id) === id) activeTurns.delete(agent.id);
-    if (outcome?.kind === "canceled" || outcome?.kind === "failed") {
-      pendingVisuals.discardTurn(agent.id, id);
-      if (!pendingVisuals.peek(agent.id).length) recoveredVisualAgents.delete(agent.id);
-      return;
-    }
-    await flushAgentVisuals(agent.id, paseo, id);
-    scheduleVisualRecovery(paseo);
-  });
-
-  // SDK 0.22.1 only exposes agent.archive.after. Close is the last flush opportunity.
-  const removeCloseAfterVisualHook = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
-    activeTurns.delete(agent.id);
-    await flushAgentVisuals(agent.id, paseo);
-    scheduleVisualRecovery(paseo);
-  });
-
-  const removeArchiveAfterVisualHook = server.addHook("agent.archive.after", async ({ agent }) => {
-    activeTurns.delete(agent.id);
-    pendingVisuals.clear(agent.id);
-    recoveredVisualAgents.delete(agent.id);
-  });
-
   const cleanupMatterBoard = registerMatterBoardServer(server, undefined, undefined, {
     onPaseoAvailable: scheduleVisualRecovery,
     onOrchestrationSettingsChange: (nextSettings) => {
       visualRepliesEnabled = nextSettings.enableVisualReplies !== false;
+    },
+    onTurnBefore: async ({ agent, turnId }, { paseo }) => {
+      if (disposed) return;
+      activeTurns.set(agent.id, turnId ?? anonymousTurn);
+      scheduleVisualRecovery(paseo);
+      if (!readSideChatSourceId(agent.metadata)) return;
+      const hasCustomTitle =
+        typeof agent.metadata[asideTitleKey] === "string" && agent.metadata[asideTitleKey].trim().length > 0;
+      const alreadyMarked = agent.metadata[asideHasMessagesKey] === true;
+      if (hasCustomTitle && alreadyMarked) return;
+
+      try {
+        const patch: Record<string, string | boolean> = {};
+        if (!alreadyMarked) {
+          patch[asideHasMessagesKey] = true;
+        }
+        if (!hasCustomTitle && isGenericAsideTitle(agent.title)) {
+          const tl = await paseo.agents
+            .ref(agent.id)
+            .timeline.refetch({ direction: "tail", projection: "projected", limit: 20 })
+            .catch(() => null);
+          const firstUser = tl?.entries.find(
+            (entry) => entry.item.type === "user_message" && typeof entry.item.text === "string" && entry.item.text.trim(),
+          );
+          const rawText = firstUser && firstUser.item.type === "user_message" ? firstUser.item.text : "";
+          const derived = rawText ? deriveAdaptiveAsideTitle(rawText, 24) : null;
+          if (derived) {
+            patch[asideTitleKey] = derived;
+          }
+        }
+        if (!disposed && Object.keys(patch).length > 0) {
+          await paseo.agents.ref(agent.id).setMetadata(patch);
+        }
+      } catch {
+        // Never block a user's turn if auto-titling fails.
+      }
+    },
+    onTurnAfter: async ({ agent, turnId, outcome }, { paseo }) => {
+      if (disposed) return;
+      const id = turnId ?? anonymousTurn;
+      if (activeTurns.get(agent.id) === id) activeTurns.delete(agent.id);
+      if (outcome?.kind === "canceled" || outcome?.kind === "failed") {
+        pendingVisuals.discardTurn(agent.id, id);
+        if (!pendingVisuals.peek(agent.id).length) recoveredVisualAgents.delete(agent.id);
+        return;
+      }
+      await flushAgentVisuals(agent.id, paseo, id);
+      scheduleVisualRecovery(paseo);
+    },
+    // SDK 0.22.1 only exposes agent.archive.after. Close is the last flush opportunity.
+    onCloseAfter: async ({ agent }, { paseo }) => {
+      if (disposed) return;
+      activeTurns.delete(agent.id);
+      await flushAgentVisuals(agent.id, paseo);
+      scheduleVisualRecovery(paseo);
+    },
+    onArchiveAfter: ({ agent }) => {
+      if (disposed) return;
+      activeTurns.delete(agent.id);
+      pendingVisuals.clear(agent.id);
+      recoveredVisualAgents.delete(agent.id);
     },
   });
 
   return async () => {
     disposed = true;
     removeOpenHook();
-    removeTurnBeforeHook();
-    removeTurnAfterVisualHook();
-    removeCloseAfterVisualHook();
-    removeArchiveAfterVisualHook();
     cite.clear();
+    await cleanupMatterBoard();
     activeTurns.clear();
     recoveredVisualAgents.clear();
     await pendingVisuals.dispose();
-    await cleanupMatterBoard();
   };
 }

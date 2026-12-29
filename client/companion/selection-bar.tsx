@@ -79,6 +79,8 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
     latestMetaRef.current = meta;
     const latestThemeRef = useRef(theme);
     latestThemeRef.current = theme;
+    const latestEnableCompanionRef = useRef(preferences.enableCompanion);
+    latestEnableCompanionRef.current = preferences.enableCompanion;
 
     const instanceId = useId();
     const markerId = meta
@@ -91,7 +93,7 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
     const metaSideChatOrigin = meta?.sideChatOrigin ?? null;
 
     useEffect(() => {
-      if (layout.platform !== "web" || !preferences.enableCompanion || !preferences.enableSelectionBar) {
+      if (layout.platform !== "web" || !preferences.enableSelectionBar) {
         return;
       }
       if (!workspaceId || !markerId || metaIsReviewer) return;
@@ -134,6 +136,7 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       }
 
       async function askInForkedSideChat(quote: string, forkSeq: number | null) {
+        if (!latestEnableCompanionRef.current) return;
         const currentMeta = selectionOwner();
         if (!currentMeta || !currentMeta.canAskSideChat) return;
 
@@ -175,7 +178,8 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
           note: companionIcons.note,
           sideChat: companionIcons.sideChat,
         },
-        canAskSideChat: () => !isSide && Boolean(latestMetaRef.current?.canAskSideChat),
+        canAskSideChat: () =>
+          Boolean(latestEnableCompanionRef.current) && !isSide && Boolean(latestMetaRef.current?.canAskSideChat),
         getColors: () => latestThemeRef.current.colors,
         getLabels: () => {
           const currentT = translateRef.current;
@@ -212,13 +216,18 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       metaIsSideChat,
       metaSideChatOrigin,
       paseo,
-      preferences.enableCompanion,
       preferences.enableSelectionBar,
     ]);
 
     useEffect(() => {
       overlayHandleRef.current?.updateAppearance();
     }, [t, theme.colors]);
+
+    useEffect(() => {
+      if (!preferences.enableCompanion) {
+        overlayHandleRef.current?.dismiss();
+      }
+    }, [preferences.enableCompanion]);
 
     const showQuoteStrip =
       preferences.enableCompanion &&
@@ -228,7 +237,8 @@ export function createSelectionCiteFooter(client: PluginClientContext) {
       !hasMessages &&
       !meta.hasMessagesMeta;
     // The quote pill also checks this session marker when the selection toolbar is disabled.
-    const showMarker = layout.platform === "web" && preferences.enableCompanion && markerId;
+    const showMarker =
+      layout.platform === "web" && (preferences.enableCompanion || preferences.enableSelectionBar) && markerId;
 
     if (!showQuoteStrip && !showMarker) {
       return null;

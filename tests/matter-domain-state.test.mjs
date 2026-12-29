@@ -329,7 +329,7 @@ test("P0-B: matter_spawn_agent 透传与继承 matter.id，且屏蔽未授权 la
   assert.equal(explicitCfg.labels[MATTER_ID_LABEL], "mtr_explicit");
 });
 
-test("P0-B: matter_update 与 matter_clear_attention 支持通过独立 matterId 更新聚合事项", async () => {
+test("P0-B: matter_update（含 clearAttention）支持通过独立 matterId 更新聚合事项", async () => {
   const store = new MatterBoardStore({ persist: false });
   const lead = makeAgent("lead-x", { workspaceId: "ws-1" });
   store.linkAgentToMatter(lead.id, "mtr_custom", "ws-1", { leadAgentId: lead.id, title: "专项 A" });
@@ -340,7 +340,7 @@ test("P0-B: matter_update 与 matter_clear_attention 支持通过独立 matterId
     notifyWorkspaceChanged: () => {},
   });
   const updateTool = tools.find((tool) => tool.name === "matter_update");
-  const clearTool = tools.find((tool) => tool.name === "matter_clear_attention");
+  assert.equal(tools.find((tool) => tool.name === "matter_clear_attention"), undefined);
   const fakeContext = {
     agent: { id: "root-0", workspaceId: "ws-1", title: "Root" },
     paseo: {
@@ -368,7 +368,7 @@ test("P0-B: matter_update 与 matter_clear_attention 支持通过独立 matterId
   assert.equal(updated?.needsUserReason, "请选择发布窗口");
   assert.equal(notifications.length, 1);
 
-  const cleared = await clearTool.execute({ matterId: "mtr_custom" }, fakeContext);
+  const cleared = await updateTool.execute({ matterId: "mtr_custom", clearAttention: true }, fakeContext);
   assert.equal(cleared.structuredContent.cleared, true);
   assert.equal(cleared.structuredContent.matterId, "mtr_custom");
   assert.equal(store.getMatterById("mtr_custom")?.needsUser, false);

@@ -10,6 +10,7 @@ import {
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { companionIcons } from "../icons";
+import { MONOSPACE_FONT_FAMILY } from "../monospace-font";
 import { useCompanionPreferences } from "../settings";
 import { StatusComposerPill } from "../status/status-pill";
 import { CompactButton, captionStyle, headingStyle } from "../ui-kit";
@@ -34,7 +35,7 @@ const TIMELINE_FETCH_LIMIT = 30;
 export function shouldShowQuickQuotePill(params: {
   platform: string;
   compact?: boolean;
-  enableCompanion: boolean;
+  enableCompanion?: boolean;
   enableSelectionBar: boolean;
   isReviewer: boolean;
   hasAgentMeta: boolean;
@@ -42,7 +43,6 @@ export function shouldShowQuickQuotePill(params: {
   const isDesktopWeb = params.platform === "web" && !params.compact;
   return (
     !isDesktopWeb &&
-    params.enableCompanion &&
     params.enableSelectionBar &&
     params.hasAgentMeta &&
     !params.isReviewer
@@ -83,6 +83,7 @@ export function createQuickQuotePill(client: PluginClientContext) {
     close,
   }: PluginComposerPillPopoverProps) {
     const { t } = useTranslation(companionMessages);
+    const preferences = useCompanionPreferences();
     const paseo = usePaseo();
     const toast = useToast();
     const compact = layout.compact;
@@ -138,7 +139,7 @@ export function createQuickQuotePill(client: PluginClientContext) {
 
     const selectedReply = replies.find((entry) => entry.id === selectedReplyId) ?? replies[0] ?? null;
     const isSideChat = Boolean(meta?.isSideChat);
-    const canAsk = !isSideChat && Boolean(meta?.canAskSideChat);
+    const canAsk = preferences.enableCompanion && !isSideChat && Boolean(meta?.canAskSideChat);
 
     function stageSelection(quote: string, note = "") {
       if (!meta) return;
@@ -542,7 +543,7 @@ const styles = StyleSheet.create({
     lineHeight: 18,
   },
   codeText: {
-    fontFamily: "monospace",
+    fontFamily: MONOSPACE_FONT_FAMILY,
     fontSize: 11.5,
   },
   blockActions: {

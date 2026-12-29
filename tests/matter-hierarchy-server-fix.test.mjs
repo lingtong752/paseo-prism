@@ -642,7 +642,7 @@ test("Fix #4: L2 Worker 完工仅写 deliveryResults，不覆写 L1 共享摘要
 // ──────────────────────────────────────────────────────────────────────────────
 // Fix #5: Cross-layer permission hard isolation & labels
 // ──────────────────────────────────────────────────────────────────────────────
-test("Fix #5: 原生子代理降权、L1 禁派 lead、4 工具统一守卫、共享提醒全成员校验、关闭编排仍剥离 worker 工具及 L0 直派标签", async () => {
+test("Fix #5: 原生子代理降权、L1 禁派 lead、看板与派发工具统一守卫、共享提醒全成员校验、关闭编排仍剥离 worker 工具及 L0 直派标签", async () => {
   const store = new MatterBoardStore({ persist: false });
   const root = makeAgent("l0", { workspaceId: "ws-a" });
   const lead = makeAgent("lead-1", {
@@ -694,6 +694,8 @@ test("Fix #5: 原生子代理降权、L1 禁派 lead、4 工具统一守卫、�
     getOrchestrationSettings: () => normalizeOrchestrationSettings({ enableOrchestration: true }),
   });
   const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+  assert.equal(byName.matter_clear_attention, undefined);
+  assert.equal(byName.matter_get_config, undefined);
   const notif = { send: async () => ({ status: "sent" }) };
 
   // 1) L1 lead explicitly passing role: "lead" is rejected
@@ -704,12 +706,11 @@ test("Fix #5: 原生子代理降权、L1 禁派 lead、4 工具统一守卫、�
   assert.equal(leadSpawnLead.isError, true);
   assert.equal(leadSpawnLead.structuredContent.code, "lead_spawn_lead_forbidden");
 
-  // 2) All 4 matter_* tools hard-reject worker, native subagent, and companion helper
+  // 2) All matter_* tools (including matter_update clearAttention) hard-reject worker, native subagent, and companion helper
   for (const [toolName, payload] of [
     ["matter_spawn_agent", { title: "x", prompt: "y" }],
     ["matter_update", { summary: "x" }],
-    ["matter_clear_attention", {}],
-    ["matter_get_config", {}],
+    ["matter_update", { clearAttention: true }],
   ]) {
     const resWorker = await byName[toolName].execute(payload, { agent: worker, paseo, notifications: notif });
     assert.equal(resWorker.isError, true, `${toolName} must reject worker`);
@@ -724,9 +725,9 @@ test("Fix #5: 原生子代理降权、L1 禁派 lead、4 工具统一守卫、�
     assert.equal(resAside.structuredContent.code, "caller_unavailable");
   }
 
-  // 3) matter_clear_attention checks ALL active members of shared matter (w-2 has pending permission -> blocked)
-  const clearBlocked = await byName.matter_clear_attention.execute(
-    { matterId: "mtr-sec" },
+  // 3) matter_update({ clearAttention: true }) checks ALL active members of shared matter (w-2 has pending permission -> blocked)
+  const clearBlocked = await byName.matter_update.execute(
+    { matterId: "mtr-sec", clearAttention: true },
     { agent: lead, paseo, notifications: notif },
   );
   assert.equal(clearBlocked.isError, true);
@@ -761,9 +762,10 @@ test("Fix #5: 原生子代理降权、L1 禁派 lead、4 工具统一守卫、�
   assert.equal(savedSingle?.title, "登录修复专项");
   assert.equal(savedSingle?.leadAgentId, null);
 
-  // 6) Worker guidance explicitly forbids matter_spawn_agent without "除非任务极复杂" loophole
+  // 6) Worker guidance enforces semantic redlines (no L3 splitting, no tool name leak, no "除非任务极复杂" loophole)
   const workerGuidance = buildWorkerDeliveryGuidance();
-  assert.match(workerGuidance, /matter_spawn_agent/);
+  assert.match(workerGuidance, /禁继续分裂 L3 子会话/);
+  assert.doesNotMatch(workerGuidance, /matter_spawn_agent|matter_update|matter_clear_attention|matter_get_config/);
   assert.doesNotMatch(workerGuidance, /除非任务极复杂/);
 
   // 7) agent.open.before: native subagent downgraded & orchestration=false still strips/guides cached worker

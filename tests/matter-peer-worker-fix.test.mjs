@@ -226,7 +226,7 @@ test("P0-1: L0 直派 worker 传 matterId 时不污染假 ID，且保留已有�
   assert.deepEqual(leadRecord?.executorIds, ["lead-1", "worker-under-lead"]);
 });
 
-test("P0-1: 兼容旧持久化异常记录（agentId === matterId 不在目录中），matter_update / matter_clear_attention / boardRestoreAllHiddenRpc 优先解析活体 executor", async () => {
+test("P0-1: 兼容旧持久化异常记录（agentId === matterId 不在目录中），matter_update（含 clearAttention）与 boardRestoreAllHiddenRpc 优先解析活体 executor", async () => {
   const prevHome = process.env.PASEO_HOME;
   const tempHome = await mkdtemp(join(tmpdir(), "prism-p0-legacy-"));
   let store;
@@ -304,7 +304,7 @@ test("P0-1: 兼容旧持久化异常记录（agentId === matterId 不在目录�
       notifyWorkspaceChanged: () => {},
     });
     const updateTool = tools.find((item) => item.name === "matter_update");
-    const clearTool = tools.find((item) => item.name === "matter_clear_attention");
+    assert.equal(tools.find((item) => item.name === "matter_clear_attention"), undefined);
     const ctx = {
       agent: root,
       paseo,
@@ -319,10 +319,10 @@ test("P0-1: 兼容旧持久化异常记录（agentId === matterId 不在目录�
     assert.equal(updated.structuredContent.agentId, "w-live");
     assert.equal(store.getMatterById(legacyMatterId)?.summary, "已切到活体会话");
 
-    // 手动重新注入污染 agentId 以分别验证 matter_clear_attention 与 boardRestoreAllHiddenRpc
+    // 手动重新注入污染 agentId 以分别验证 matter_update({ clearAttention: true }) 与 boardRestoreAllHiddenRpc
     store.getMatterById(legacyMatterId).agentId = legacyMatterId;
     store.getMatterById(legacyMatterId).leadAgentId = legacyMatterId;
-    const cleared = await clearTool.execute({ matterId: legacyMatterId }, ctx);
+    const cleared = await updateTool.execute({ matterId: legacyMatterId, clearAttention: true }, ctx);
     assert.notEqual(cleared.isError, true);
     assert.equal(cleared.structuredContent.agentId, "w-live");
     assert.equal(cleared.structuredContent.cleared, true);

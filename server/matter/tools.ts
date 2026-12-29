@@ -24,13 +24,12 @@ import {
 } from "../../shared/matter-domain.ts";
 import {
   DEFAULT_MATTER_ORCHESTRATION_SETTINGS,
-  formatRoleProviderSpec,
   normalizeOrchestrationSettings,
   type MatterOrchestrationSettings,
-  type RoleAgentConfig,
 } from "../../shared/matter-settings.ts";
 import type { MatterBoardStore, PersistedAgentSessionMeta } from "./store";
 import type { HostAgentDirectoryCache } from "./host-agent-cache.ts";
+import { hashNotificationToken, type MatterNotificationDispatcher } from "./notifications.ts";
 
 export type MatterToolsHostCache = Pick<
   HostAgentDirectoryCache,
@@ -45,6 +44,7 @@ export interface MatterToolsDeps {
   notifyAgentChanged?: (agentId: string, workspaceId: string | null) => void;
   getOrchestrationSettings?: () => MatterOrchestrationSettings;
   hostCache?: MatterToolsHostCache;
+  notificationDispatcher?: MatterNotificationDispatcher;
 }
 
 export { MATTER_ID_LABEL, MATTER_PARENT_LEAD_ID_LABEL, MATTER_ROLE_LABEL };
@@ -97,11 +97,8 @@ interface PendingCreateSnapshot {
 const PENDING_CREATE_TTL_MS = 30_000;
 const PENDING_CREATE_MAX_ENTRIES = 64;
 
-export const MATTER_SYSTEM_GUIDANCE = [
-  `${MATTER_COMMON_PROMPT_MARKER}当前工作区已启用 Paseo 事项看板（matter-board）。`,
-  "如你作为事项主会话（L1）推进阶段性进展、完成里程碑，或遇到需要用户决策/审批/确认的阻塞，可调用 `matter_update` 上报简洁的业务态进展（支持可选 `matterId` / `title`，以及 stage / summary / progress / status / needsUser / needsUserReason / recommendation）；问题解决后可调用 `matter_clear_attention`（支持可选 `matterId`）清除待处理提醒。",
-  "注意：汇报聚焦业务结论与阻塞决策，不需要上报内部子会话并行数（子代理异常与待审批会自动冒泡）。",
-].join("\n");
+export const MATTER_SYSTEM_GUIDANCE =
+  `${MATTER_COMMON_PROMPT_MARKER}里程碑、交付或阻塞时调 \`matter_update\`（传 \`matterId\` 与状态/摘要，清提醒加 \`clearAttention:true\`）；聚焦业务结论与决策，不报子会话数。`;
 
 function nonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -136,18 +133,6 @@ function resolveOrchestrationSettings(
   } catch {
     return normalizeOrchestrationSettings({ enableOrchestration: false });
   }
-}
-
-function formatRoleConfigPayload(config: RoleAgentConfig) {
-  return {
-    strategy: config.strategy,
-    provider: config.provider,
-    model: config.model,
-    providerSpec: formatRoleProviderSpec(config),
-    modeId: config.modeId,
-    thinkingOptionId: config.thinkingOptionId,
-    features: { ...config.features },
-  };
 }
 
 const spawnString = z.string().trim().min(1);
@@ -263,7 +248,7 @@ export function resolveMatterSpawnConfig({ caller, input, settings, targetModes 
   const inheritedMatterId = role === "worker" ? nonEmptyString(caller.labels?.[MATTER_ID_LABEL]) : null;
   const matterId = nonEmptyString(input.matterId) ?? inheritedMatterId;
   const matterTitle = nonEmptyString(input.matterTitle);
-  const options = { ...(provider === caller.provider ? caller.options : {}), ...custom?.features };
+  const options = provider === caller.provider && caller.options ? { ...caller.options } : {};
   return {
     role, matterId, provider, model, ...mode,
     thinkingOptionId: input.thinkingOptionId ?? custom?.thinkingOptionId ?? nonEmptyString(caller.thinkingOptionId),
@@ -383,8 +368,9 @@ function createMatterSpawnTool(deps: MatterToolsDeps): AgentToolDefinition {
   const reservationMs = 30_000;
   return defineAgentTool({
     name: MATTER_SPAWN_TOOL,
-    title: "派发可见事项子会话",
-    description: "在已有工作区派发可见子会话，自动打标。必填 title 和 prompt。单项目明确任务的并发直派可显式传 role=\"worker\"（同批传相同 matterId/matterTitle 聚合看板）；多项目或需多轮闭环的复杂主线传 role=\"lead\" 作为常驻事项 LD。省略 role 时：L1 或有父会话的调用方默认派 worker，其他会话默认派 lead。省略的参数按角色配置与调用方实时状态解析，收到 modeWarning 时请核对权限。",
+    title: "派发事项子会话",
+    description:
+      "派发可见子会话(title/prompt)：role=worker(同matterId/matterTitle聚合)|lead；跨仓传workspaceId；遇modeWarning核权限",
     input: matterSpawnInput,
     async execute(raw, { agent, paseo, signal }) {
       const parsed = matterSpawnInput.safeParse(raw);
@@ -543,8 +529,15 @@ function createMatterSpawnTool(deps: MatterToolsDeps): AgentToolDefinition {
               .join("、");
             return spawnError(
               "concurrency_limit",
-              `直属子会话已达并发上限 ${limit}，当前占位：${slotSummary}。请等待空位后再派发。`,
-              { limit, activeCount: active.count, activeChildren: active.children },
+              `直属 ${role} 子会话已达并发上限（activeCount=${active.count}/${limit}，maxL1Concurrency=${settings.maxL1Concurrency}，maxL2Concurrency=${settings.maxL2Concurrency}），当前占位：${slotSummary}。请等待空位后再派发。`,
+              {
+                role,
+                limit,
+                activeCount: active.count,
+                maxL1Concurrency: settings.maxL1Concurrency,
+                maxL2Concurrency: settings.maxL2Concurrency,
+                activeChildren: active.children,
+              },
             );
           }
         } catch {
@@ -563,20 +556,8 @@ function createMatterSpawnTool(deps: MatterToolsDeps): AgentToolDefinition {
   });
 }
 
-function dispatchToolsGuidance(agentId: string, defaultRole: "lead" | "worker"): string {
-  const roleHint =
-    defaultRole === "lead"
-      ? `传 title、prompt，并按层数传 role="worker"（单项目直派执行，走 L2 配置与并发上限）或 role="lead"（多项目/复杂主线常驻 LD，走 L1 配置）`
-      : `传 title、prompt 和 role="worker"`;
-  const fallbackLabelsHint =
-    defaultRole === "lead"
-      ? `按角色设 \`labels\`：\`"matter.role": "lead" | "worker"\`（\`lead\` 配 \`"${MATTER_ROOT_AGENT_ID_LABEL}": "${agentId}"\`，\`worker\` 配 \`"${MATTER_PARENT_LEAD_ID_LABEL}": "${agentId}"\` / \`"${MATTER_ROOT_AGENT_ID_LABEL}": "${agentId}"\`）`
-      : `设 \`labels: { "matter.role": "worker", "${MATTER_PARENT_LEAD_ID_LABEL}": "${agentId}" }\``;
-  return [
-    `优先调用 \`matter_spawn_agent\`，${roleHint}（跨仓库优先传目标 \`workspaceId\`；同事项多代理传相同 \`matterId\` 与 \`matterTitle\` 实现看板聚合，L1 派发的 worker 自动继承 \`matter.id\`）。工具自动打标并按显式参数 > 看板配置 > 调用方快照取值，可用 \`matter_get_config\` 核对并发上限；如需完工自动唤醒可顺手 \`subscribe_agent({ agentId })\`。`,
-    `仅在该工具不可用时回退 \`create_agent\`（严禁绕过拒绝或并发上限）：先调 \`get_agent_status({ agentId: "${agentId}" })\` 取实时 currentModeId 再传 \`settings.modeId\`（跨 provider 先 \`inspect_provider\` 确认安全同档，禁用默认 "auto" 或隐式提权）；同步传入 provider/model、workspaceId、initialPrompt，保持 \`detached: false\`、\`subscribe: true\`，${fallbackLabelsHint}，禁止隐藏代理。`,
-  ].join("\n");
-}
+const DISPATCH_FALLBACK_GUIDANCE =
+  '派发调 `matter_spawn_agent`；仅不可用时按报错回退 create_agent，禁绕过拒绝或并发上限（按角色设 matter.role、detached: false、禁隐式 "auto" 提权）。';
 
 export function buildOrchestrationGuidance(
   role: MatterSessionRole | "master",
@@ -591,51 +572,48 @@ export function buildOrchestrationGuidance(
 }
 
 export function buildSmartDispatchGuidance(
-  ctx: ResolvedSessionContext,
+  _ctx: ResolvedSessionContext,
   settings: MatterOrchestrationSettings = DEFAULT_MATTER_ORCHESTRATION_SETTINGS,
 ): string {
   const normalized = normalizeOrchestrationSettings(settings);
   const lines = [
-    `${MATTER_ORCHESTRATION_PROMPT_MARKER}当前工作区已开启「智能分流 + 任务看板」动态 1/2/3 层子代理调度，请严格遵守**总管控制态 vs 直接执行态**角色一致性锁与降噪汇报规范：`,
-    "- **总管控制态（当前已有至少 1 个活跃子代理在运行时）**：当主会话已有活跃子代理在跑，若用户在主会话追加提出其他执行类任务、代码修改或排查工作，主会话**不要自己下场直接动手执行任务**，而是继续按需动态调用 `matter_spawn_agent` 起新的可见子代理去执行（新子代理会实时并入当前子代理树）；主会话在此期间**始终保持总管控制态**，只负责拆解、派发、决策协调与最终验收汇总，直到当前这一批活跃子代理全部结束。",
-    "- **直接执行态（当前没有多任务/活跃子代理在跑时，动态 1/2/3 层分流）**：① **1 层（小事直做）**——单轮问答、查 1~2 个文件或小范围单文件修改，直接在当前主会话快速完成，不过度拆代理；② **2 层（单项目明确任务直派 `role=\"worker\"`）**——已在目标项目内、拆出 2 个及以上边界清晰且干完即交差的并发子任务时，直接派发 `role=\"worker\"`（同批传相同 `matterId` 与 `matterTitle` 实现看板聚合），不套空壳 LD；③ **3 层（多项目总控 / 多轮闭环复杂事项派常驻 `role=\"lead\"`）**——多项目/跨仓库并行、单项目内多条独立大需求并行，或需「开发 ⇄ 只读 CR ⇄ 修复 → 验证」多轮闭环时，按项目/事项主线只派 **1 个常驻 L1 事项 LD** 作为自治降噪防火墙（后续追问优先复用唤醒，不重复开新卡）。",
-    "- **对人降噪汇报规范**：主会话是唯一对人窗口，只向用户上抛三类信息：① 阶段性/终态战果汇总；② 方向调整、权限审批、生产发布等高影响拍板；③ 需外部感知的风险周知。每条汇报尽量控制在 **500 字以内**，结论先行、大白话；**严禁转发子代理过程流水账**（除非用户主动追问细节）。",
-    "- **轻量纯问答例外**：轻量纯问答、状态说明或澄清确认仍可直接回复，不强行起代理。",
-    dispatchToolsGuidance(ctx.agentId, "lead"),
+    `${MATTER_ORCHESTRATION_PROMPT_MARKER}动态 1/2/3 层调度，严守控制态锁与降噪：`,
+    "- **控制态（已有活跃子代理）**：追加执行/修改/排查**不自己下场动手**，调 `matter_spawn_agent` 并入活跃树，专注协调验收至批次结束；轻量纯问答可直回。",
+    "- **执行态（无活跃子代理）**：①1层小事直做；②2层单项目并发直派 `role=\"worker\"`（同 `matterId`/`matterTitle` 聚合，不套空壳 L1）；③3层多项目/跨仓或多轮闭环派常驻 `role=\"lead\"` 复用并作降噪防火墙。",
+    "- **降噪与看板**：仅报阶段/终态、方向/审批/发布拍板或外部风险，≤500字结论先行，禁转过程流水账；2层直派收口或跨卡更新传 `matterId` 调 `matter_update`（清提醒加 `clearAttention:true`）。",
+    DISPATCH_FALLBACK_GUIDANCE,
   ];
   if (normalized.maxL1Concurrency > 0) {
-    lines.push(`严格遵守 \`maxL1Concurrency\`：同一时间最多并发运行 ${normalized.maxL1Concurrency} 个常驻 L1 事项 LD，超出部分请等待空位后再派发，不得突破并发上限。`);
+    lines.push(`并发上限：\`maxL1Concurrency=${normalized.maxL1Concurrency}\`，超限等空位。`);
   }
   if (normalized.maxL2Concurrency > 0) {
-    lines.push(`严格遵守 \`maxL2Concurrency\`：每个 L1 最多同时运行 ${normalized.maxL2Concurrency} 个 L2，超出部分请分批调度，不得突破并发上限。`);
+    lines.push(`并发上限：\`maxL2Concurrency=${normalized.maxL2Concurrency}\`，超限分批。`);
   }
   return lines.join("\n");
 }
 
 export function buildLeadParallelGuidance(
-  ctx: ResolvedSessionContext,
+  _ctx: ResolvedSessionContext,
   settings: MatterOrchestrationSettings = DEFAULT_MATTER_ORCHESTRATION_SETTINGS,
 ): string {
   const { maxL2Concurrency } = normalizeOrchestrationSettings(settings);
-  return [
-    `${MATTER_LEAD_PROMPT_MARKER}你当前是事项主会话（L1，\`matter.role=lead\`），作为该事项/项目主线的**自治降噪防火墙**，负责并行编排、闭环收口、决策协调与最终验收。`,
-    "- **总管控制态（已有活跃子代理在运行时）**：当已有至少 1 个活跃 L2 子代理在跑，收到追加的执行类任务、修改或排查时，**不要自己下场直接动手执行任务**，应继续按需动态调用 `matter_spawn_agent`（`role=\"worker\"`）派发新的可见子代理实时并入当前子代理树；始终保持总管控制态，只负责拆解、派发、决策协调与最终验收汇总，直到当前这一批活跃子代理全部结束（轻量纯问答或澄清确认仍可直接回复）。",
-    "- **直接执行态（当前无活跃子代理时）**：存在 2 个及以上独立可并行子工作流时，默认并发拆出可见 L2 执行子会话；仅在单步原子操作或强串行写同一文件时直接动手，不过度拆代理。",
-    "- **自治闭环与降噪防火墙**：内部自主消化完整闭环（研发类默认「开发 ⇄ 只读 CR（0 P0 即通过，最多 3 轮防死循环）⇄ 修复 → 测试/验证」），所有重试、排障与低风险可回退技术决策当场拍板；**严禁把中间态（一审完、二审完、修完某条 comment 等）上抛给 L0/总管**，仅在拿到阶段/终态战果或卡在方向分歧、权限审批、生产发布、外部风险等高影响节点时汇报一次（尽量 **500 字以内**、结论先行）并同步事项看板。",
-    maxL2Concurrency > 0
-      ? `严格遵守 \`maxL2Concurrency\`：同一时间最多并发运行 ${maxL2Concurrency} 个 L2，等待已有 L2 完成后再补发下一批，不得突破并发上限。`
-      : "当前不设 `maxL2Concurrency` 并发上限。",
-    dispatchToolsGuidance(ctx.agentId, "worker"),
-    "跟踪子会话，验收汇总并同步事项看板状态。",
-  ].join("\n");
+  const lines = [
+    `${MATTER_LEAD_PROMPT_MARKER}你是 L1 主会话（\`matter.role=lead\`），作自治降噪防火墙：`,
+    "- **控制态（已有活跃 L2）**：追加执行/修改/排查**不自己下场动手**，调 `matter_spawn_agent`（`role=\"worker\"`）并入活跃树至批次结束；轻量纯问答可直回。",
+    "- **执行态（无活跃 L2）**：≥2 独立子任务并发拆 L2；单步或写同文件直做。",
+    "- **自治闭环与降噪**：内部消化「开发 ⇄ 只读 CR（0 P0 通过，≤3 轮）⇄ 修复 → 验证」，禁上抛中间态/过程流水账；仅阶段/终态或方向/审批/发布/外部风险时 ≤500 字结论先行汇报并同步看板。",
+    DISPATCH_FALLBACK_GUIDANCE,
+  ];
+  if (maxL2Concurrency > 0) {
+    lines.push(`并发上限：\`maxL2Concurrency=${maxL2Concurrency}\`，超限等空位。`);
+  }
+  return lines.join("\n");
 }
 
 export function buildWorkerDeliveryGuidance(): string {
   return [
-    `${MATTER_WORKER_PROMPT_MARKER}你当前是事项执行子会话（L2，\`matter.role=worker\`）：`,
-    "- 专注单一明确子任务，高效端到端交付并做好自测验证；**只向所属父会话（L1 或主会话）汇报精确结果**。",
-    "- **边界红线**：**严禁直接唤醒总管（L0）或越级打扰用户**；**严禁操作任务看板**（不得调用 `matter_update` / `matter_clear_attention` / `matter_get_config`）；**严禁调用 `matter_spawn_agent` 或擅自执行生产发布、高风险不可逆写操作**；若承担只读 CR 角色，只提审查意见不改代码。",
-    "- **严禁继续分裂 L3 子会话**：不要继续分裂 L3 子会话（防套娃，服务端已硬禁用派发工具）。",
+    `${MATTER_WORKER_PROMPT_MARKER}你是 L2 执行子会话（\`matter.role=worker\`）：专注单一子任务端到端交付并自测，**只向父会话汇报精确结果**。`,
+    "- **边界红线**：禁唤醒 L0 或越级打扰用户；禁操作任务看板；禁继续分裂 L3 子会话；禁擅自生产发布或不可逆高风险写操作；只读 CR 只提意见不改代码。",
   ].join("\n");
 }
 
@@ -649,8 +627,9 @@ export function buildRoleSystemPrompts(
   if (ctx.isNativeSubagent) {
     return [];
   }
-  const prompts: string[] = [MATTER_SYSTEM_GUIDANCE];
+  const prompts: string[] = [];
   if (ctx.role === "lead") {
+    prompts.push(MATTER_SYSTEM_GUIDANCE);
     const leadGuidance = buildOrchestrationGuidance("lead", ctx, settings);
     if (leadGuidance) prompts.push(leadGuidance);
   } else {
@@ -897,12 +876,12 @@ function workerSpawnForbiddenError(): AgentToolResult {
 async function resolveMatterTargetForTool(
   paseo: PaseoApi,
   caller: { readonly id: string; readonly workspaceId: string | null },
-  explicitAgentId: string | undefined,
+  explicitAgentId: string | null | undefined,
   explicitMatterId: string | null,
   existingByMatter: ReturnType<MatterBoardStore["getMatterById"]>,
   deps: MatterToolsDeps,
 ): Promise<PaseoAgent> {
-  const directId = explicitAgentId?.trim();
+  const directId = nonEmptyString(explicitAgentId);
   if (directId || !existingByMatter) {
     return requireRelatedMatterTarget(
       paseo,
@@ -916,6 +895,12 @@ async function resolveMatterTargetForTool(
   const hasLiveCache = Boolean(deps.hostCache?.isLiveSubscribed());
   const isMissingFakeMatterId = (id: string): boolean =>
     Boolean(recordMatterId && id === recordMatterId && hasLiveCache && !deps.hostCache?.getAgent(id));
+  const isPlaceholderRecord = Boolean(
+    recordMatterId &&
+      existingByMatter.agentId === recordMatterId &&
+      !existingByMatter.leadAgentId &&
+      (existingByMatter.executorIds?.length ?? 0) === 0,
+  );
 
   const candidates: string[] = [];
   const pushUnique = (id: string | null | undefined) => {
@@ -948,7 +933,7 @@ async function resolveMatterTargetForTool(
     for (const execId of realExecutors) pushUnique(execId);
   }
 
-  if (candidates.length === 0) {
+  if (candidates.length === 0 || isPlaceholderRecord) {
     pushUnique(caller.id);
   }
 
@@ -981,61 +966,142 @@ async function resolveMatterTargetForTool(
 export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefinition[] {
   const matterUpdateTool = defineAgentTool({
     name: MATTER_UPDATE_TOOL,
-    title: "更新事项看板进展",
-    description:
-      "主动向 Paseo 右侧事项看板上报某个事项（默认为当前会话，L0/主会话也可传 agentId 指定目标 L1 事项会话）的业务态进展、阶段、百分比或待用户决策提醒。",
+    title: "更新事项看板",
+    description: "更新事项进展/状态/提醒或清提醒（默认当前会话）。",
     input: z.object({
       agentId: z
         .string()
+        .trim()
         .min(1)
         .optional()
-        .describe("目标事项主会话 ID；不填则默认更新当前调用工具的会话。"),
+        .describe("目标主会话ID，默认当前"),
       matterId: z
         .string()
+        .trim()
         .min(1)
         .max(120)
         .optional()
-        .describe("目标独立事项 ID（可选，优先于 agentId 定位聚合事项）。"),
-      title: z.string().min(1).max(160).optional().describe("事项名称（覆盖默认会话标题）"),
-      stage: z.string().max(80).optional().describe("当前阶段短标签，如：方案设计、联调验证、发布验收；传空字符串清除"),
-      summary: z.string().max(500).optional().describe("一句话业务进度摘要，面向决策者"),
+        .describe("聚合事项ID，优先于agentId"),
+      title: z.string().min(1).max(160).optional().describe("事项名称，覆盖会话标题"),
+      stage: z.string().max(80).optional().describe("阶段短标签；空串清除"),
+      summary: z.string().max(500).optional().describe("一句话业务摘要"),
       progress: z
         .number()
         .min(0)
         .max(100)
         .nullable()
         .optional()
-        .describe("0-100 的明确百分比进度；不适用或要清除可传 null"),
+        .describe("0-100进度；null清除"),
       status: matterReportStatusSchema
         .optional()
-        .describe("事项状态：working(进行中) | waiting_user(待用户处理) | review(待验收) | done(已完成) | blocked(阻塞待处理)"),
+        .describe("working|waiting_user|review|done|blocked"),
       needsUser: z
         .boolean()
         .optional()
-        .describe("是否需要用户介入处理；当 status 为 waiting_user 或 blocked 时会自动置为 true"),
+        .describe("需用户介入（待用户/阻塞自动true）"),
       needsUserReason: z
         .string()
         .max(400)
         .nullable()
         .optional()
-        .describe("为什么需要用户介入（例如待决策问题、关键风险或审批原因）"),
+        .describe("需介入原因；null清除"),
       recommendation: z
         .string()
         .max(400)
         .nullable()
         .optional()
-        .describe("给用户的推荐选项或建议处理动作"),
+        .describe("建议动作；null清除"),
+      clearAttention: z.boolean().optional().describe("true清除待处理提醒"),
     }),
     async execute(input, context) {
-      await deps.store.ensureLoaded();
+      if (typeof deps.store.isLoaded !== "function" || !deps.store.isLoaded()) {
+        await deps.store.ensureLoaded();
+      }
       const localGuardError = checkLocalCallerGuard(context.agent, deps, "board");
       if (localGuardError) return localGuardError;
-      const explicitMatterId = input.matterId?.trim() || null;
+      const wantsClearAttention = input.clearAttention === true;
+      const hasNonEmptyNeedsUserReason = Boolean(nonEmptyString(input.needsUserReason));
+      if (
+        wantsClearAttention &&
+        (input.needsUser === true ||
+          input.status === "waiting_user" ||
+          input.status === "blocked" ||
+          hasNonEmptyNeedsUserReason)
+      ) {
+        return spawnError(
+          "invalid_input",
+          "clearAttention=true 不可与 needsUser=true、非空 needsUserReason 或 waiting_user/blocked 同时使用。",
+        );
+      }
+      const explicitAgentId = nonEmptyString(input.agentId);
+      const explicitMatterId = nonEmptyString(input.matterId);
       const existingByMatter = explicitMatterId ? deps.store.getMatterById(explicitMatterId) : undefined;
+      const matterAttentionKey = explicitMatterId ?? explicitAgentId ?? context.agent.id;
+      const beforeAttentionVersions = new Map<string, string>();
+      let beforeRuntimeSeq = 0;
+      if (wantsClearAttention) {
+        beforeRuntimeSeq =
+          typeof deps.store.currentRuntimeSeq === "function" ? deps.store.currentRuntimeSeq() : 0;
+        const recordAttentionKey = (candidateId: string | null | undefined) => {
+          const trimmed = nonEmptyString(candidateId);
+          if (!trimmed || beforeAttentionVersions.has(trimmed)) return;
+          beforeAttentionVersions.set(trimmed, deps.store.attentionVersion(trimmed));
+        };
+        const recordMatterMembers = (record: ReturnType<MatterBoardStore["getMatter"]>) => {
+          if (!record) return;
+          recordAttentionKey(record.matterId);
+          recordAttentionKey(record.leadAgentId);
+          recordAttentionKey(record.agentId);
+          for (const execId of record.executorIds ?? []) {
+            recordAttentionKey(execId);
+          }
+        };
+        recordAttentionKey(matterAttentionKey);
+        recordAttentionKey(explicitAgentId);
+        if (!existingByMatter && !explicitAgentId) {
+          recordAttentionKey(context.agent.id);
+        }
+        recordMatterMembers(existingByMatter);
+        const fallbackAgentKey = explicitAgentId ?? context.agent.id;
+        const fallbackRecord =
+          !explicitMatterId || !existingByMatter || explicitAgentId
+            ? deps.store.getMatter(fallbackAgentKey)
+            : undefined;
+        recordMatterMembers(fallbackRecord);
+        const inferredMatterId =
+          explicitMatterId ??
+          nonEmptyString(fallbackRecord?.matterId) ??
+          nonEmptyString(deps.hostCache?.getAgent(fallbackAgentKey)?.labels?.[MATTER_ID_LABEL]);
+        recordAttentionKey(inferredMatterId);
+        if (inferredMatterId && typeof deps.hostCache?.getAllAgents === "function") {
+          for (const cached of deps.hostCache.getAllAgents()) {
+            if (cached.labels?.[MATTER_ID_LABEL] === inferredMatterId) {
+              recordAttentionKey(cached.id);
+            }
+          }
+        }
+      }
+      const hasStaleAttention = (discoveredIds?: Iterable<string>): boolean => {
+        for (const [key, prevVersion] of beforeAttentionVersions) {
+          if (deps.store.attentionVersion(key) !== prevVersion) {
+            return true;
+          }
+        }
+        if (discoveredIds && typeof deps.store.getRuntimeUpdatedSeq === "function") {
+          for (const candidateId of discoveredIds) {
+            const trimmed = nonEmptyString(candidateId);
+            if (!trimmed) continue;
+            if (deps.store.getRuntimeUpdatedSeq(trimmed) > beforeRuntimeSeq) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
       const target = await resolveMatterTargetForTool(
         context.paseo,
         { id: context.agent.id, workspaceId: context.agent.workspaceId },
-        input.agentId,
+        explicitAgentId,
         explicitMatterId,
         existingByMatter,
         deps,
@@ -1050,15 +1116,6 @@ export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefiniti
         "board",
       );
       if (liveGuardError) return liveGuardError;
-
-      const effectiveNeedsUser =
-        input.needsUser !== undefined
-          ? input.needsUser
-          : input.status === "waiting_user" || input.status === "blocked"
-            ? true
-            : input.status === "done" || input.status === "working" || input.status === "review"
-              ? false
-              : undefined;
 
       const existingRecord = existingByMatter ?? deps.store.getMatter(targetAgentId);
       const isExistingSharedMatter = Boolean(
@@ -1070,63 +1127,265 @@ export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefiniti
       const preservedWorkspaceId =
         isExistingSharedMatter && existingRecord?.workspaceId
           ? existingRecord.workspaceId
-          : target.workspaceId;
+          : (target.workspaceId ?? existingRecord?.workspaceId ?? null);
 
       const shouldUpdatePrimaryAgentId =
         !existingByMatter ||
         existingByMatter.agentId === explicitMatterId ||
         (!existingByMatter.leadAgentId && existingByMatter.agentId !== targetAgentId);
-      const patch: Parameters<MatterBoardStore["upsertMatter"]>[1] = {
-        workspaceId: preservedWorkspaceId,
-        reportedAt: new Date().toISOString(),
-        ...(explicitMatterId
-          ? {
-              matterId: explicitMatterId,
-              ...(shouldUpdatePrimaryAgentId ? { agentId: targetAgentId } : {}),
-            }
-          : {}),
-      };
-      if (input.title !== undefined) patch.title = input.title.trim() || null;
-      if (input.stage !== undefined) patch.stage = input.stage.trim() || null;
-      if (input.summary !== undefined) patch.summary = input.summary.trim() || null;
-      if (input.progress !== undefined) patch.progress = input.progress;
-      if (input.status !== undefined) patch.reportedStatus = input.status;
-      if (effectiveNeedsUser !== undefined) {
-        patch.needsUser = effectiveNeedsUser;
-        if (!effectiveNeedsUser && input.needsUserReason === undefined) {
-          patch.needsUserReason = null;
+
+      let saved: ReturnType<MatterBoardStore["upsertMatter"]>;
+      let hasExtraUpdateFields = false;
+
+      if (wantsClearAttention) {
+        if (hasStaleAttention([targetAgentId])) {
+          return spawnError("stale_attention", "等待刷新时事项或提醒已更新，未清除。请核对最新状态后重试。");
         }
-      }
-      if (input.needsUserReason !== undefined) {
-        patch.needsUserReason = input.needsUserReason ? input.needsUserReason.trim() || null : null;
-      }
-      if (input.recommendation !== undefined) {
-        patch.recommendation = input.recommendation ? input.recommendation.trim() || null : null;
-      }
-      // Re-raising attention overrides prior ack
-      if (effectiveNeedsUser === true) {
-        patch.attentionAckAt = null;
+        if (hasLiveAttentionIssue(target)) {
+          return spawnError("active_attention", "会话仍有实时错误或待审批操作，请先打开原会话处理。");
+        }
+        const effectiveMatterId =
+          explicitMatterId ??
+          nonEmptyString(target.labels?.[MATTER_ID_LABEL]) ??
+          existingRecord?.matterId ??
+          null;
+        const hasLiveCache = Boolean(deps.hostCache?.isLiveSubscribed());
+        const memberIds = new Set<string>();
+        const pushMember = (candidateId: string | null | undefined) => {
+          const trimmed = nonEmptyString(candidateId);
+          if (!trimmed || trimmed === targetAgentId) return;
+          if (
+            effectiveMatterId &&
+            trimmed === effectiveMatterId &&
+            hasLiveCache &&
+            !deps.hostCache?.getAgent(trimmed)
+          ) {
+            return;
+          }
+          memberIds.add(trimmed);
+        };
+        pushMember(existingRecord?.leadAgentId);
+        pushMember(existingRecord?.agentId);
+        for (const execId of existingRecord?.executorIds ?? []) {
+          pushMember(execId);
+        }
+        if (effectiveMatterId && typeof deps.hostCache?.getAllAgents === "function") {
+          for (const cached of deps.hostCache.getAllAgents()) {
+            if (cached.labels?.[MATTER_ID_LABEL] === effectiveMatterId) {
+              pushMember(cached.id);
+            }
+          }
+        }
+        for (const memberId of memberIds) {
+          const refreshedMember =
+            (await context.paseo.agents.ref(memberId).refresh().catch(() => null))?.agent ??
+            deps.hostCache?.getAgent(memberId);
+          if (
+            !refreshedMember ||
+            refreshedMember.archivedAt ||
+            refreshedMember.status === "closed" ||
+            isCompanionHelperAgent(refreshedMember)
+          ) {
+            continue;
+          }
+          if (refreshedMember.id === memberId) {
+            deps.hostCache?.upsertAgent(refreshedMember, { notify: false });
+          }
+          if (hasLiveAttentionIssue(refreshedMember)) {
+            return spawnError(
+              "active_attention",
+              "该事项仍有活跃成员存在实时错误或待审批操作，请先处理后再清除提醒。",
+            );
+          }
+        }
+        if (hasStaleAttention([targetAgentId, ...memberIds])) {
+          return spawnError("stale_attention", "等待刷新时事项或提醒已更新，未清除。请核对最新状态后重试。");
+        }
+        const cleared = deps.store.clearAttention(
+          explicitMatterId ?? targetAgentId,
+          preservedWorkspaceId,
+          explicitMatterId
+            ? {
+                matterId: explicitMatterId,
+                ...(shouldUpdatePrimaryAgentId ? { agentId: targetAgentId } : {}),
+              }
+            : undefined,
+        );
+        saved = cleared;
+        hasExtraUpdateFields =
+          input.title !== undefined ||
+          input.stage !== undefined ||
+          input.summary !== undefined ||
+          input.progress !== undefined ||
+          input.status !== undefined ||
+          input.recommendation !== undefined;
+        if (hasExtraUpdateFields) {
+          const patch: Parameters<MatterBoardStore["upsertMatter"]>[1] = {
+            workspaceId: cleared.workspaceId ?? preservedWorkspaceId,
+            reportedAt: new Date().toISOString(),
+            needsUser: false,
+            needsUserReason: null,
+            attentionAckAt: cleared.attentionAckAt,
+            ...(explicitMatterId
+              ? {
+                  matterId: explicitMatterId,
+                  ...(shouldUpdatePrimaryAgentId ? { agentId: targetAgentId } : {}),
+                }
+              : {}),
+          };
+          if (input.title !== undefined) patch.title = input.title.trim() || null;
+          if (input.stage !== undefined) patch.stage = input.stage.trim() || null;
+          if (input.summary !== undefined) patch.summary = input.summary.trim() || null;
+          if (input.progress !== undefined) patch.progress = input.progress;
+          if (input.status !== undefined) patch.reportedStatus = input.status;
+          if (input.recommendation !== undefined) {
+            patch.recommendation = input.recommendation ? input.recommendation.trim() || null : null;
+          }
+          saved = deps.store.upsertMatter(explicitMatterId ?? targetAgentId, patch);
+        }
+      } else {
+        const effectiveNeedsUser =
+          input.needsUser !== undefined
+            ? input.needsUser
+            : input.status === "waiting_user" || input.status === "blocked"
+              ? true
+              : input.status === "done" || input.status === "working" || input.status === "review"
+                ? false
+                : undefined;
+
+        const patch: Parameters<MatterBoardStore["upsertMatter"]>[1] = {
+          workspaceId: preservedWorkspaceId,
+          reportedAt: new Date().toISOString(),
+          ...(explicitMatterId
+            ? {
+                matterId: explicitMatterId,
+                ...(shouldUpdatePrimaryAgentId ? { agentId: targetAgentId } : {}),
+              }
+            : {}),
+        };
+        if (input.title !== undefined) patch.title = input.title.trim() || null;
+        if (input.stage !== undefined) patch.stage = input.stage.trim() || null;
+        if (input.summary !== undefined) patch.summary = input.summary.trim() || null;
+        if (input.progress !== undefined) patch.progress = input.progress;
+        if (input.status !== undefined) patch.reportedStatus = input.status;
+        if (effectiveNeedsUser !== undefined) {
+          patch.needsUser = effectiveNeedsUser;
+          if (!effectiveNeedsUser && input.needsUserReason === undefined) {
+            patch.needsUserReason = null;
+          }
+        }
+        if (input.needsUserReason !== undefined) {
+          patch.needsUserReason = input.needsUserReason ? input.needsUserReason.trim() || null : null;
+        }
+        if (input.recommendation !== undefined) {
+          patch.recommendation = input.recommendation ? input.recommendation.trim() || null : null;
+        }
+        // Re-raising attention overrides prior ack
+        if (effectiveNeedsUser === true) {
+          patch.attentionAckAt = null;
+        }
+
+        saved = deps.store.upsertMatter(explicitMatterId ?? targetAgentId, patch);
       }
 
-      const saved = deps.store.upsertMatter(explicitMatterId ?? targetAgentId, patch);
+      const affectedWorkspace = saved.workspaceId ?? context.agent.workspaceId;
       if (deps.notifyAgentChanged) {
-        deps.notifyAgentChanged(targetAgentId, saved.workspaceId);
+        deps.notifyAgentChanged(targetAgentId, affectedWorkspace);
       } else {
-        deps.notifyWorkspaceChanged(saved.workspaceId);
+        deps.notifyWorkspaceChanged(affectedWorkspace);
       }
 
       // Send a native Paseo notification when explicitly escalating to user
       if (saved.needsUser && saved.needsUserReason) {
-        try {
-          await context.notifications.send({
-            title: `事项待处理：${saved.title ?? context.agent.title ?? targetAgentId.slice(0, 8)}`,
+        const displayTitle = saved.title ?? context.agent.title ?? targetAgentId.slice(0, 8);
+        const title = `Action Needed · 待处理：${displayTitle}`;
+        const token = hashNotificationToken(saved.needsUserReason);
+        const key = `matter-needs-user:${targetAgentId}:${token}`;
+        if (deps.notificationDispatcher) {
+          await deps.notificationDispatcher.dispatch({
+            targetId: targetAgentId,
+            kind: "decision",
+            token,
+            title,
             body: saved.needsUserReason,
-            key: `matter-needs-user:${targetAgentId}:${saved.needsUserReason.slice(0, 40)}`,
+            key,
             open: { type: "agent", agentId: targetAgentId },
+            data: {
+              kind: "decision",
+              agentId: targetAgentId,
+              ...(saved.matterId ? { matterId: saved.matterId } : {}),
+              ...(saved.workspaceId ? { workspaceId: saved.workspaceId } : {}),
+            },
+            notifications: context.notifications,
           });
-        } catch {
-          // Best-effort notification
+        } else {
+          try {
+            await context.notifications?.send({
+              title,
+              body: saved.needsUserReason,
+              key,
+              open: { type: "agent", agentId: targetAgentId },
+            });
+          } catch {
+            // Best-effort notification
+          }
         }
+      } else if (input.status === "review" && saved.reportedStatus === "review") {
+        const displayTitle = saved.title ?? context.agent.title ?? targetAgentId.slice(0, 8);
+        const title = `Review · 待验收：${displayTitle}`;
+        const body = saved.summary ?? "事项已交付，等待你的验收。";
+        const canonicalTargetId = saved.matterId?.trim() || targetAgentId;
+        const token = hashNotificationToken(body);
+        if (deps.notificationDispatcher) {
+          const alreadyRecentlyNotified =
+            deps.notificationDispatcher.hasRecent("review", canonicalTargetId) ||
+            (canonicalTargetId !== targetAgentId &&
+              deps.notificationDispatcher.hasRecent("review", targetAgentId));
+          if (!alreadyRecentlyNotified) {
+            await deps.notificationDispatcher.dispatch({
+              targetId: canonicalTargetId,
+              kind: "review",
+              token,
+              title,
+              body,
+              open: { type: "agent", agentId: targetAgentId },
+              data: {
+                kind: "review",
+                agentId: targetAgentId,
+                ...(saved.matterId ? { matterId: saved.matterId } : {}),
+                ...(saved.workspaceId ? { workspaceId: saved.workspaceId } : {}),
+              },
+              notifications: context.notifications,
+            });
+          }
+        } else {
+          try {
+            await context.notifications?.send({
+              title,
+              body,
+              key: `matter-review:${canonicalTargetId}:${token}`,
+              open: { type: "agent", agentId: targetAgentId },
+            });
+          } catch {
+            // Best-effort notification
+          }
+        }
+      }
+
+      if (wantsClearAttention) {
+        return {
+          text: hasExtraUpdateFields
+            ? `已清除事项提醒并更新看板（agentId=${targetAgentId}，status=${saved.reportedStatus ?? "auto"}${saved.stage ? `，stage=${saved.stage}` : ""}${saved.progress !== null ? `，progress=${saved.progress}%` : ""}）。`
+            : `已清除事项（agentId=${targetAgentId}）的待处理高亮提醒。`,
+          structuredContent: {
+            ...saved,
+            agentId: targetAgentId,
+            ...(explicitMatterId || (saved.matterId && saved.matterId !== targetAgentId)
+              ? { matterId: saved.matterId ?? explicitMatterId }
+              : {}),
+            cleared: true,
+          },
+        };
       }
 
       return {
@@ -1136,179 +1395,7 @@ export function createMatterAgentTools(deps: MatterToolsDeps): AgentToolDefiniti
     },
   });
 
-  const matterClearAttentionTool = defineAgentTool({
-    name: MATTER_CLEAR_ATTENTION_TOOL,
-    title: "清除事项待处理提醒",
-    description:
-      "清除指定事项（默认当前会话）在事项看板上的“待你处理”高亮提醒。",
-    input: z.object({
-      agentId: z
-        .string()
-        .min(1)
-        .optional()
-        .describe("目标事项主会话 ID；不填则默认当前会话。"),
-      matterId: z
-        .string()
-        .min(1)
-        .max(120)
-        .optional()
-        .describe("目标独立事项 ID（可选）。"),
-    }),
-    async execute(input, context) {
-      if (!deps.store.isLoaded()) await deps.store.ensureLoaded();
-      const localGuardError = checkLocalCallerGuard(context.agent, deps, "board");
-      if (localGuardError) return localGuardError;
-      const explicitMatterId = input.matterId?.trim() || null;
-      const existingByMatter = explicitMatterId ? deps.store.getMatterById(explicitMatterId) : undefined;
-      const attentionKey =
-        explicitMatterId ??
-        input.agentId?.trim() ??
-        existingByMatter?.leadAgentId ??
-        existingByMatter?.agentId ??
-        context.agent.id;
-      const version = deps.store.attentionVersion(attentionKey);
-      const target = await resolveMatterTargetForTool(
-        context.paseo,
-        { id: context.agent.id, workspaceId: context.agent.workspaceId },
-        input.agentId,
-        explicitMatterId,
-        existingByMatter,
-        deps,
-      );
-      const targetAgentId = target.id;
-      deps.hostCache?.upsertAgent(target, { notify: false });
-      const liveGuardError = await checkLiveCallerGuard(
-        context.agent.id,
-        target,
-        context.paseo,
-        deps,
-        "board",
-      );
-      if (liveGuardError) return liveGuardError;
-      if (version !== deps.store.attentionVersion(attentionKey)) {
-        return spawnError("stale_attention", "等待刷新时事项或提醒已更新，未清除。请核对最新状态后重试。");
-      }
-      if (hasLiveAttentionIssue(target)) {
-        return spawnError("active_attention", "会话仍有实时错误或待审批操作，请先打开原会话处理。");
-      }
-      const matterRecord = existingByMatter ?? deps.store.getMatter(targetAgentId);
-      const effectiveMatterId =
-        explicitMatterId ??
-        nonEmptyString(target.labels?.[MATTER_ID_LABEL]) ??
-        matterRecord?.matterId ??
-        null;
-      const memberIds = new Set<string>();
-      const pushMember = (candidateId: string | null | undefined) => {
-        const trimmed = nonEmptyString(candidateId);
-        if (!trimmed || trimmed === targetAgentId) return;
-        if (effectiveMatterId && trimmed === effectiveMatterId && !deps.hostCache?.getAgent(trimmed)) {
-          return;
-        }
-        memberIds.add(trimmed);
-      };
-      pushMember(matterRecord?.leadAgentId);
-      pushMember(matterRecord?.agentId);
-      for (const execId of matterRecord?.executorIds ?? []) {
-        pushMember(execId);
-      }
-      if (effectiveMatterId && typeof deps.hostCache?.getAllAgents === "function") {
-        for (const cached of deps.hostCache.getAllAgents()) {
-          if (cached.labels?.[MATTER_ID_LABEL] === effectiveMatterId) {
-            pushMember(cached.id);
-          }
-        }
-      }
-      for (const memberId of memberIds) {
-        const refreshedMember =
-          (await context.paseo.agents.ref(memberId).refresh().catch(() => null))?.agent ??
-          deps.hostCache?.getAgent(memberId);
-        if (
-          !refreshedMember ||
-          refreshedMember.archivedAt ||
-          refreshedMember.status === "closed" ||
-          isCompanionHelperAgent(refreshedMember)
-        ) {
-          continue;
-        }
-        if (refreshedMember.id === memberId) {
-          deps.hostCache?.upsertAgent(refreshedMember, { notify: false });
-        }
-        if (hasLiveAttentionIssue(refreshedMember)) {
-          return spawnError(
-            "active_attention",
-            "该事项仍有活跃成员存在实时错误或待审批操作，请先处理后再清除提醒。",
-          );
-        }
-      }
-      const preservedWorkspaceId = matterRecord?.workspaceId ?? target.workspaceId ?? null;
-      const saved = deps.store.clearAttention(explicitMatterId ?? targetAgentId, preservedWorkspaceId);
-      const affectedWorkspace = saved.workspaceId ?? context.agent.workspaceId;
-      if (deps.notifyAgentChanged) {
-        deps.notifyAgentChanged(targetAgentId, affectedWorkspace);
-      } else {
-        deps.notifyWorkspaceChanged(affectedWorkspace);
-      }
-      return {
-        text: `已清除事项（agentId=${targetAgentId}）的待处理高亮提醒。`,
-        structuredContent: {
-          agentId: targetAgentId,
-          ...(explicitMatterId || (saved.matterId && saved.matterId !== targetAgentId)
-            ? { matterId: saved.matterId ?? explicitMatterId }
-            : {}),
-          cleared: true,
-        },
-      };
-    },
-  });
-
-  const matterGetConfigTool = defineAgentTool({
-    name: MATTER_GET_CONFIG_TOOL,
-    title: "读取事项编排配置",
-    description:
-      "只读查询当前事项看板生效的 L1/L2 编排配置（模型/Provider、modeId、thinkingOptionId、features 及 L1/L2 并发上限），支持运行时热更新读取，无需重启会话。",
-    input: z.object({}),
-    async execute(_input, context) {
-      if (typeof deps.store?.ensureLoaded === "function") {
-        await deps.store.ensureLoaded();
-      }
-      const localGuardError = checkLocalCallerGuard(context.agent, deps, "board");
-      if (localGuardError) return localGuardError;
-      const liveGuardError = await checkLiveCallerGuard(
-        context.agent.id,
-        null,
-        context.paseo,
-        deps,
-        "board",
-      );
-      if (liveGuardError) return liveGuardError;
-      const settings = resolveOrchestrationSettings(deps);
-      const concurrencyParts: string[] = [];
-      if (settings.maxL1Concurrency > 0) {
-        concurrencyParts.push(`最多同时运行 ${settings.maxL1Concurrency} 个 L1`);
-      }
-      if (settings.maxL2Concurrency > 0) {
-        concurrencyParts.push(`最多同时运行 ${settings.maxL2Concurrency} 个 L2`);
-      }
-      const concurrencyLabel = concurrencyParts.length ? concurrencyParts.join("，") : "不限并发";
-      const payload = {
-        l1: formatRoleConfigPayload(settings.l1),
-        l2: formatRoleConfigPayload(settings.l2),
-        maxL1Concurrency: settings.maxL1Concurrency,
-        maxL2Concurrency: settings.maxL2Concurrency,
-        concurrencyLabel,
-        currentAgent: {
-          agentId: context.agent.id,
-          workspaceId: context.agent.workspaceId ?? null,
-        },
-      };
-      return {
-        text: JSON.stringify(payload, null, 2),
-        structuredContent: payload,
-      };
-    },
-  });
-
-  return [matterUpdateTool, matterClearAttentionTool, matterGetConfigTool, createMatterSpawnTool(deps)];
+  return [matterUpdateTool, createMatterSpawnTool(deps)];
 }
 
 function extractRoleFromMetadata(
@@ -1420,7 +1507,7 @@ export function attachMatterToolsHook(server: PluginServerContext, deps: MatterT
     ...tool,
     execute: tracked(async (input, context) => tool.execute(input, context)),
   }));
-  const toolNames = new Set(tools.map((t) => t.name));
+  const toolNames = new Set([...tools.map((t) => t.name), ...WORKER_BLOCKED_TOOLS]);
   const pendingCreates: PendingCreateSnapshot[] = [];
   const MAX_MEMORY_SESSION_META = 512;
   const memorySessionMeta = new Map<string, PersistedAgentSessionMeta>();

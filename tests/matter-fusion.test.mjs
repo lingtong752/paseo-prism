@@ -261,7 +261,7 @@ test("mapMatterCardToLiveStatus、formatMatterProgress、formatElapsed 与默认
   );
   assert.ok(guidance?.includes("小事直做"));
   assert.ok(guidance?.includes("create_agent"));
-  assert.ok(guidance?.includes("main-1"));
+  assert.ok(guidance?.includes("matter_spawn_agent"));
 });
 
 test("extractLiveActivityFromEntries 与 extractCompletionConclusion 准确提取运行中命令与完成结论", () => {
@@ -1068,7 +1068,7 @@ function host(agents, overrides = {}) {
   } };
 }
 
-function fixture(t, agents, overrides = {}, settings = {}) {
+function fixture(t, agents, overrides = {}, settings = {}, registerOptions = {}) {
   const store = memoryStore();
   const paseo = host(agents, overrides);
   const hooks = new Map(), handlers = new Map();
@@ -1084,7 +1084,7 @@ function fixture(t, agents, overrides = {}, settings = {}) {
       read: settings.read ?? (async () => state),
       subscribe(cb) { emit = cb; return () => {}; },
     }),
-  }, store);
+  }, store, registerOptions);
   t.after(dispose);
   return {
     emit, store, paseo, dispose,
@@ -1173,12 +1173,12 @@ test("matter_spawn_agent 按实时角色选 L2，显式参数优先于 custom，
   assert.deepEqual(creations[0].labels, { "matter.role": "worker", "matter.parent_lead_id": "caller" });
   assert.deepEqual(creations[0].config, {
     provider: "source/custom", modeId: "full-access", thinkingOptionId: "medium",
-    options: { fast: false, other: "preserved" },
+    options: { fast: true, other: "preserved" },
   });
   const result = await run({ provider: "target", model: "family/new", modeId: "auto", thinkingOptionId: "low" });
   assert.equal(result.structuredContent.modeSource, "explicit");
   assert.deepEqual(creations[1].config, {
-    provider: "target/family/new", modeId: "auto", thinkingOptionId: "low", options: { fast: false },
+    provider: "target/family/new", modeId: "auto", thinkingOptionId: "low",
   });
   settings.l2.strategy = "inherit";
   assert.equal((await run()).structuredContent.modeSource, "inherited");
@@ -1404,12 +1404,12 @@ test("matter_spawn_agent 只注入允许编排的交互会话，关闭后已挂�
   assert.equal(disabled.structuredContent.code, "orchestration_disabled");
 });
 
-test("L0 和 L1 均优先 matter_spawn_agent，原生回退要求重新读取实时模式", () => {
-  for (const [role, parentLabel] of [["normal", "matter.root_agent_id"], ["lead", "matter.parent_lead_id"]]) {
+test("L0 和 L1 均优先 matter_spawn_agent，精简回退说明不再内嵌冗长原生手册", () => {
+  for (const role of ["normal", "lead"]) {
     const guidance = buildOrchestrationGuidance(role, { role, agentId: "self", modeId: "stale-mode" });
-    assert.match(guidance, /matter_spawn_agent[\s\S]*仅在.*不可用.*create_agent/);
-    assert.match(guidance, /get_agent_status.*self.*currentModeId.*settings\.modeId.*inspect_provider/);
-    assert.ok(guidance.includes(parentLabel));
+    assert.match(guidance, /matter_spawn_agent[\s\S]*仅不可用时按报错回退 create_agent，禁绕过拒绝或并发上限/);
+    assert.doesNotMatch(guidance, /get_agent_status/);
+    assert.doesNotMatch(guidance, /inspect_provider/);
     assert.doesNotMatch(guidance, /stale-mode/);
   }
 });
@@ -1428,10 +1428,12 @@ test("工具与写 RPC 拒绝跨区、缺失、旁聊、审阅和后台目标，
   const tools = createMatterAgentTools({ store, notifyWorkspaceChanged() {} });
   const ctx = { paseo, agent: caller };
   const update = tools.find(tool => tool.name === "matter_update");
-  const clear = tools.find(tool => tool.name === "matter_clear_attention");
+  assert.equal(tools.find(tool => tool.name === "matter_clear_attention"), undefined);
+  assert.equal(tools.find(tool => tool.name === "matter_get_config"), undefined);
   for (const agentId of [...targets.map(a => a.id), "gone"]) {
     const input = { agentId, summary: "no", message: "no", hidden: true };
-    for (const tool of [update, clear]) await assert.rejects(tool.execute(input, ctx), /sessionMissing/);
+    await assert.rejects(update.execute(input, ctx), /sessionMissing/);
+    await assert.rejects(update.execute({ agentId, clearAttention: true }, ctx), /sessionMissing/);
     for (const contract of [contracts.boardSendMessageRpc, contracts.boardCompleteMatterRpc,
       contracts.boardUpdateMatterRpc, contracts.boardClearAttentionRpc, contracts.boardToggleMatterHiddenRpc]) {
       await assert.rejects(rpc(contract, input), /sessionMissing/);
@@ -1445,7 +1447,12 @@ test("工具与写 RPC 拒绝跨区、缺失、旁聊、审阅和后台目标，
   const broken = host([], { refresh: async () => { throw new Error("offline"); } });
   await assert.rejects(update.execute({}, { ...ctx, paseo: broken }), /sessionMissing/);
   store.upsertMatter(caller.id, { summary: "private" });
-  assert.deepEqual((await clear.execute({}, ctx)).structuredContent, { agentId: caller.id, cleared: true });
+  const clearRes = await update.execute({ clearAttention: true }, ctx);
+  assert.equal(clearRes.isError, undefined);
+  assert.equal(clearRes.structuredContent.agentId, caller.id);
+  assert.equal(clearRes.structuredContent.cleared, true);
+  assert.equal(clearRes.structuredContent.needsUser, false);
+  assert.ok(clearRes.structuredContent.attentionAckAt);
 });
 
 const resolutions = [contracts.boardClearAttentionRpc, contracts.boardCompleteMatterRpc];
@@ -1590,7 +1597,7 @@ test("发送结果未知或运行中不重试，只有明确拒绝队列参数�
   }
 });
 
-test("逐字段容错迁移保留开关、并发和嵌套合法配置", () => {
+test("逐字段容错迁移保留开关、并发和嵌套合法配置，且宽容忽略已移除的旧 features 字段", () => {
   const settings = matterOrchestrationSettings.migrate({
     enableOrchestration: false, maxL2Concurrency: 51,
     l1: { strategy: "custom", provider: " test ", model: 1, features: { ok: false, bad: 0 } },
@@ -1598,7 +1605,8 @@ test("逐字段容错迁移保留开关、并发和嵌套合法配置", () => {
   assert.equal(settings.enableOrchestration, false);
   assert.equal(settings.maxL2Concurrency, 0);
   assert.equal(settings.l1.provider, "test");
-  assert.deepEqual(settings.l1.features, { ok: false });
+  assert.equal(settings.l1.model, null);
+  assert.equal("features" in settings.l1, false);
   assert.equal(normalizeOrchestrationSettings({ l2: null, maxL2Concurrency: 2 }).maxL2Concurrency, 2);
 });
 
@@ -1671,6 +1679,7 @@ test("提取器遵守 user_message 与 turnId 边界，失败不引用上一轮�
 test("同父并发终态去重，失败重试沿用批次 ID，取消、关闭、归档不污染下一批", async t => {
   const a = child("a"), b = child("b");
   const attempts = [], cards = [];
+  let clock = 1_700_000_000_000;
   const { hook, store } = fixture(t, [a, b], { timeline: {
     refetch: async () => ({ entries: [{ turnId: "a1", item: { type: "assistant_message", text: "ok" } }] }),
     append: async row => {
@@ -1678,11 +1687,12 @@ test("同父并发终态去重，失败重试沿用批次 ID，取消、关闭�
       if (attempts.length === 1) throw new Error("lost receipt");
       cards.push(row);
     },
-  } });
+  } }, {}, { now: () => clock });
   const start = (agent, turnId) => hook("turn.before", { agent, turnId });
   const finish = (agent, turnId, outcome = { kind: "completed" }) => hook("turn.after", { agent, turnId, outcome });
   await Promise.all([start(a, "a1"), start(b, "b1")]);
   await Promise.all([finish(a, "a1"), finish(b, "b1", { kind: "failed", error: { message: "boom" } })]);
+  clock += 2_000;
   await finish(a, "a1");
   assert.equal(attempts[0], attempts[1]);
   assert.equal(cards.length, 1);
@@ -1863,16 +1873,18 @@ test("旧轮读取晚到只结算原批，不覆盖新轮错误摘要", async t 
 test("追加失败隔离重试，下一批不携带上一批成员", async t => {
   const a = child("a"), b = child("b");
   const attempts = [];
+  let clock = 1_700_000_000_000;
   const { hook } = fixture(t, [a, b], { timeline: {
     append: async row => {
       attempts.push(row);
       if (attempts.length === 1) throw new Error("retry");
     },
-  } });
+  } }, {}, { now: () => clock });
   for (const agent of [a, b]) {
     const payload = { agent, turnId: agent.id };
     await hook("turn.before", payload);
     await hook("turn.after", { ...payload, outcome: { kind: "failed", error: { message: agent.id } } });
+    clock += 2_000;
   }
   assert.deepEqual(attempts.map(row => row.data.entries.map(item => item.agentId)), [["a"], ["a"], ["b"]]);
   assert.equal(attempts[0].id, attempts[1].id);
@@ -1943,8 +1955,8 @@ test("TTL 回收不丢未确认的批次，重试成功后才标记已投递", a
 test("matter_spawn_agent 默认角色参考真实 parentAgentId，畸形标签不误标子会话为 lead", () => {
   const settings = {
     enableOrchestration: true,
-    l1: { strategy: "inherit", provider: null, model: null, modeId: null, thinkingOptionId: null, features: {} },
-    l2: { strategy: "inherit", provider: null, model: null, modeId: null, thinkingOptionId: null, features: {} },
+    l1: { strategy: "inherit", provider: null, model: null, modeId: null, thinkingOptionId: null },
+    l2: { strategy: "inherit", provider: null, model: null, modeId: null, thinkingOptionId: null },
     maxL2Concurrency: 0,
   };
   const input = { title: "child", prompt: "run" };
@@ -2063,16 +2075,17 @@ test("cross-workspace siblings settle once after deeper work and complete pagina
   assert.deepEqual(cards[0].data.entries.map(e => [e.agentId, e.workspaceId]), [["a","w"],["b","w2"]]);
 });
 
-test("matter_clear_attention refuses a newer report arriving during refresh, even at the same timestamp", async () => {
+test("matter_update({ clearAttention: true }) refuses a newer report arriving during refresh, even at the same timestamp", async () => {
   const store = memoryStore(), main = agent("main");
   const started = Promise.withResolvers(), gate = Promise.withResolvers();
   const paseo = host([main], { refresh: async () => { started.resolve(); await gate.promise; return { agent: main }; } });
   const report = { reportedAt: main.updatedAt, reportedStatus: "blocked", needsUser: true };
   store.upsertMatter(main.id, report);
   let pushes = 0;
-  const tool = createMatterAgentTools({ store, notifyWorkspaceChanged() { pushes++; } })
-    .find(tool => tool.name === "matter_clear_attention");
-  const pending = tool.execute({}, { agent: main, paseo });
+  const tools = createMatterAgentTools({ store, notifyWorkspaceChanged() { pushes++; } });
+  assert.equal(tools.find(item => item.name === "matter_clear_attention"), undefined);
+  const tool = tools.find(item => item.name === "matter_update");
+  const pending = tool.execute({ clearAttention: true }, { agent: main, paseo });
   await started.promise;
   store.upsertMatter(main.id, { ...report, needsUserReason: "new" });
   gate.resolve();
@@ -2080,7 +2093,7 @@ test("matter_clear_attention refuses a newer report arriving during refresh, eve
   assert.equal(store.getMatter(main.id).needsUserReason, "new");
   assert.equal(store.getMatter(main.id).attentionAckAt, null);
   assert.equal(pushes, 0);
-  assert.equal((await tool.execute({}, { agent: main, paseo })).structuredContent.cleared, true);
+  assert.equal((await tool.execute({ clearAttention: true }, { agent: main, paseo })).structuredContent.cleared, true);
   assert.equal(store.getMatter(main.id).reportedStatus, null);
 });
 

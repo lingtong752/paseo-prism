@@ -113,6 +113,10 @@ interface PersistedDataFile {
 
 const MAX_PERSISTED_BATCHES = 200;
 const MAX_PERSISTED_RESULTS = 500;
+const DEFAULT_FLUSH_DELAY_MS = 600;
+const DEFAULT_PRUNE_THROTTLE_MS = 60_000;
+const MAX_OBSERVED_CARD_STATUS_ENTRIES = 1024;
+const OBSERVED_CARD_STATUS_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_ARCHIVED_MATTERS = 500;
 const DEFAULT_ARCHIVED_MATTER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_PERSISTED_RUNTIME = 500;
@@ -135,6 +139,8 @@ export interface MatterBoardStoreOptions {
   readonly persist?: boolean;
   readonly filePath?: string;
   readonly now?: () => number;
+  readonly flushDelayMs?: number;
+  readonly pruneThrottleMs?: number;
   readonly maxArchivedMatters?: number;
   readonly archivedMatterTtlMs?: number;
   readonly maxPersistedRuntime?: number;
@@ -148,6 +154,21 @@ export interface MatterBoardStoreGcStats {
   readonly prunedRuntime: number;
   readonly prunedSessionMeta: number;
   readonly prunedLinks: number;
+}
+
+export interface MatterBoardStorePersistenceStats {
+  readonly flushCount: number;
+  readonly pruneCount: number;
+  readonly softWatermarkGcCount: number;
+  readonly lastPruneAtMs: number | null;
+  readonly flushDelayMs: number;
+  readonly pruneThrottleMs: number;
+  readonly observedCardStatusCacheSize: number;
+}
+
+function normalizeNonNegativeMs(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
 }
 
 export function matterBoardDataDir(): string {
@@ -1201,6 +1222,13 @@ interface CachedResolutionToken {
   token: string;
 }
 
+interface ObservedCardStatusBaseline {
+  lastCardStatus: MatterCardStatus;
+  statusChangedAt: string;
+  completedAt: string | null;
+  observedAtMs: number;
+}
+
 const MAX_RESOLUTION_TOKEN_CACHE_ENTRIES = 1024;
 
 export class MatterBoardStore {
@@ -1227,14 +1255,23 @@ export class MatterBoardStore {
   private readonly legacyCompanionFilePath: string | null;
   private readonly legacyFilePath: string | null;
   private readonly now: () => number;
+  private readonly flushDelayMs: number;
+  private readonly pruneThrottleMs: number;
   private readonly maxArchivedMatters: number;
   private readonly archivedMatterTtlMs: number;
   private readonly maxPersistedRuntime: number;
   private readonly maxPersistedSessionMeta: number;
   private readonly maxPersistedAgentLinks: number;
   private readonly orphanEntryTtlMs: number;
+  private lastPruneAtMs: number | null = null;
+  private flushCount = 0;
+  private pruneCount = 0;
+  private softWatermarkGcCount = 0;
+  private readonly observedCardStatusCache = new Map<string, ObservedCardStatusBaseline>();
   private readonly resolutionTokenCache = new Map<string, CachedResolutionToken>();
   private readonly archivedAgentIds = new Set<string>();
+  private runtimeSeq = 0;
+  private readonly runtimeUpdatedSeqByAgent = new Map<string, number>();
   private resolutionTokenCacheHits = 0;
   private resolutionTokenCacheMisses = 0;
   private batchesByMatterId: Map<string, ExecutionBatch[]> | null = null;
@@ -1254,6 +1291,14 @@ export class MatterBoardStore {
     this.legacyCompanionFilePath = explicitFilePath ? null : legacyCompanionStateFilePath();
     this.legacyFilePath = explicitFilePath ? null : legacyStateFilePath();
     this.now = resolvedOptions?.now ?? (() => Date.now());
+    this.flushDelayMs = normalizeNonNegativeMs(
+      resolvedOptions?.flushDelayMs,
+      DEFAULT_FLUSH_DELAY_MS,
+    );
+    this.pruneThrottleMs = normalizeNonNegativeMs(
+      resolvedOptions?.pruneThrottleMs,
+      DEFAULT_PRUNE_THROTTLE_MS,
+    );
     this.maxArchivedMatters = Math.max(
       0,
       resolvedOptions?.maxArchivedMatters ?? DEFAULT_MAX_ARCHIVED_MATTERS,
@@ -1293,6 +1338,18 @@ export class MatterBoardStore {
 
   getFilePath(): string {
     return this.filePath;
+  }
+
+  getPersistenceStats(): MatterBoardStorePersistenceStats {
+    return {
+      flushCount: this.flushCount,
+      pruneCount: this.pruneCount,
+      softWatermarkGcCount: this.softWatermarkGcCount,
+      lastPruneAtMs: this.lastPruneAtMs,
+      flushDelayMs: this.flushDelayMs,
+      pruneThrottleMs: this.pruneThrottleMs,
+      observedCardStatusCacheSize: this.observedCardStatusCache.size,
+    };
   }
 
   private invalidateBatchIndexes(): void {
@@ -1524,11 +1581,95 @@ export class MatterBoardStore {
     }
     this.invalidateCollectionIndexes();
     this.resolutionTokenCache.clear();
+    this.observedCardStatusCache.clear();
   }
 
   private markDirty(): void {
     this.dirty = true;
     this.writeRevision += 1;
+  }
+
+  private shouldRunRoutinePrune(nowMs: number): boolean {
+    if (this.lastPruneAtMs === null) return true;
+    if (this.pruneThrottleMs <= 0) return true;
+    if (nowMs < this.lastPruneAtMs) return true;
+    return nowMs - this.lastPruneAtMs >= this.pruneThrottleMs;
+  }
+
+  private countArchivedMatters(): number {
+    let archivedCount = 0;
+    for (const record of Object.values(this.data.matters)) {
+      if (record.archived === true) {
+        archivedCount += 1;
+      }
+    }
+    return archivedCount;
+  }
+
+  private pruneExpiredObservedCardStatuses(nowMs: number): void {
+    for (const [key, entry] of this.observedCardStatusCache.entries()) {
+      if (
+        Object.prototype.hasOwnProperty.call(this.data.matters, key) ||
+        Object.prototype.hasOwnProperty.call(this.data.agentMatterLinks, key) ||
+        nowMs - entry.observedAtMs > OBSERVED_CARD_STATUS_TTL_MS
+      ) {
+        this.observedCardStatusCache.delete(key);
+      }
+    }
+  }
+
+  private pruneObservedCardStatusesForPersistedMatters(): void {
+    for (const key of this.observedCardStatusCache.keys()) {
+      if (
+        Object.prototype.hasOwnProperty.call(this.data.matters, key) ||
+        Object.prototype.hasOwnProperty.call(this.data.agentMatterLinks, key)
+      ) {
+        this.observedCardStatusCache.delete(key);
+      }
+    }
+  }
+
+  private setObservedCardStatusBaseline(
+    key: string,
+    baseline: ObservedCardStatusBaseline,
+  ): void {
+    if (this.observedCardStatusCache.has(key)) {
+      this.observedCardStatusCache.delete(key);
+    } else if (this.observedCardStatusCache.size >= MAX_OBSERVED_CARD_STATUS_ENTRIES) {
+      this.pruneExpiredObservedCardStatuses(baseline.observedAtMs);
+      while (this.observedCardStatusCache.size >= MAX_OBSERVED_CARD_STATUS_ENTRIES) {
+        const oldestKey = this.observedCardStatusCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.observedCardStatusCache.delete(oldestKey);
+      }
+    }
+    this.observedCardStatusCache.set(key, baseline);
+  }
+
+  private consumeObservedCardStatusBaseline(
+    matterKey: string,
+    agentIds: readonly string[],
+    allowAgentFallback: boolean,
+  ): ObservedCardStatusBaseline | undefined {
+    const nowMs = this.now();
+    let matched: ObservedCardStatusBaseline | undefined;
+    const keys = [matterKey, ...agentIds];
+    for (const key of keys) {
+      if (!key) continue;
+      const entry = this.observedCardStatusCache.get(key);
+      if (entry) {
+        this.observedCardStatusCache.delete(key);
+        const canInherit = allowAgentFallback || key === matterKey;
+        if (
+          canInherit &&
+          !matched &&
+          nowMs - entry.observedAtMs <= OBSERVED_CARD_STATUS_TTL_MS
+        ) {
+          matched = entry;
+        }
+      }
+    }
+    return matched;
   }
 
   private pruneData(nowMs: number): MatterBoardStoreGcStats {
@@ -1676,6 +1817,7 @@ export class MatterBoardStore {
       const ts = parseTimestampMs(rec.updatedAt);
       if (this.orphanEntryTtlMs > 0 && ts > 0 && nowMs - ts > this.orphanEntryTtlMs) {
         delete this.data.runtime[agentId];
+        this.runtimeUpdatedSeqByAgent.delete(agentId);
         prunedRuntime += 1;
       }
     }
@@ -1697,6 +1839,7 @@ export class MatterBoardStore {
       for (const candidate of candidates) {
         if (overflow <= 0) break;
         delete this.data.runtime[candidate.agentId];
+        this.runtimeUpdatedSeqByAgent.delete(candidate.agentId);
         prunedRuntime += 1;
         overflow -= 1;
       }
@@ -1754,6 +1897,9 @@ export class MatterBoardStore {
     if (prunedMatters > 0 || prunedRuntime > 0) {
       this.resolutionTokenCache.clear();
     }
+    this.pruneExpiredObservedCardStatuses(nowMs);
+    this.lastPruneAtMs = nowMs;
+    this.pruneCount += 1;
 
     return { prunedMatters, prunedRuntime, prunedSessionMeta, prunedLinks };
   }
@@ -1775,6 +1921,7 @@ export class MatterBoardStore {
   private maybeRunSoftWatermarkGc(count: number, cap: number): void {
     const threshold = cap + Math.min(32, Math.max(1, Math.floor(cap / 10)));
     if (count > threshold) {
+      this.softWatermarkGcCount += 1;
       this.pruneData(this.now());
     }
   }
@@ -1826,12 +1973,14 @@ export class MatterBoardStore {
           sessionMeta: {},
         };
         this.invalidateCollectionIndexes();
+        this.observedCardStatusCache.clear();
         return false;
       }
       this.data = parsePersistedDataFile(content);
       const healed = healPersistedData(this.data, { archivedAgentIds: this.archivedAgentIds });
       this.pruneData(this.now());
       this.invalidateCollectionIndexes();
+      this.observedCardStatusCache.clear();
       return healed;
     } catch (error) {
       console.error("[matter-board] state unreadable, writes blocked:", source, error);
@@ -1845,7 +1994,7 @@ export class MatterBoardStore {
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
       void this.flushSave();
-    }, 150);
+    }, this.flushDelayMs);
   }
 
   async flushSave(): Promise<void> {
@@ -1857,6 +2006,7 @@ export class MatterBoardStore {
     this.writeChain = this.writeChain
       .then(async () => {
         while (this.dirty) {
+          let mergedExternal = false;
           const target = this.filePath;
           const currentFingerprint = await statFileFingerprintIfPresent(target);
           if (!sameFileStatFingerprint(currentFingerprint, this.diskFingerprint)) {
@@ -1873,11 +2023,28 @@ export class MatterBoardStore {
                     })`,
                   );
                 }
+                const prevRuntimeFingerprints = new Map<string, string>();
+                for (const [runtimeAgentId, runtimeRec] of Object.entries(this.data.runtime)) {
+                  prevRuntimeFingerprints.set(
+                    runtimeAgentId,
+                    this.runtimeAttentionFingerprint(runtimeRec),
+                  );
+                }
                 this.data = mergePersistedData(remoteData, this.data);
                 healPersistedData(this.data, { archivedAgentIds: this.archivedAgentIds });
+                for (const [runtimeAgentId, runtimeRec] of Object.entries(this.data.runtime)) {
+                  if (
+                    prevRuntimeFingerprints.get(runtimeAgentId) !==
+                    this.runtimeAttentionFingerprint(runtimeRec)
+                  ) {
+                    this.bumpRuntimeSeq(runtimeAgentId);
+                  }
+                }
+                this.pruneObservedCardStatusesForPersistedMatters();
                 this.resolutionTokenCache.clear();
                 this.invalidateCollectionIndexes();
                 this.diskFingerprint = currentFingerprint;
+                mergedExternal = true;
               } else {
                 this.diskFingerprint = null;
               }
@@ -1885,10 +2052,14 @@ export class MatterBoardStore {
               this.diskFingerprint = null;
             }
           }
-          this.pruneData(this.now());
+          const flushNowMs = this.now();
+          if (mergedExternal || this.shouldRunRoutinePrune(flushNowMs)) {
+            this.pruneData(flushNowMs);
+          }
           const snapRevision = this.writeRevision;
           const snapshot = JSON.stringify(this.data);
           await atomicWriteTextFile(target, snapshot);
+          this.flushCount += 1;
           this.diskFingerprint = await statFileFingerprintIfPresent(target);
           if (this.writeRevision === snapRevision) {
             this.dirty = false;
@@ -2024,6 +2195,11 @@ export class MatterBoardStore {
       !isMatterPlaceholder && stripFakeMatterKey && candidatePrimary === matterKey
         ? executorIds[0] ?? candidatePrimary
         : candidatePrimary;
+    const observedBaseline = this.consumeObservedCardStatusBaseline(
+      matterKey,
+      [idOrAgentId, primaryAgentId, ...executorIds],
+      !prev,
+    );
     const nextReportedStatus: MatterReportStatus | null =
       patch.reportedStatus !== undefined ? patch.reportedStatus : prev?.reportedStatus ?? null;
     // An explicit new decision supersedes a previous acknowledgement even
@@ -2035,11 +2211,11 @@ export class MatterBoardStore {
     if (patch.completedAt !== undefined) {
       completedAt = patch.completedAt;
     } else if (nextReportedStatus === "done") {
-      completedAt = prev?.completedAt ?? now;
+      completedAt = prev?.completedAt ?? observedBaseline?.completedAt ?? now;
     } else if (patch.reportedStatus !== undefined && patch.reportedStatus !== null) {
       completedAt = null;
     } else {
-      completedAt = prev?.completedAt ?? null;
+      completedAt = prev?.completedAt ?? observedBaseline?.completedAt ?? null;
     }
 
     let archived: boolean;
@@ -2126,9 +2302,13 @@ export class MatterBoardStore {
       archivedAt,
       completedAt,
       lastCardStatus:
-        patch.lastCardStatus !== undefined ? patch.lastCardStatus : prev?.lastCardStatus ?? null,
+        patch.lastCardStatus !== undefined
+          ? patch.lastCardStatus
+          : prev?.lastCardStatus ?? observedBaseline?.lastCardStatus ?? null,
       statusChangedAt:
-        patch.statusChangedAt !== undefined ? patch.statusChangedAt : prev?.statusChangedAt ?? null,
+        patch.statusChangedAt !== undefined
+          ? patch.statusChangedAt
+          : prev?.statusChangedAt ?? observedBaseline?.statusChangedAt ?? null,
       updatedAt: now,
     };
     this.data.matters[matterKey] = next;
@@ -2144,7 +2324,7 @@ export class MatterBoardStore {
       }
     }
     if (archived) {
-      this.maybeRunSoftWatermarkGc(Object.keys(this.data.matters).length, this.maxArchivedMatters);
+      this.maybeRunSoftWatermarkGc(this.countArchivedMatters(), this.maxArchivedMatters);
     }
     this.markDirty();
     this.scheduleSave();
@@ -2297,6 +2477,49 @@ export class MatterBoardStore {
       return left.resultId.localeCompare(right.resultId);
     });
     return matches;
+  }
+
+  getLatestDeliveryResultFinishedAtMs(agentId: string, maxTimestampMs?: number): number | null {
+    let latestMs: number | null = null;
+    for (const result of Object.values(this.data.results)) {
+      if (result.agentId !== agentId) continue;
+      const finishedMs = Date.parse(result.finishedAt);
+      if (!Number.isFinite(finishedMs) || finishedMs <= 0) continue;
+      if (
+        typeof maxTimestampMs === "number" &&
+        Number.isFinite(maxTimestampMs) &&
+        finishedMs > maxTimestampMs
+      ) {
+        continue;
+      }
+      if (latestMs === null || finishedMs > latestMs) {
+        latestMs = finishedMs;
+      }
+    }
+    return latestMs;
+  }
+
+  private runtimeAttentionFingerprint(runtime: PersistedAgentRuntimeRecord | undefined): string {
+    return JSON.stringify([
+      runtime?.turnId,
+      runtime?.turnStartedAt,
+      runtime?.turnEndedAt,
+      runtime?.lastErrorAt,
+      runtime?.pendingPermissions,
+    ]);
+  }
+
+  private bumpRuntimeSeq(agentId: string): void {
+    this.runtimeSeq += 1;
+    this.runtimeUpdatedSeqByAgent.set(agentId, this.runtimeSeq);
+  }
+
+  currentRuntimeSeq(): number {
+    return this.runtimeSeq;
+  }
+
+  getRuntimeUpdatedSeq(agentId: string): number {
+    return this.runtimeUpdatedSeqByAgent.get(agentId) ?? 0;
   }
 
   // Capture values, never a mutable runtime reference, before the tool refreshes the host.
@@ -2476,6 +2699,22 @@ export class MatterBoardStore {
     });
   }
 
+  peekObservedCardStatus(
+    matterKey: string,
+  ): { lastCardStatus: MatterCardStatus; statusChangedAt: string; completedAt: string | null } | null {
+    const resolvedKey = this.resolveMatterIdForAgent(matterKey) ?? matterKey;
+    const existing = this.observedCardStatusCache.get(resolvedKey);
+    if (!existing) return null;
+    if (this.now() - existing.observedAtMs > OBSERVED_CARD_STATUS_TTL_MS) {
+      return null;
+    }
+    return {
+      lastCardStatus: existing.lastCardStatus,
+      statusChangedAt: existing.statusChangedAt,
+      completedAt: existing.completedAt,
+    };
+  }
+
   syncObservedCardStatus(
     matterKey: string,
     workspaceId: string | null,
@@ -2486,7 +2725,6 @@ export class MatterBoardStore {
   ): { statusChangedAt: string; completedAt: string | null } {
     const resolvedKey = this.resolveMatterIdForAgent(matterKey) ?? matterKey;
     const prev = this.data.matters[resolvedKey];
-    const effectiveAgentId = primaryAgentId ?? prev?.agentId ?? matterKey;
 
     // A freshly observed active turn can precede the lifecycle hook (e.g. plugin reload).
     if (prev?.reportedStatus === "done" && status === "working") {
@@ -2496,46 +2734,76 @@ export class MatterBoardStore {
       this.scheduleSave();
     }
 
-    // Case 1: First observation (no record yet or missing lastCardStatus)
-    if (!prev || prev.lastCardStatus === null) {
-      const statusChangedAt = prev?.statusChangedAt ?? fallbackChangedAt;
-      const completedAt =
-        status === "done"
-          ? prev?.completedAt ?? fallbackCompletedAt ?? fallbackChangedAt
-          : null;
+    if (!prev) {
+      const nowMs = this.now();
+      const existingObserved = this.observedCardStatusCache.get(resolvedKey);
+      const isValidObserved =
+        existingObserved !== undefined &&
+        nowMs - existingObserved.observedAtMs <= OBSERVED_CARD_STATUS_TTL_MS;
 
-      if (prev) {
-        prev.workspaceId = prev.workspaceId ?? workspaceId;
-        prev.lastCardStatus = status;
-        prev.statusChangedAt = statusChangedAt;
-        prev.completedAt = completedAt;
-      } else {
-        const isConfirmedLead = this.data.sessionMeta[effectiveAgentId]?.role === "lead";
-        this.data.matters[resolvedKey] = {
-          matterId: resolvedKey,
-          agentId: effectiveAgentId,
-          leadAgentId: isConfirmedLead ? effectiveAgentId : null,
-          executorIds: [effectiveAgentId],
-          workspaceId,
-          title: null,
-          stage: null,
-          summary: null,
-          progress: null,
-          reportedStatus: null,
-          needsUser: false,
-          needsUserReason: null,
-          recommendation: null,
-          attentionAckAt: null,
-          hidden: false,
-          archived: false,
-          archivedAt: null,
-          completedAt,
+      if (!isValidObserved) {
+        const statusChangedAt = fallbackChangedAt;
+        const completedAt =
+          status === "done" ? fallbackCompletedAt ?? fallbackChangedAt : null;
+        this.setObservedCardStatusBaseline(resolvedKey, {
           lastCardStatus: status,
           statusChangedAt,
-          updatedAt: fallbackChangedAt,
-        };
-        this.data.agentMatterLinks[effectiveAgentId] = resolvedKey;
+          completedAt,
+          observedAtMs: nowMs,
+        });
+        return { statusChangedAt, completedAt };
       }
+
+      if (existingObserved.lastCardStatus === status) {
+        const statusChangedAt = existingObserved.statusChangedAt || fallbackChangedAt;
+        if (status === "done") {
+          const completedAt =
+            existingObserved.completedAt ?? fallbackCompletedAt ?? statusChangedAt;
+          this.setObservedCardStatusBaseline(resolvedKey, {
+            lastCardStatus: status,
+            statusChangedAt,
+            completedAt,
+            observedAtMs: nowMs,
+          });
+          return { statusChangedAt, completedAt };
+        }
+        this.setObservedCardStatusBaseline(resolvedKey, {
+          lastCardStatus: status,
+          statusChangedAt,
+          completedAt: null,
+          observedAtMs: nowMs,
+        });
+        return { statusChangedAt, completedAt: null };
+      }
+
+      const nowIso = new Date(nowMs).toISOString();
+      const completedAt = status === "done" ? existingObserved.completedAt ?? nowIso : null;
+      this.setObservedCardStatusBaseline(resolvedKey, {
+        lastCardStatus: status,
+        statusChangedAt: nowIso,
+        completedAt,
+        observedAtMs: nowMs,
+      });
+      return { statusChangedAt: nowIso, completedAt };
+    }
+
+    this.observedCardStatusCache.delete(resolvedKey);
+    if (primaryAgentId && primaryAgentId !== resolvedKey) {
+      this.observedCardStatusCache.delete(primaryAgentId);
+    }
+
+    // Case 1: First observation of an existing persisted matter (missing lastCardStatus)
+    if (prev.lastCardStatus === null) {
+      const statusChangedAt = prev.statusChangedAt ?? fallbackChangedAt;
+      const completedAt =
+        status === "done"
+          ? prev.completedAt ?? fallbackCompletedAt ?? fallbackChangedAt
+          : null;
+
+      prev.workspaceId = prev.workspaceId ?? workspaceId;
+      prev.lastCardStatus = status;
+      prev.statusChangedAt = statusChangedAt;
+      prev.completedAt = completedAt;
       // Keep the initial baseline in memory. Only a transition requires a save.
       return { statusChangedAt, completedAt };
     }
@@ -2558,25 +2826,44 @@ export class MatterBoardStore {
     }
 
     // Case 3: Explicit status group transition occurred
-    const now = new Date().toISOString();
-    const completedAt = status === "done" ? prev.completedAt ?? now : null;
+    const nowIso = new Date(this.now()).toISOString();
+    const completedAt = status === "done" ? prev.completedAt ?? nowIso : null;
     prev.workspaceId = prev.workspaceId ?? workspaceId;
     prev.lastCardStatus = status;
-    prev.statusChangedAt = now;
+    prev.statusChangedAt = nowIso;
     prev.completedAt = completedAt;
     this.markDirty();
     this.scheduleSave();
-    return { statusChangedAt: now, completedAt };
+    return { statusChangedAt: nowIso, completedAt };
   }
 
-  clearAttention(agentId: string, workspaceId: string | null): PersistedMatterRecord {
+  clearAttention(
+    agentId: string,
+    workspaceId: string | null,
+    options?: {
+      readonly matterId?: string | null;
+      readonly agentId?: string | null;
+    },
+  ): PersistedMatterRecord {
     const now = new Date().toISOString();
-    const prev = this.getMatter(agentId);
+    const explicitMatterId =
+      typeof options?.matterId === "string" && options.matterId.trim()
+        ? options.matterId.trim()
+        : undefined;
+    const explicitAgentId =
+      typeof options?.agentId === "string" && options.agentId.trim()
+        ? options.agentId.trim()
+        : undefined;
+    const prev =
+      (explicitMatterId ? this.getMatterById(explicitMatterId) : undefined) ??
+      this.getMatter(agentId);
     const nextStatus =
       prev?.reportedStatus === "waiting_user" || prev?.reportedStatus === "blocked"
         ? null
         : prev?.reportedStatus ?? null;
     return this.upsertMatter(agentId, {
+      ...(explicitMatterId ? { matterId: explicitMatterId } : {}),
+      ...(explicitAgentId ? { agentId: explicitAgentId } : {}),
       workspaceId: workspaceId ?? prev?.workspaceId ?? null,
       needsUser: false,
       needsUserReason: null,
@@ -2750,6 +3037,7 @@ export class MatterBoardStore {
       matter.completedAt = null;
     }
     rec.updatedAt = now;
+    this.bumpRuntimeSeq(agentId);
     this.markDirty();
     this.scheduleSave();
   }
@@ -2776,6 +3064,7 @@ export class MatterBoardStore {
       rec.lastErrorAt = null;
     }
     rec.updatedAt = now;
+    this.bumpRuntimeSeq(agentId);
     this.markDirty();
     this.scheduleSave();
   }
@@ -2796,6 +3085,7 @@ export class MatterBoardStore {
     };
     rec.lastActiveAt = now;
     rec.updatedAt = now;
+    this.bumpRuntimeSeq(agentId);
     this.markDirty();
     this.scheduleSave();
   }
@@ -2807,6 +3097,7 @@ export class MatterBoardStore {
       const now = new Date().toISOString();
       rec.lastActiveAt = now;
       rec.updatedAt = now;
+      this.bumpRuntimeSeq(agentId);
       this.markDirty();
       this.scheduleSave();
     }
@@ -2851,6 +3142,7 @@ export class MatterBoardStore {
     rec.lastError = null;
     rec.lastErrorAt = null;
     rec.updatedAt = now;
+    this.bumpRuntimeSeq(agentId);
     this.markDirty();
     this.scheduleSave();
   }
@@ -2877,6 +3169,7 @@ export class MatterBoardStore {
     rec.lastError = null;
     rec.lastErrorAt = null;
     rec.updatedAt = now;
+    this.bumpRuntimeSeq(agentId);
     this.archivedAgentIds.add(agentId);
 
     const prev = this.getMatter(agentId);

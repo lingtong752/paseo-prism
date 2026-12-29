@@ -72,6 +72,301 @@ export interface OpenMatterAgentFromClientResult {
   readonly fallbackUsed: boolean;
 }
 
+export interface ParsedEvidenceFileTarget {
+  readonly path: string;
+  readonly lineStart?: number;
+}
+
+export interface OpenWorkspaceNavigation {
+  readonly openWorkspace?: (input: {
+    readonly workspaceId: string;
+    readonly serverId?: string;
+  }) => void;
+}
+
+export interface OpenWorkspaceFileInMainPaneInput {
+  readonly path: string;
+  readonly lineStart?: number;
+  readonly targetWorkspaceId: string;
+  readonly currentWorkspaceId?: string;
+  readonly targetAgentId?: string;
+  readonly hostId?: string;
+  readonly hideExplorer?: boolean;
+  readonly navigation?: OpenWorkspaceNavigation;
+  readonly onError?: () => void;
+}
+
+export interface OpenWorkspaceDiffInMainPaneInput {
+  readonly targetWorkspaceId: string;
+  readonly currentWorkspaceId?: string;
+  readonly targetAgentId?: string;
+  readonly hostId?: string;
+  readonly hideExplorer?: boolean;
+  readonly navigation?: OpenWorkspaceNavigation;
+  readonly onError?: () => void;
+}
+
+export interface OpenWorkspacePanelResult {
+  readonly ok: boolean;
+  readonly openedInOtherWorkspace?: boolean;
+}
+
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const DISALLOWED_SCHEME_PREFIX_RE = /^(?:file|https?|vscode|plugin|data|javascript|mailto|ftp|ssh):/i;
+const GENERIC_NON_LINE_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+-]+:(?!\d)/;
+const HASH_LINE_RE = /#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i;
+const COLON_LINE_RE = /:(\d+)(?::\d+)?(?:-\d+(?::\d+)?)?$/;
+
+function invokeOnErrorSafely(onError?: () => void): void {
+  try {
+    onError?.();
+  } catch {
+    // Never let error callbacks break navigation callers.
+  }
+}
+
+/**
+ * Safely normalizes a deliverable evidence file reference into a workspace path
+ * plus optional positive `lineStart` parsed from `:line` or `#Lline`.
+ *
+ * Rejects empty strings, URL schemes, control characters, and `..` traversal segments.
+ */
+export function parseEvidenceFileTarget(rawPath: string): ParsedEvidenceFileTarget | null {
+  if (typeof rawPath !== "string") return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (
+    URL_SCHEME_RE.test(trimmed) ||
+    DISALLOWED_SCHEME_PREFIX_RE.test(trimmed) ||
+    GENERIC_NON_LINE_SCHEME_RE.test(trimmed)
+  ) {
+    return null;
+  }
+
+  const isUncPath = trimmed.startsWith("\\\\");
+  let candidate = trimmed.replace(/\\/g, "/");
+  let lineStart: number | undefined;
+
+  const hashMatch = candidate.match(HASH_LINE_RE);
+  if (hashMatch) {
+    const parsedLine = Number(hashMatch[1]);
+    if (Number.isSafeInteger(parsedLine) && parsedLine >= 1) {
+      lineStart = parsedLine;
+    }
+    candidate = candidate.slice(0, candidate.length - hashMatch[0].length);
+  } else {
+    const colonMatch = candidate.match(COLON_LINE_RE);
+    if (colonMatch) {
+      const parsedLine = Number(colonMatch[1]);
+      if (Number.isSafeInteger(parsedLine) && parsedLine >= 1) {
+        lineStart = parsedLine;
+      }
+      candidate = candidate.slice(0, candidate.length - colonMatch[0].length);
+    }
+  }
+
+  candidate = candidate.trim();
+  if (isUncPath) {
+    const uncBody = candidate.replace(/^\/+/, "").replace(/\/{2,}/g, "/");
+    candidate = uncBody ? `//${uncBody}` : "";
+  } else {
+    candidate = candidate.replace(/^(?:\.\/)+/, "").replace(/\/{2,}/g, "/");
+  }
+  if (!candidate || candidate === "." || candidate === "/" || candidate === "//") return null;
+  if (URL_SCHEME_RE.test(candidate) || DISALLOWED_SCHEME_PREFIX_RE.test(candidate)) return null;
+
+  const rawSegments = (isUncPath ? candidate.slice(2) : candidate).split("/");
+  if (rawSegments.some((segment) => segment === "..")) return null;
+
+  if (isUncPath) {
+    const cleanedUncSegments = rawSegments.filter((segment) => segment !== "" && segment !== ".");
+    if (cleanedUncSegments.length === 0) return null;
+    const normalizedUncPath = `//${cleanedUncSegments.join("/")}`;
+    return lineStart !== undefined
+      ? { path: normalizedUncPath, lineStart }
+      : { path: normalizedUncPath };
+  }
+
+  const hasLeadingSlash = candidate.startsWith("/");
+  const cleanedSegments = rawSegments.filter((segment, idx) => {
+    if (segment === ".") return false;
+    if (segment === "" && idx > 0) return false;
+    return true;
+  });
+  const normalizedPath = hasLeadingSlash
+    ? "/" + cleanedSegments.filter(Boolean).join("/")
+    : cleanedSegments.join("/");
+  if (!normalizedPath || normalizedPath === "/") return null;
+
+  return lineStart !== undefined ? { path: normalizedPath, lineStart } : { path: normalizedPath };
+}
+
+function hideExplorersIfRequested(
+  client: Pick<PluginClientContext, "workspaceLayout">,
+  targetLayout: PluginWorkspaceLayout,
+  targetWorkspaceId: string,
+  currentWorkspaceId?: string,
+  hideExplorer?: boolean,
+): void {
+  if (!hideExplorer) return;
+  try {
+    targetLayout.explorer?.hide?.();
+  } catch {
+    // Ignore if target Explorer is already closed or unavailable.
+  }
+  if (currentWorkspaceId && currentWorkspaceId !== targetWorkspaceId) {
+    try {
+      client.workspaceLayout(currentWorkspaceId)?.explorer?.hide?.();
+    } catch {
+      // Ignore if originating Explorer is unavailable.
+    }
+  }
+}
+
+function navigateCrossWorkspaceIfNeeded(
+  client: Pick<PluginClientContext, "workspaceLayout"> & {
+    readonly composers?: PluginClientContext["composers"];
+  },
+  targetWorkspaceId: string,
+  currentWorkspaceId?: string,
+  hostId?: string,
+  navigation?: OpenWorkspaceNavigation,
+  targetAgentId?: string,
+): boolean {
+  if (!currentWorkspaceId || currentWorkspaceId === targetWorkspaceId) return false;
+  if (typeof navigation?.openWorkspace === "function") {
+    try {
+      navigation.openWorkspace({
+        workspaceId: targetWorkspaceId,
+        ...(hostId ? { serverId: hostId } : {}),
+      });
+      return false;
+    } catch {
+      // Fall through to composer focus or openedInOtherWorkspace hint.
+    }
+  }
+  const cleanAgentId = typeof targetAgentId === "string" ? targetAgentId.trim() : "";
+  if (cleanAgentId && typeof client.composers === "function") {
+    try {
+      const resolved = client.composers({ agentId: cleanAgentId });
+      const composer = Array.isArray(resolved)
+        ? resolved[0]
+        : (resolved as { focus?: () => unknown } | null | undefined);
+      if (composer && typeof composer.focus === "function") {
+        const focusResult = composer.focus();
+        if (focusResult && typeof (focusResult as PromiseLike<unknown>).then === "function") {
+          void Promise.resolve(focusResult).catch(() => {});
+        }
+        return false;
+      }
+    } catch {
+      // Fall through to openedInOtherWorkspace hint.
+    }
+  }
+  return true;
+}
+
+/**
+ * Opens a workspace file in the focused main pane using Paseo's native `paseo/file` panel.
+ */
+export function openWorkspaceFileInMainPane(
+  client:
+    | (Pick<PluginClientContext, "workspaceLayout"> & {
+        readonly composers?: PluginClientContext["composers"];
+      })
+    | null
+    | undefined,
+  input: OpenWorkspaceFileInMainPaneInput,
+): OpenWorkspacePanelResult {
+  const parsed = parseEvidenceFileTarget(input.path);
+  const targetWorkspaceId = typeof input.targetWorkspaceId === "string" ? input.targetWorkspaceId.trim() : "";
+  if (!parsed || !targetWorkspaceId || !client || typeof client.workspaceLayout !== "function") {
+    invokeOnErrorSafely(input.onError);
+    return { ok: false };
+  }
+
+  const effectiveLineStart =
+    typeof input.lineStart === "number" && Number.isSafeInteger(input.lineStart) && input.lineStart >= 1
+      ? input.lineStart
+      : parsed.lineStart;
+  const params = effectiveLineStart !== undefined
+    ? { path: parsed.path, lineStart: effectiveLineStart }
+    : { path: parsed.path };
+
+  try {
+    const targetLayout = client.workspaceLayout(targetWorkspaceId);
+    if (!targetLayout || typeof targetLayout.open !== "function") {
+      invokeOnErrorSafely(input.onError);
+      return { ok: false };
+    }
+    targetLayout.open(
+      { panelId: "paseo/file", params },
+      { placement: { type: "focused" } },
+    );
+    hideExplorersIfRequested(client, targetLayout, targetWorkspaceId, input.currentWorkspaceId, input.hideExplorer);
+    const openedInOtherWorkspace = navigateCrossWorkspaceIfNeeded(
+      client,
+      targetWorkspaceId,
+      input.currentWorkspaceId,
+      input.hostId,
+      input.navigation,
+      input.targetAgentId,
+    );
+    return openedInOtherWorkspace ? { ok: true, openedInOtherWorkspace: true } : { ok: true };
+  } catch {
+    invokeOnErrorSafely(input.onError);
+    return { ok: false };
+  }
+}
+
+/**
+ * Opens the workspace diff in the focused main pane using Paseo's native `paseo/diff` panel.
+ *
+ * Note: Paseo's `paseo/diff` panel schema is a strict empty object `{}` — never pass `path`
+ * or extra params or the host Zod validator will reject the call.
+ */
+export function openWorkspaceDiffInMainPane(
+  client:
+    | (Pick<PluginClientContext, "workspaceLayout"> & {
+        readonly composers?: PluginClientContext["composers"];
+      })
+    | null
+    | undefined,
+  input: OpenWorkspaceDiffInMainPaneInput,
+): OpenWorkspacePanelResult {
+  const targetWorkspaceId = typeof input.targetWorkspaceId === "string" ? input.targetWorkspaceId.trim() : "";
+  if (!targetWorkspaceId || !client || typeof client.workspaceLayout !== "function") {
+    invokeOnErrorSafely(input.onError);
+    return { ok: false };
+  }
+
+  try {
+    const targetLayout = client.workspaceLayout(targetWorkspaceId);
+    if (!targetLayout || typeof targetLayout.open !== "function") {
+      invokeOnErrorSafely(input.onError);
+      return { ok: false };
+    }
+    targetLayout.open(
+      { panelId: "paseo/diff" },
+      { placement: { type: "focused" } },
+    );
+    hideExplorersIfRequested(client, targetLayout, targetWorkspaceId, input.currentWorkspaceId, input.hideExplorer);
+    const openedInOtherWorkspace = navigateCrossWorkspaceIfNeeded(
+      client,
+      targetWorkspaceId,
+      input.currentWorkspaceId,
+      input.hostId,
+      input.navigation,
+      input.targetAgentId,
+    );
+    return openedInOtherWorkspace ? { ok: true, openedInOtherWorkspace: true } : { ok: true };
+  } catch {
+    invokeOnErrorSafely(input.onError);
+    return { ok: false };
+  }
+}
+
 /**
  * Opens a matter / subagent conversation in the workspace's focused main pane
  * (Plan A: Main Pane Tab) so the right-side Matter Board stays visible.

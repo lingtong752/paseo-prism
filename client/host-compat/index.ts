@@ -60,6 +60,22 @@ export {
 } from "./style-owner.ts";
 
 export {
+  isTransparentCssColor,
+  parseCssColor,
+  parseCssColorTuple,
+  resolveSafeSurfaceRgb,
+  SAFE_DARK_SURFACE_HEX,
+  SAFE_DARK_SURFACE_RGB,
+  SAFE_LIGHT_SURFACE_HEX,
+  SAFE_LIGHT_SURFACE_RGB,
+  type ParsedRgbaColor,
+  type RgbaTuple,
+  type SurfaceFallbackOptions,
+} from "./color.ts";
+
+export {
+  isIgnorableChatStreamingBatch,
+  isIgnorableChatStreamingMutation,
   pauseDomObserverDuring,
   subscribeDomMutations,
   type DomMutationSubscriber,
@@ -99,11 +115,15 @@ export {
 } from "./composer-bridge.ts";
 
 export {
+  computeSelectionOverlayLayout,
   SELECTION_OVERLAY_ID,
+  SELECTION_OVERLAY_SAFE_MARGIN_PX,
   subscribeSelectionOverlay,
   type SelectionOverlayHandle,
   type SelectionOverlayIcons,
   type SelectionOverlayLabels,
+  type SelectionOverlayLayout,
+  type SelectionOverlayLayoutInput,
   type SelectionOverlaySubscriberOptions,
   type SelectionOverlayThemeColors,
 } from "./selection-overlay.ts";

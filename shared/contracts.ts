@@ -6,10 +6,6 @@ export const visualReplyVersion = 1;
 export const maxVisualHtmlBytes = 46_000;
 export const maxVisualPayloadBytes = 64 * 1024;
 
-/** Legacy timeline kind kept solely to silently hide historical review cards from earlier versions. */
-export const legacyReviewResultKind = "review-result";
-export const legacyReviewResultVersion = 1;
-
 export const quotedUserMessageKind = "quoted-user-message";
 export const quotedUserMessageVersion = 1;
 

@@ -1,34 +1,48 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   useAgent,
   usePaseo,
   useAgents,
+  useRpc,
   useTranslation,
   type PluginClientContext,
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { completionDigest } from "../../shared/matter-summary";
 import { batchDurationMs } from "../../shared/matter-timing";
 import type {
+  AcceptanceDecision,
   DeliverableEvidence,
   DeliveryResult,
   MatterAcceptanceSummary,
+  MatterCard,
   SubagentBatchEntry,
   SubagentResultPayload,
   VerificationStatus,
+  WorkspaceBoardSnapshot,
 } from "../../shared/matter-contracts";
-import { MATTER_PANEL_ID } from "../../shared/matter-contracts";
+import { MATTER_PANEL_ID, boardAcceptDeliverableRpc } from "../../shared/matter-contracts";
 import { companionIcons } from "../icons";
 import { useCompanionPreferences } from "../settings";
 import { isDarkTheme } from "../status/comet-border";
+import { useCachedWorkspaceBoardSnapshot } from "./board-store";
 import { translateMatterGeneratedMessage } from "./generated-message";
 import { matterMessages, type MatterTranslate } from "./messages";
 import { shortenModelLabel } from "./model";
 import { formatCompactElapsed } from "./execution-panel-model";
 import { AgentMetadata, panelColors } from "./execution-panel-elements";
-import { openMatterAgentFromClient, openMatterAgentInMainPane } from "./open-agent";
+import {
+  openMatterAgentFromClient,
+  openMatterAgentInMainPane,
+  openWorkspaceDiffInMainPane,
+  openWorkspaceFileInMainPane,
+  type OpenWorkspaceNavigation,
+  type OpenWorkspaceDiffInMainPaneInput,
+  type OpenWorkspaceFileInMainPaneInput,
+  type OpenWorkspacePanelResult,
+} from "./open-agent";
 
 type EvidenceAwareEntry = SubagentBatchEntry & {
   readonly evidence?: DeliverableEvidence;
@@ -39,6 +53,206 @@ type EvidenceAwarePayload = SubagentResultPayload & {
   readonly results?: readonly DeliveryResult[];
   readonly acceptance?: MatterAcceptanceSummary;
 };
+
+type AcceptDeliverableRpcInput = {
+  workspaceId: string;
+  agentId: string;
+  matterId?: string;
+  resultId?: string;
+  decision: AcceptanceDecision;
+  note?: string;
+  completeMatter?: boolean;
+  expectedResolutionToken?: string;
+};
+
+type AcceptDeliverableRpcOutput =
+  | WorkspaceBoardSnapshot
+  | { issue: "stale" }
+  | { issue: "actionFailed"; error?: string | null };
+
+export interface ResolveCompletionAcceptanceTargetOptions {
+  readonly currentWorkspaceId?: string;
+  readonly parentRole?: string | null;
+  readonly parentAgentId?: string;
+}
+
+export interface CompletionAcceptanceTarget {
+  readonly workspaceId: string;
+  readonly agentId: string;
+  readonly matterId?: string;
+  readonly resultId?: string;
+  readonly completeMatter: boolean;
+}
+
+function shouldCompleteMatterOnAccept(
+  matterId: string | undefined,
+  options?: ResolveCompletionAcceptanceTargetOptions,
+): boolean {
+  if (trimNonEmpty(options?.parentRole)?.toLowerCase() === "lead") return false;
+  const parentAgentId = trimNonEmpty(options?.parentAgentId);
+  if (parentAgentId && matterId && matterId === parentAgentId) return false;
+  return true;
+}
+
+function trimNonEmpty(value?: string | null): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function useOptionalCompletionRpc<TInput, TOutput>(
+  contract: Parameters<typeof useRpc>[0] | undefined,
+): ((input: TInput) => Promise<TOutput>) | null {
+  if (typeof useRpc !== "function" || !contract) return null;
+  try {
+    const invoker = useRpc(contract as never);
+    return typeof invoker === "function" ? (invoker as (input: TInput) => Promise<TOutput>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function useOptionalCachedBoardSnapshot(
+  workspaceId: string | null | undefined,
+  hostId?: string,
+): WorkspaceBoardSnapshot | null {
+  if (typeof useCachedWorkspaceBoardSnapshot !== "function") return null;
+  try {
+    return hostId
+      ? useCachedWorkspaceBoardSnapshot(workspaceId ?? null, hostId)
+      : useCachedWorkspaceBoardSnapshot(workspaceId ?? null);
+  } catch {
+    return null;
+  }
+}
+
+function findMatchedBoardCard(
+  snapshot: WorkspaceBoardSnapshot | null,
+  target: CompletionAcceptanceTarget | null,
+): MatterCard | null {
+  const matters = snapshot?.matters;
+  if (!target || !Array.isArray(matters) || matters.length === 0) return null;
+  if (target.matterId) {
+    const byMatter = matters.find((card) => card.matterId === target.matterId);
+    if (byMatter) return byMatter;
+  }
+  const matterCompatible = (card: MatterCard) =>
+    !target.matterId || !card.matterId || card.matterId === target.matterId;
+  if (target.resultId) {
+    const byResult = matters.find(
+      (card) =>
+        matterCompatible(card) &&
+        Boolean(card.results?.some((result) => result.resultId === target.resultId)),
+    );
+    if (byResult) return byResult;
+  }
+  return (
+    matters.find(
+      (card) =>
+        matterCompatible(card) &&
+        (card.agentId === target.agentId ||
+          card.matterId === target.agentId ||
+          Boolean(card.results?.some((result) => result.agentId === target.agentId))),
+    ) ?? null
+  );
+}
+
+function isMatchedBoardCardAccepted(
+  card: MatterCard | null,
+  target: CompletionAcceptanceTarget | null,
+): boolean {
+  if (!card || !target) return false;
+  if (card.status === "done") return true;
+  const cardAcceptance = card.acceptance as
+    | (MatterAcceptanceSummary & { readonly decision?: AcceptanceDecision | null })
+    | undefined;
+  if (cardAcceptance?.decision === "accepted") return true;
+  const cardResults = card.results;
+  if (!Array.isArray(cardResults) || cardResults.length === 0) return false;
+  if (target.resultId) {
+    const matchedResult = cardResults.find((result) => result.resultId === target.resultId);
+    return matchedResult?.acceptanceDecision === "accepted";
+  }
+  const agentResults = cardResults.filter((result) => result.agentId === target.agentId);
+  if (agentResults.length > 0) {
+    return agentResults.every((result) => result.acceptanceDecision === "accepted");
+  }
+  if (target.completeMatter && card.agentId === target.agentId) {
+    return cardResults.every((result) => result.acceptanceDecision === "accepted");
+  }
+  return false;
+}
+
+/**
+ * Determines whether a completion card is eligible for card-level inline acceptance
+ * (Accept / Return for evidence).
+ *
+ * Safety boundary: pure peer-worker aggregate cards (`isPeerWorkerGroup === true`, or
+ * multi-member cards whose entries span multiple `matterId`s or lack a shared non-empty
+ * `matterId`) NEVER receive card-level accept/return controls.
+ */
+export function resolveCompletionAcceptanceTarget(
+  data: EvidenceAwarePayload,
+  entries: readonly EvidenceAwareEntry[],
+  options?: ResolveCompletionAcceptanceTargetOptions,
+): CompletionAcceptanceTarget | null {
+  if (!entries.length) return null;
+  if (data.isPeerWorkerGroup === true) return null;
+  if (entries.some((entry) => entry.outcome === "failed")) return null;
+  if (entries.every((entry) => entry.turnOutcome === "canceled")) return null;
+
+  if (entries.length === 1) {
+    const single = entries[0];
+    const workspaceId =
+      trimNonEmpty(options?.currentWorkspaceId) ??
+      trimNonEmpty(data.workspaceId) ??
+      trimNonEmpty(single.workspaceId);
+    const agentId = trimNonEmpty(single.agentId) ?? trimNonEmpty(data.agentId);
+    if (!workspaceId || !agentId) return null;
+    const matchedResult =
+      data.results?.find((result) => result.agentId === agentId) ??
+      (data.results?.length === 1 ? data.results[0] : undefined);
+    const matterId =
+      trimNonEmpty(single.matterId) ??
+      trimNonEmpty(data.matterId) ??
+      trimNonEmpty(matchedResult?.matterId) ??
+      undefined;
+    const resultId =
+      trimNonEmpty(single.resultId) ??
+      trimNonEmpty(data.resultId) ??
+      trimNonEmpty(matchedResult?.resultId) ??
+      undefined;
+    return {
+      workspaceId,
+      agentId,
+      ...(matterId ? { matterId } : {}),
+      ...(resultId ? { resultId } : {}),
+      completeMatter: shouldCompleteMatterOnAccept(matterId, options),
+    };
+  }
+
+  const entryMatterIds = entries.map((entry) => trimNonEmpty(entry.matterId));
+  const uniqueMatterIds = new Set(entryMatterIds.filter((id): id is string => id !== null));
+  if (entryMatterIds.some((id) => id === null) || uniqueMatterIds.size !== 1) {
+    return null;
+  }
+  const sharedMatterId = [...uniqueMatterIds][0];
+  const workspaceId =
+    trimNonEmpty(options?.currentWorkspaceId) ??
+    trimNonEmpty(data.workspaceId) ??
+    trimNonEmpty(entries[0]?.workspaceId);
+  const agentId = trimNonEmpty(data.agentId) ?? trimNonEmpty(entries[0]?.agentId);
+  if (!workspaceId || !agentId) return null;
+  const resultId =
+    trimNonEmpty(data.resultId) ??
+    (data.results?.length === 1 ? trimNonEmpty(data.results[0].resultId) : null) ??
+    undefined;
+  return {
+    workspaceId,
+    agentId,
+    matterId: sharedMatterId,
+    ...(resultId ? { resultId } : {}),
+    completeMatter: shouldCompleteMatterOnAccept(sharedMatterId, options),
+  };
+}
 
 export interface SummarizedCompletionEvidence {
   readonly verificationStatus: VerificationStatus;
@@ -116,6 +330,10 @@ function CompletionEvidenceBar({
   evidence,
   expanded,
   onToggleFiles,
+  onOpenFile,
+  onOpenDiff,
+  hoveredKey,
+  onHoverKey,
   colors,
   t,
   nested,
@@ -124,6 +342,10 @@ function CompletionEvidenceBar({
   evidence: SummarizedCompletionEvidence;
   expanded: boolean;
   onToggleFiles: () => void;
+  onOpenFile?: (filePath: string) => void;
+  onOpenDiff?: () => void;
+  hoveredKey?: string | null;
+  onHoverKey?: (key: string | null) => void;
   colors: ReturnType<typeof panelColors>;
   t: MatterTranslate;
   nested?: boolean;
@@ -148,6 +370,8 @@ function CompletionEvidenceBar({
           };
   const canExpandFiles = evidence.changedFiles.length > 0;
   const fileLabel = t("evidenceChangedFiles", { count: evidence.changedFileCount });
+  const diffHoverKey = `diff:${id}`;
+  const diffHovered = hoveredKey === diffHoverKey;
   return (
     <View
       style={[styles.evidenceBlock, nested && styles.evidenceBlockNested]}
@@ -200,6 +424,33 @@ function CompletionEvidenceBar({
             </View>
           )
         ) : null}
+        {evidence.changedFileCount > 0 && onOpenDiff ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("evidenceViewDiff")}
+            hitSlop={4}
+            onPress={onOpenDiff}
+            onHoverIn={() => onHoverKey?.(diffHoverKey)}
+            onHoverOut={() => onHoverKey?.(null)}
+            style={({ pressed }) => [
+              styles.evidenceFilePill,
+              {
+                borderColor: diffHovered
+                  ? colors.running ?? "#4338ca"
+                  : colors.sep ?? "rgba(15, 23, 42, 0.12)",
+                backgroundColor: diffHovered
+                  ? (colors.marks?.running ?? "#4338ca") + "18"
+                  : colors.hoverBg ?? "rgba(15, 23, 42, 0.05)",
+              },
+              pressed && styles.pressed,
+            ]}
+            testID={`matter-completion-evidence-diff-${id}`}
+          >
+            <Text numberOfLines={1} style={[styles.evidenceFilePillText, { color: colors.running ?? "#4338ca" }]}>
+              {t("evidenceViewDiff")}
+            </Text>
+          </Pressable>
+        ) : null}
         {evidence.testSummary ? (
           <Text
             numberOfLines={1}
@@ -215,20 +466,71 @@ function CompletionEvidenceBar({
           style={[styles.evidenceFilesList, { borderLeftColor: colors.sep ?? "rgba(15, 23, 42, 0.12)" }]}
           testID={`matter-completion-evidence-files-list-${id}`}
         >
-          {evidence.changedFiles.map((filePath) => (
-            <Text
-              key={filePath}
-              selectable
-              numberOfLines={1}
-              style={[styles.evidenceFilePath, { color: colors.muted ?? "#535c6c" }]}
-            >
-              {filePath}
-            </Text>
-          ))}
+          {evidence.changedFiles.map((filePath, index) => {
+            const fileHoverKey = `file:${id}:${index}`;
+            const isHovered = hoveredKey === fileHoverKey;
+            return (
+              <Pressable
+                key={filePath}
+                accessibilityRole="button"
+                accessibilityLabel={t("evidenceOpenFile", { path: filePath })}
+                hitSlop={4}
+                disabled={!onOpenFile}
+                onPress={() => onOpenFile?.(filePath)}
+                onHoverIn={() => onHoverKey?.(fileHoverKey)}
+                onHoverOut={() => onHoverKey?.(null)}
+                style={({ pressed }) => [
+                  styles.evidenceFileBtn,
+                  isHovered && { backgroundColor: colors.hoverBg ?? "rgba(15, 23, 42, 0.06)" },
+                  pressed && styles.pressed,
+                ]}
+                testID={`matter-completion-evidence-file-${id}-${index}`}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.evidenceFilePath,
+                    {
+                      color: onOpenFile
+                        ? isHovered
+                          ? colors.running ?? "#4338ca"
+                          : colors.text ?? "#18181b"
+                        : colors.muted ?? "#535c6c",
+                    },
+                    isHovered && styles.evidenceFilePathHovered,
+                  ]}
+                >
+                  {filePath}
+                </Text>
+              </Pressable>
+            );
+          })}
         </View>
       ) : null}
     </View>
   );
+}
+
+function openCompletionEvidenceFile(
+  client: PluginClientContext | undefined,
+  input: OpenWorkspaceFileInMainPaneInput,
+): OpenWorkspacePanelResult {
+  if (typeof openWorkspaceFileInMainPane === "function") {
+    return openWorkspaceFileInMainPane(client, input);
+  }
+  input.onError?.();
+  return { ok: false };
+}
+
+function openCompletionEvidenceDiff(
+  client: PluginClientContext | undefined,
+  input: OpenWorkspaceDiffInMainPaneInput,
+): OpenWorkspacePanelResult {
+  if (typeof openWorkspaceDiffInMainPane === "function") {
+    return openWorkspaceDiffInMainPane(client, input);
+  }
+  input.onError?.();
+  return { ok: false };
 }
 
 function openCompletionChildAgent(
@@ -335,6 +637,10 @@ function BatchTreeCard({
   theme,
   compact,
   currentWorkspaceId,
+  parentRole,
+  parentAgentId,
+  hostId,
+  navigation,
   onRetry,
   onOpenBoard,
   retryingIds,
@@ -345,12 +651,20 @@ function BatchTreeCard({
   theme: PluginTimelineItemProps<SubagentResultPayload>["theme"];
   compact: boolean;
   currentWorkspaceId?: string;
+  parentRole?: string | null;
+  parentAgentId?: string;
+  hostId?: string;
+  navigation?: OpenWorkspaceNavigation;
   onRetry?: (entry: SubagentBatchEntry, title: string) => void;
   onOpenBoard?: () => void;
   retryingIds?: ReadonlySet<string>;
 }) {
   const { t } = useTranslation(matterMessages);
   const toast = typeof useToast === "function" ? useToast() : undefined;
+  const acceptDeliverableRpc = useOptionalCompletionRpc<
+    AcceptDeliverableRpcInput,
+    AcceptDeliverableRpcOutput
+  >(boardAcceptDeliverableRpc);
   const failedCount = entries.filter((e) => e.outcome === "failed").length;
   const hasFailed = failedCount > 0;
   const multiple = entries.length > 1;
@@ -360,6 +674,21 @@ function BatchTreeCard({
   );
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [expandedEvidenceIds, setExpandedEvidenceIds] = useState<Record<string, boolean>>({});
+  const [acceptanceState, setAcceptanceState] = useState<"accepted" | "returned" | null>(null);
+  const [returnOpen, setReturnOpen] = useState(false);
+  const [returnDraft, setReturnDraft] = useState("");
+  const [acceptanceBusy, setAcceptanceBusy] = useState(false);
+  const [acceptanceLock] = useState({ inFlight: false });
+  const mountedRef =
+    typeof useRef === "function" ? useRef(true) : useState({ current: true })[0];
+  if (typeof useEffect === "function") {
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+      };
+    }, [mountedRef]);
+  }
 
   const dark = isDarkTheme(theme);
   const neutralHoverBg = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.06)";
@@ -403,6 +732,172 @@ function BatchTreeCard({
   });
   const toggleEvidenceFiles = (evidenceKey: string) => {
     setExpandedEvidenceIds((prev) => ({ ...prev, [evidenceKey]: !prev[evidenceKey] }));
+  };
+  const acceptanceTarget = resolveCompletionAcceptanceTarget(data, entries, {
+    currentWorkspaceId,
+    parentRole,
+    parentAgentId,
+  });
+  const liveBoardSnapshot = useOptionalCachedBoardSnapshot(
+    acceptanceTarget?.workspaceId ?? null,
+    hostId,
+  );
+  const matchedBoardCard = findMatchedBoardCard(liveBoardSnapshot, acceptanceTarget);
+  const expectedResolutionToken = trimNonEmpty(matchedBoardCard?.resolutionToken) ?? undefined;
+  const payloadAcceptance = data.acceptance as
+    | (MatterAcceptanceSummary & { readonly decision?: AcceptanceDecision | null })
+    | undefined;
+  const initialAccepted = Boolean(
+    acceptanceTarget &&
+      (payloadAcceptance?.decision === "accepted" ||
+        (data.results?.length &&
+          data.results.every((result) => result.acceptanceDecision === "accepted"))),
+  );
+  const boardAccepted = isMatchedBoardCardAccepted(matchedBoardCard, acceptanceTarget);
+  const effectiveAcceptanceState: "accepted" | "returned" | null =
+    acceptanceState === "accepted" || boardAccepted
+      ? "accepted"
+      : acceptanceState ?? (initialAccepted ? "accepted" : null);
+  const showAcceptanceBar = Boolean(
+    acceptanceTarget && (acceptDeliverableRpc || effectiveAcceptanceState),
+  );
+  const batchTargetWorkspaceId =
+    trimNonEmpty(data.workspaceId) ??
+    trimNonEmpty(entries[0]?.workspaceId) ??
+    trimNonEmpty(currentWorkspaceId) ??
+    "";
+  const batchTargetAgentId =
+    trimNonEmpty(entries.find((entry) => trimNonEmpty(entry.workspaceId) === batchTargetWorkspaceId)?.agentId) ??
+    trimNonEmpty(entries[0]?.agentId) ??
+    trimNonEmpty(data.agentId) ??
+    undefined;
+  const openEvidenceFileForWorkspace = (
+    targetWsId: string,
+    filePath: string,
+    targetAgentId?: string,
+  ) => {
+    const result = openCompletionEvidenceFile(client, {
+      path: filePath,
+      targetWorkspaceId: targetWsId,
+      currentWorkspaceId: currentWorkspaceId || data.workspaceId || targetWsId,
+      ...(targetAgentId ? { targetAgentId } : {}),
+      ...(hostId ? { hostId } : {}),
+      ...(navigation ? { navigation } : {}),
+      hideExplorer: compact,
+      onError: () => toast?.error?.(t("openEvidenceFileError")),
+    });
+    if (result.ok && result.openedInOtherWorkspace) {
+      toast?.show?.(t("openedInTargetWorkspace"), { variant: "info" });
+    }
+  };
+  const openEvidenceDiffForWorkspace = (targetWsId: string, targetAgentId?: string) => {
+    const result = openCompletionEvidenceDiff(client, {
+      targetWorkspaceId: targetWsId,
+      currentWorkspaceId: currentWorkspaceId || data.workspaceId || targetWsId,
+      ...(targetAgentId ? { targetAgentId } : {}),
+      ...(hostId ? { hostId } : {}),
+      ...(navigation ? { navigation } : {}),
+      hideExplorer: compact,
+      onError: () => toast?.error?.(t("openEvidenceDiffError")),
+    });
+    if (result.ok && result.openedInOtherWorkspace) {
+      toast?.show?.(t("openedInTargetWorkspace"), { variant: "info" });
+    }
+  };
+  const handleAcceptDeliverable = () => {
+    if (
+      !acceptanceTarget ||
+      !acceptDeliverableRpc ||
+      acceptanceLock.inFlight ||
+      acceptanceBusy ||
+      effectiveAcceptanceState === "accepted"
+    ) {
+      return;
+    }
+    acceptanceLock.inFlight = true;
+    setAcceptanceBusy(true);
+    void (async () => {
+      try {
+        const result = await acceptDeliverableRpc({
+          workspaceId: acceptanceTarget.workspaceId,
+          agentId: acceptanceTarget.agentId,
+          ...(acceptanceTarget.matterId ? { matterId: acceptanceTarget.matterId } : {}),
+          ...(acceptanceTarget.resultId ? { resultId: acceptanceTarget.resultId } : {}),
+          decision: "accepted",
+          completeMatter: acceptanceTarget.completeMatter,
+          ...(expectedResolutionToken ? { expectedResolutionToken } : {}),
+        });
+        if (!mountedRef.current) return;
+        if (result && "issue" in result) {
+          if (result.issue === "stale") {
+            toast?.error?.(t("boardStale"));
+          } else {
+            toast?.error?.(result.error || t("acceptDeliverableError"));
+          }
+          return;
+        }
+        setAcceptanceState("accepted");
+        setReturnOpen(false);
+        toast?.show?.(t("acceptedDeliverable"), { variant: "success" });
+      } catch {
+        if (!mountedRef.current) return;
+        toast?.error?.(t("acceptDeliverableError"));
+      } finally {
+        acceptanceLock.inFlight = false;
+        if (mountedRef.current) {
+          setAcceptanceBusy(false);
+        }
+      }
+    })();
+  };
+  const handleSubmitReturn = () => {
+    const note = returnDraft.trim();
+    if (
+      !acceptanceTarget ||
+      !acceptDeliverableRpc ||
+      !note ||
+      acceptanceLock.inFlight ||
+      acceptanceBusy ||
+      effectiveAcceptanceState === "accepted"
+    ) {
+      return;
+    }
+    acceptanceLock.inFlight = true;
+    setAcceptanceBusy(true);
+    void (async () => {
+      try {
+        const result = await acceptDeliverableRpc({
+          workspaceId: acceptanceTarget.workspaceId,
+          agentId: acceptanceTarget.agentId,
+          ...(acceptanceTarget.matterId ? { matterId: acceptanceTarget.matterId } : {}),
+          ...(acceptanceTarget.resultId ? { resultId: acceptanceTarget.resultId } : {}),
+          decision: "returned",
+          note,
+          ...(expectedResolutionToken ? { expectedResolutionToken } : {}),
+        });
+        if (!mountedRef.current) return;
+        if (result && "issue" in result) {
+          if (result.issue === "stale") {
+            toast?.error?.(t("boardStale"));
+          } else {
+            toast?.error?.(result.error || t("returnDeliverableError"));
+          }
+          return;
+        }
+        setAcceptanceState("returned");
+        setReturnDraft("");
+        setReturnOpen(false);
+        toast?.show?.(t("returnedDeliverable"), { variant: "info" });
+      } catch {
+        if (!mountedRef.current) return;
+        toast?.error?.(t("returnDeliverableError"));
+      } finally {
+        acceptanceLock.inFlight = false;
+        if (mountedRef.current) {
+          setAcceptanceBusy(false);
+        }
+      }
+    })();
   };
   const resultsByAgentId = new Map<string, DeliveryResult[]>();
   for (const result of data.results ?? []) {
@@ -499,9 +994,166 @@ function BatchTreeCard({
             evidence={batchEvidence}
             expanded={Boolean(expandedEvidenceIds["__batch__"])}
             onToggleFiles={() => toggleEvidenceFiles("__batch__")}
+            onOpenFile={(filePath) =>
+              openEvidenceFileForWorkspace(batchTargetWorkspaceId, filePath, batchTargetAgentId)
+            }
+            onOpenDiff={() =>
+              openEvidenceDiffForWorkspace(batchTargetWorkspaceId, batchTargetAgentId)
+            }
+            hoveredKey={hoveredKey}
+            onHoverKey={setHoveredKey}
             colors={colors}
             t={t}
           />
+        </View>
+      )}
+      {showAcceptanceBar && (
+        <View
+          style={[styles.acceptanceWrap, { borderTopColor: toneBorder, borderTopWidth: StyleSheet.hairlineWidth }]}
+          testID="matter-completion-acceptance-bar"
+        >
+          <View style={styles.acceptanceRow}>
+            {effectiveAcceptanceState === "accepted" ? (
+              <View
+                style={[styles.evidenceBadge, { backgroundColor: (colors.marks?.done ?? "#08785b") + "1a" }]}
+                testID="matter-completion-accepted-badge"
+              >
+                <Text numberOfLines={1} style={[styles.evidenceBadgeText, { color: colors.done ?? "#065f46" }]}>
+                  {t("completionAccepted")}
+                </Text>
+              </View>
+            ) : effectiveAcceptanceState === "returned" ? (
+              <View
+                style={[styles.evidenceBadge, { backgroundColor: (colors.marks?.permission ?? "#a54a08") + "1a" }]}
+                testID="matter-completion-returned-badge"
+              >
+                <Text numberOfLines={1} style={[styles.evidenceBadgeText, { color: colors.permission ?? "#854009" }]}>
+                  {t("completionReturned")}
+                </Text>
+              </View>
+            ) : (
+              <>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("completionAccept")}
+                  hitSlop={compact ? 5 : 3}
+                  disabled={acceptanceBusy}
+                  onPress={handleAcceptDeliverable}
+                  onHoverIn={() => setHoveredKey("accept")}
+                  onHoverOut={() => setHoveredKey((prev) => (prev === "accept" ? null : prev))}
+                  style={({ pressed }) => [
+                    styles.acceptanceBtn,
+                    compact && styles.touchAction,
+                    {
+                      borderColor: colors.done ?? "#065f46",
+                      backgroundColor:
+                        hoveredKey === "accept"
+                          ? (colors.marks?.done ?? "#08785b") + "24"
+                          : (colors.marks?.done ?? "#08785b") + "14",
+                    },
+                    (pressed || acceptanceBusy) && styles.pressed,
+                  ]}
+                  testID="matter-completion-accept"
+                >
+                  <Text numberOfLines={1} style={[styles.summaryLabel, { color: colors.done ?? "#065f46" }]}>
+                    {t("completionAccept")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("returnForEvidence")}
+                  accessibilityState={{ expanded: returnOpen }}
+                  hitSlop={compact ? 5 : 3}
+                  disabled={acceptanceBusy}
+                  onPress={() => setReturnOpen((prev) => !prev)}
+                  onHoverIn={() => setHoveredKey("return")}
+                  onHoverOut={() => setHoveredKey((prev) => (prev === "return" ? null : prev))}
+                  style={({ pressed }) => [
+                    styles.acceptanceBtn,
+                    compact && styles.touchAction,
+                    {
+                      borderColor: colors.permission ?? "#854009",
+                      backgroundColor:
+                        hoveredKey === "return" || returnOpen
+                          ? (colors.marks?.permission ?? "#a54a08") + "22"
+                          : "transparent",
+                    },
+                    (pressed || acceptanceBusy) && styles.pressed,
+                  ]}
+                  testID="matter-completion-return-toggle"
+                >
+                  <Text numberOfLines={1} style={[styles.summaryLabel, { color: colors.permission ?? "#854009" }]}>
+                    {t("returnForEvidence")}
+                  </Text>
+                </Pressable>
+              </>
+            )}
+          </View>
+          {returnOpen && effectiveAcceptanceState === null ? (
+            <View style={styles.returnFormRow} testID="matter-completion-return-form">
+              {TextInput ? (
+                <TextInput
+                  value={returnDraft}
+                  onChangeText={setReturnDraft}
+                  onSubmitEditing={handleSubmitReturn}
+                  placeholder={t("returnNotePlaceholder")}
+                  placeholderTextColor={colors.muted ?? "#535c6c"}
+                  editable={!acceptanceBusy}
+                  style={[
+                    styles.returnInput,
+                    {
+                      color: colors.text ?? "#18181b",
+                      borderColor: colors.sep ?? sepColor,
+                      backgroundColor: dark ? "rgba(255, 255, 255, 0.05)" : "rgba(255, 255, 255, 0.85)",
+                    },
+                  ]}
+                  testID="matter-completion-return-input"
+                />
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("sendReturnForEvidence")}
+                hitSlop={compact ? 5 : 3}
+                disabled={acceptanceBusy || !returnDraft.trim()}
+                onPress={handleSubmitReturn}
+                style={({ pressed }) => [
+                  styles.acceptanceBtn,
+                  compact && styles.touchAction,
+                  {
+                    borderColor: colors.permission ?? "#854009",
+                    backgroundColor: (colors.marks?.permission ?? "#a54a08") + "1a",
+                  },
+                  (pressed || acceptanceBusy || !returnDraft.trim()) && styles.pressed,
+                ]}
+                testID="matter-completion-return-submit"
+              >
+                <Text numberOfLines={1} style={[styles.summaryLabel, { color: colors.permission ?? "#854009" }]}>
+                  {t("completionReturnSubmit")}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("completionReturnCancel")}
+                hitSlop={compact ? 5 : 3}
+                disabled={acceptanceBusy}
+                onPress={() => {
+                  setReturnOpen(false);
+                  setReturnDraft("");
+                }}
+                style={({ pressed }) => [
+                  styles.acceptanceBtn,
+                  compact && styles.touchAction,
+                  { borderColor: colors.sep ?? sepColor },
+                  (pressed || acceptanceBusy) && styles.pressed,
+                ]}
+                testID="matter-completion-return-cancel"
+              >
+                <Text numberOfLines={1} style={[styles.summaryLabel, { color: colors.muted ?? "#535c6c" }]}>
+                  {t("completionReturnCancel")}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
         </View>
       )}
       {(!multiple || treeExpanded) && <View style={[styles.batchRows,
@@ -622,6 +1274,21 @@ function BatchTreeCard({
                     evidence={entryEvidence}
                     expanded={Boolean(expandedEvidenceIds[entry.agentId])}
                     onToggleFiles={() => toggleEvidenceFiles(entry.agentId)}
+                    onOpenFile={(filePath) =>
+                      openEvidenceFileForWorkspace(
+                        trimNonEmpty(entry.workspaceId) ?? batchTargetWorkspaceId,
+                        filePath,
+                        entry.agentId,
+                      )
+                    }
+                    onOpenDiff={() =>
+                      openEvidenceDiffForWorkspace(
+                        trimNonEmpty(entry.workspaceId) ?? batchTargetWorkspaceId,
+                        entry.agentId,
+                      )
+                    }
+                    hoveredKey={hoveredKey}
+                    onHoverKey={setHoveredKey}
                     colors={colors}
                     t={t}
                     nested
@@ -636,8 +1303,19 @@ function BatchTreeCard({
   );
 }
 
+type SubagentResultCardProps = PluginTimelineItemProps<SubagentResultPayload> & {
+  readonly navigation?: OpenWorkspaceNavigation;
+};
+
 export function createSubagentResultCard(client: PluginClientContext) {
-  return function SubagentResultCard({ agentId, item, host, theme, layout }: PluginTimelineItemProps<SubagentResultPayload>) {
+  return function SubagentResultCard({
+    agentId,
+    item,
+    host,
+    theme,
+    layout,
+    navigation,
+  }: SubagentResultCardProps) {
     const preferences = useCompanionPreferences();
     const { t } = useTranslation(matterMessages);
     const paseo = usePaseo();
@@ -646,6 +1324,9 @@ export function createSubagentResultCard(client: PluginClientContext) {
     const agentWorkspaceId = typeof useAgent === "function"
       ? useAgent(agentId, (agent) => agent?.workspaceId)
       : undefined;
+    const parentRole = typeof useAgent === "function"
+      ? useAgent(agentId, (agent) => agent?.labels?.["matter.role"] ?? null)
+      : null;
     const data = item.data;
     const entries = data.entries?.length ? data.entries : [data];
     const failed = entries.some(entry => entry.outcome === "failed");
@@ -691,6 +1372,10 @@ export function createSubagentResultCard(client: PluginClientContext) {
         theme={theme}
         compact={layout.compact}
         currentWorkspaceId={agentWorkspaceId || data.workspaceId || ""}
+        parentRole={parentRole}
+        parentAgentId={agentId}
+        hostId={host.id}
+        navigation={navigation}
         onRetry={handleRetry}
         onOpenBoard={handleOpenBoard}
         retryingIds={retryingIds}
@@ -748,5 +1433,35 @@ const styles = StyleSheet.create({
   evidenceFilePillText: { fontSize: 10, lineHeight: 14, fontWeight: "500", fontVariant: ["tabular-nums"] },
   evidenceSummary: { flex: 1, minWidth: 80, fontSize: 11, lineHeight: 15 },
   evidenceFilesList: { borderLeftWidth: 2, paddingLeft: 7, gap: 1.5, marginTop: 1 },
+  evidenceFileBtn: {
+    alignSelf: "flex-start",
+    maxWidth: "100%",
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+    borderRadius: 4,
+  },
   evidenceFilePath: { fontSize: 10.5, lineHeight: 14 },
+  evidenceFilePathHovered: { textDecorationLine: "underline" },
+  acceptanceWrap: { paddingHorizontal: 10, paddingVertical: 5, gap: 5 },
+  acceptanceRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
+  acceptanceBtn: {
+    height: 24,
+    paddingHorizontal: 8,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    justifyContent: "center",
+    alignItems: "center",
+    flexShrink: 0,
+  },
+  returnFormRow: { flexDirection: "row", alignItems: "center", gap: 5 },
+  returnInput: {
+    flex: 1,
+    minWidth: 0,
+    height: 26,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    fontSize: 11.5,
+  },
 });

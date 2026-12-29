@@ -61,15 +61,18 @@ import {
 import { buildGlobalInboxSnapshot } from "./global-inbox.ts";
 import { listProviderOptions } from "./provider-options.ts";
 import { CompletionBatches } from "./completion-batches.ts";
+import { MatterNotificationDispatcher, hashNotificationToken } from "./notifications.ts";
 import { MatterBoardStore } from "./store.ts";
 import {
   MATTER_ID_LABEL,
   MATTER_PARENT_LEAD_ID_LABEL,
+  MATTER_ROLE_LABEL,
   attachMatterToolsHook,
   cacheAgentSnapshotsMeta,
   sendMessageWithQueueFallback,
 } from "./tools.ts";
 import { MATTER_ROOT_AGENT_ID_LABEL } from "../../shared/matter-domain.ts";
+import { completionDigest } from "../../shared/matter-summary.ts";
 
 interface WorkspaceSubscriber {
   id: string;
@@ -100,6 +103,8 @@ interface WorkspaceRevisionState {
 
 const DEFAULT_DEBOUNCE_MS = 80;
 const DEFAULT_BURST_DEBOUNCE_MS = 150;
+const DEFAULT_GLOBAL_INBOX_DEBOUNCE_MS = 280;
+const DEFAULT_GLOBAL_INBOX_BURST_DEBOUNCE_MS = 350;
 const BURST_WINDOW_MS = 250;
 const BURST_EVENT_THRESHOLD = 4;
 const DEFAULT_ACTIVE_RECONCILE_MS = 15_000;
@@ -114,10 +119,35 @@ const MAX_ROOT_KEYS_PER_WORKSPACE = 64;
 export interface RegisterMatterBoardOptions {
   readonly onPaseoAvailable?: (paseo: PaseoApi) => void;
   readonly onOrchestrationSettingsChange?: (settings: MatterOrchestrationSettings) => void;
+  readonly onTurnBefore?: (
+    event: { readonly agent: PluginHookAgent; readonly turnId: string | null },
+    context: { readonly paseo: PaseoApi },
+  ) => void | Promise<void>;
+  readonly onTurnAfter?: (
+    event: {
+      readonly agent: PluginHookAgent;
+      readonly turnId: string | null;
+      readonly outcome: PluginTurnOutcome;
+    },
+    context: { readonly paseo: PaseoApi },
+  ) => void | Promise<void>;
+  readonly onCloseAfter?: (
+    event: { readonly agent: PluginHookAgent },
+    context: { readonly paseo: PaseoApi },
+  ) => void | Promise<void>;
+  readonly onArchiveAfter?: (
+    event: { readonly agent: PluginHookAgent; readonly archivedAt: string },
+    context: { readonly paseo: PaseoApi },
+  ) => void | Promise<void>;
   readonly batches?: CompletionBatches;
   readonly hostCache?: HostAgentDirectoryCache;
   readonly debounceMs?: number;
   readonly burstDebounceMs?: number;
+  readonly globalInboxDebounceMs?: number;
+  readonly globalInboxBurstDebounceMs?: number;
+  readonly notificationTtlMs?: number;
+  readonly notificationCrossChannelTtlMs?: number;
+  readonly notificationMaxEntries?: number;
   readonly activeReconcileIntervalMs?: number;
   readonly recentIdleReconcileIntervalMs?: number;
   readonly longIdleReconcileIntervalMs?: number;
@@ -128,6 +158,8 @@ export interface RegisterMatterBoardOptions {
   readonly now?: () => number;
   readonly onSnapshotBuilt?: (workspaceId: string, effectiveRootAgentId: string | null) => void;
 }
+
+export type MatterBoardServerOptions = RegisterMatterBoardOptions;
 
 async function reportActionFailure<Output>(action: () => Promise<Output>) {
   try {
@@ -293,6 +325,11 @@ function computeGlobalInboxDigest(snapshot: GlobalInboxSnapshot): string {
       item.recommendation ?? null,
       item.permissionId ?? null,
       item.permissionLabel ?? null,
+      item.resolutionToken ?? null,
+      item.verificationStatus ?? null,
+      item.changedFileCount ?? null,
+      item.testSummary ?? null,
+      item.isPeerWorkerGroup ?? false,
       item.updatedAt,
     ]),
   ];
@@ -420,6 +457,22 @@ export function registerMatterBoardServer(
   const now = options?.now ?? (() => Date.now());
   const debounceMs = Math.max(0, options?.debounceMs ?? DEFAULT_DEBOUNCE_MS);
   const burstDebounceMs = Math.max(debounceMs, options?.burstDebounceMs ?? DEFAULT_BURST_DEBOUNCE_MS);
+  const globalInboxDebounceMs = Math.max(
+    0,
+    options?.globalInboxDebounceMs !== undefined
+      ? options.globalInboxDebounceMs
+      : options?.debounceMs !== undefined
+        ? options.debounceMs
+        : DEFAULT_GLOBAL_INBOX_DEBOUNCE_MS,
+  );
+  const globalInboxBurstDebounceMs = Math.max(
+    globalInboxDebounceMs,
+    options?.globalInboxBurstDebounceMs !== undefined
+      ? options.globalInboxBurstDebounceMs
+      : options?.globalInboxDebounceMs === undefined && options?.debounceMs !== undefined
+        ? (options?.burstDebounceMs ?? globalInboxDebounceMs)
+        : DEFAULT_GLOBAL_INBOX_BURST_DEBOUNCE_MS,
+  );
   const activeReconcileIntervalMs = Math.max(
     10,
     options?.activeReconcileIntervalMs ?? DEFAULT_ACTIVE_RECONCILE_MS,
@@ -458,7 +511,97 @@ export function registerMatterBoardServer(
       },
     });
   const ownsHostCache = !options?.hostCache;
-  const batches = options?.batches ?? new CompletionBatches(store, { hostCache });
+  const notificationDispatcher = new MatterNotificationDispatcher({
+    notifications: server.notifications,
+    ttlMs: options?.notificationTtlMs,
+    crossChannelTtlMs: options?.notificationCrossChannelTtlMs,
+    maxEntries: options?.notificationMaxEntries,
+    now,
+  });
+
+  function resolveAgentRole(agent: {
+    readonly id: string;
+    readonly labels?: Readonly<Record<string, string>> | null;
+  }): string {
+    const labelRole = agent.labels?.[MATTER_ROLE_LABEL]?.trim().toLowerCase();
+    if (labelRole) return labelRole;
+    const cachedRole = hostCache.getAgent(agent.id)?.labels?.[MATTER_ROLE_LABEL]?.trim().toLowerCase();
+    if (cachedRole) return cachedRole;
+    const meta = store.getAgentSessionMeta(agent.id);
+    const metaRole =
+      meta?.role?.trim().toLowerCase() ||
+      meta?.labels?.[MATTER_ROLE_LABEL]?.trim().toLowerCase();
+    return metaRole || "";
+  }
+
+  function isLeadAgent(agentId: string): boolean {
+    const trimmed = agentId.trim();
+    if (!trimmed) return false;
+    const cachedRole = hostCache.getAgent(trimmed)?.labels?.[MATTER_ROLE_LABEL]?.trim().toLowerCase();
+    if (cachedRole === "lead") return true;
+    const meta = store.getAgentSessionMeta(trimmed);
+    if (meta?.role?.trim().toLowerCase() === "lead") return true;
+    if (meta?.labels?.[MATTER_ROLE_LABEL]?.trim().toLowerCase() === "lead") return true;
+    return false;
+  }
+
+  function isWorkerUnderLead(agent: {
+    readonly id: string;
+    readonly parentAgentId?: string | null;
+    readonly labels?: Readonly<Record<string, string>> | null;
+  }): boolean {
+    if (resolveAgentRole(agent) !== "worker") return false;
+    const cached = hostCache.getAgent(agent.id);
+    const meta = store.getAgentSessionMeta(agent.id);
+    const parentCandidates = [
+      agent.parentAgentId,
+      cached ? extractParentId(cached) : null,
+      agent.labels?.["paseo.parent-agent-id"],
+      meta?.labels?.["paseo.parent-agent-id"],
+      agent.labels?.[MATTER_PARENT_LEAD_ID_LABEL],
+      cached?.labels?.[MATTER_PARENT_LEAD_ID_LABEL],
+      meta?.labels?.[MATTER_PARENT_LEAD_ID_LABEL],
+    ];
+    return parentCandidates.some((parentId) => typeof parentId === "string" && isLeadAgent(parentId));
+  }
+
+  const batches =
+    options?.batches ??
+    new CompletionBatches(store, {
+      hostCache,
+      now,
+      onBatchSettled: async (event) => {
+        if (disposed || event.outcome === "failed") return;
+        if (isLeadAgent(event.parentAgentId)) return;
+        const matterTargetId = event.matterId?.trim() || null;
+        const soloAgentId =
+          event.entries.length === 1 ? event.entries[0]?.agentId?.trim() || null : null;
+        const suppressTargets: string[] = [];
+        if (matterTargetId) suppressTargets.push(matterTargetId);
+        if (soloAgentId && soloAgentId !== matterTargetId) suppressTargets.push(soloAgentId);
+        if (suppressTargets.some((id) => notificationDispatcher.hasRecent("review", id))) {
+          return;
+        }
+        const targetId = matterTargetId || soloAgentId || `batch:${event.batchId}`;
+        const body = event.evidence.testSummary
+          ? `${event.headline}（${event.evidence.testSummary}）`
+          : event.headline;
+        await notificationDispatcher.dispatch({
+          targetId,
+          kind: "review",
+          token: event.batchId,
+          title: `Review · 待验收：${event.title}`,
+          body,
+          open: { type: "agent", agentId: event.parentAgentId },
+          data: {
+            kind: "review",
+            batchId: event.batchId,
+            agentId: event.parentAgentId,
+            ...(event.matterId ? { matterId: event.matterId } : {}),
+          },
+        });
+      },
+    });
   let latestPaseo: PaseoApi | null = null;
   let lastActivityEventMs = now();
   let lastFullReconcileMs = now();
@@ -495,6 +638,10 @@ export function registerMatterBoardServer(
     return false;
   }
 
+  function hasAnyActiveSubscriber(): boolean {
+    return hasActiveSubscribers() || hasActiveGlobalInboxSubscribers();
+  }
+
   function scheduleBatchSweepSoon(): void {
     if (disposed || batchSweepScheduled || !latestPaseo || !hasPendingBatches()) return;
     batchSweepScheduled = true;
@@ -522,7 +669,7 @@ export function registerMatterBoardServer(
       );
     }
     options?.onPaseoAvailable?.(paseo);
-    if (hasActiveSubscribers() || hasPendingBatches()) {
+    if (hasAnyActiveSubscriber() || hasPendingBatches()) {
       scheduleNextReconcile();
     }
   }
@@ -586,6 +733,7 @@ export function registerMatterBoardServer(
   let globalInboxPending = false;
   let globalInboxRevision = 0;
   let lastGlobalInboxDigest: string | null = null;
+  const globalInboxBurstEvents: number[] = [];
   const activityTracker = new LiveActivityStreamTracker({
     onActivityChange: (_agentId, workspaceIds) => {
       if (disposed) return;
@@ -758,6 +906,7 @@ export function registerMatterBoardServer(
       globalInboxDebounceTimer = null;
     }
     globalInboxDirty = false;
+    globalInboxBurstEvents.length = 0;
   }
 
   async function loadAllHostAgents(paseo: PaseoApi, snapshotStartMs: number): Promise<PaseoAgent[]> {
@@ -791,6 +940,7 @@ export function registerMatterBoardServer(
       store,
       revision: globalInboxRevision,
       nowIso: updatedAt,
+      ...(hostCache.isLiveSubscribed() ? { hostCache } : {}),
     });
     const digest = computeGlobalInboxDigest(draft);
     if (digest !== lastGlobalInboxDigest) {
@@ -854,8 +1004,20 @@ export function registerMatterBoardServer(
     }
   }
 
+  function resolveGlobalInboxDebounceMs(): number {
+    const timestamp = now();
+    while (globalInboxBurstEvents.length > 0 && timestamp - globalInboxBurstEvents[0] > BURST_WINDOW_MS) {
+      globalInboxBurstEvents.shift();
+    }
+    globalInboxBurstEvents.push(timestamp);
+    return globalInboxBurstEvents.length >= BURST_EVENT_THRESHOLD
+      ? globalInboxBurstDebounceMs
+      : globalInboxDebounceMs;
+  }
+
   function scheduleGlobalInboxPush(): void {
     if (disposed || !hasActiveGlobalInboxSubscribers()) return;
+    const waitMs = resolveGlobalInboxDebounceMs();
     globalInboxDirty = true;
     if (globalInboxDebounceTimer) return;
     globalInboxDebounceTimer = setTimeout(() => {
@@ -865,7 +1027,7 @@ export function registerMatterBoardServer(
       void track(
         runGlobalInboxPush().catch((error) => console.error("[matter-board] global inbox push failed", error)),
       );
-    }, debounceMs);
+    }, waitMs);
   }
 
   async function requireAndCacheMatterTarget(
@@ -1266,10 +1428,12 @@ export function registerMatterBoardServer(
     return history.length >= BURST_EVENT_THRESHOLD ? burstDebounceMs : debounceMs;
   }
 
-  function markWorkspaceDirty(workspaceId: string | null, _reason = "event"): void {
+  function markWorkspaceDirty(workspaceId: string | null, reason = "event"): void {
     if (disposed) return;
     lastActivityEventMs = now();
-    scheduleGlobalInboxPush();
+    if (reason !== "live-activity") {
+      scheduleGlobalInboxPush();
+    }
     if (!workspaceId) {
       const workspaceIds = new Set(
         Array.from(subscribers.values())
@@ -1277,7 +1441,7 @@ export function registerMatterBoardServer(
           .map((sub) => sub.workspaceId),
       );
       for (const id of workspaceIds) {
-        markWorkspaceDirty(id, _reason);
+        markWorkspaceDirty(id, reason);
       }
       return;
     }
@@ -1382,7 +1546,7 @@ export function registerMatterBoardServer(
 
   function computeNextReconcileDelayMs(): number | null {
     if (disposed) return null;
-    const hasSubs = hasActiveSubscribers();
+    const hasSubs = hasAnyActiveSubscriber();
     const hasBatches = hasPendingBatches();
     if (!hasSubs && !hasBatches) return null;
 
@@ -1420,6 +1584,7 @@ export function registerMatterBoardServer(
     if (disposed) return;
     const activeSubPaseo =
       Array.from(subscribers.values()).find((sub) => !sub.signal.aborted)?.paseo ??
+      activeGlobalInboxSubscribers()[0]?.paseo ??
       latestPaseo ??
       undefined;
     try {
@@ -1438,7 +1603,7 @@ export function registerMatterBoardServer(
           if (needFull) {
             lastFullReconcileMs = now();
           }
-        } else if (hasActiveSubscribers()) {
+        } else if (hasAnyActiveSubscriber()) {
           const prevFullMs = hostCache.getStats().lastFullReconcileMs;
           await hostCache.reconcileNow(activeSubPaseo, {
             activeOnly: !needFull,
@@ -1459,6 +1624,9 @@ export function registerMatterBoardServer(
                 markWorkspaceDirty(wsId, "reconcile:running-fallback");
               }
             }
+          }
+          if (hasActiveGlobalInboxSubscribers()) {
+            scheduleGlobalInboxPush();
           }
         }
       }
@@ -1533,7 +1701,7 @@ export function registerMatterBoardServer(
           workspaceRevisions.delete(workspaceId);
         }
       }
-      if (!hasActiveSubscribers() && !hasPendingBatches()) {
+      if (!hasAnyActiveSubscriber() && !hasPendingBatches()) {
         clearReconcileTimer();
       } else {
         scheduleNextReconcile();
@@ -1565,11 +1733,17 @@ export function registerMatterBoardServer(
     } catch (error) {
       console.error("[paseo-prism/matter] initial global inbox subscription push failed:", error);
     }
+    scheduleNextReconcile();
 
     return () => {
       globalInboxSubscribers.delete(id);
       if (!hasActiveGlobalInboxSubscribers()) {
         clearGlobalInboxDebounce();
+      }
+      if (!hasAnyActiveSubscriber() && !hasPendingBatches()) {
+        clearReconcileTimer();
+      } else {
+        scheduleNextReconcile();
       }
     };
   }));
@@ -1656,17 +1830,33 @@ export function registerMatterBoardServer(
             ? await handle.refresh().catch(() => null)
             : null;
         const afterAgent = afterRefreshed?.agent;
+        const targetParentHints = [
+          extractParentId(target),
+          typeof target.labels?.[MATTER_PARENT_LEAD_ID_LABEL] === "string"
+            ? target.labels[MATTER_PARENT_LEAD_ID_LABEL].trim()
+            : null,
+          typeof target.labels?.[MATTER_ROOT_AGENT_ID_LABEL] === "string"
+            ? target.labels[MATTER_ROOT_AGENT_ID_LABEL].trim()
+            : null,
+        ];
+        const markPermissionRelatedDirty = () => {
+          markAffectedAgentWorkspacesDirty(
+            agentId,
+            target.workspaceId ?? workspaceId,
+            "respond-permission",
+            targetParentHints,
+          );
+          if (workspaceId && workspaceId !== target.workspaceId) {
+            markWorkspaceDirty(workspaceId, "respond-permission");
+          }
+        };
         if (afterAgent) {
           hostCache.upsertAgent(afterAgent, { notify: false });
           const stillPending = Array.isArray(afterAgent.pendingPermissions)
             ? afterAgent.pendingPermissions.some((req) => req.id === requestId)
             : false;
           if (stillPending) {
-            markAffectedAgentWorkspacesDirty(
-              agentId,
-              target.workspaceId ?? workspaceId,
-              "respond-permission",
-            );
+            markPermissionRelatedDirty();
             return {
               ok: false,
               issue: "actionFailed" as const,
@@ -1676,11 +1866,7 @@ export function registerMatterBoardServer(
         }
 
         store.recordPermissionAfter(agentId, target.workspaceId ?? workspaceId, requestId);
-        markAffectedAgentWorkspacesDirty(
-          agentId,
-          target.workspaceId ?? workspaceId,
-          "respond-permission",
-        );
+        markPermissionRelatedDirty();
         return { ok: true };
       },
     ),
@@ -1810,6 +1996,7 @@ export function registerMatterBoardServer(
     }
 
     // From the final host read through the store write there is no await.
+    store.reconcileObservedAgents(agents);
     const snapshotCards = buildWorkspaceBoardSnapshot({
       workspaceId,
       agents,
@@ -1817,6 +2004,7 @@ export function registerMatterBoardServer(
       focusedAgentId: agentId,
       allAgents: allKnownAgents,
       hostCache,
+      readOnly: true,
     }).matters;
     const card =
       (matterId ? snapshotCards.find((item) => item.matterId === matterId) : undefined) ??
@@ -1834,6 +2022,40 @@ export function registerMatterBoardServer(
       updatedAt,
       [agentId],
     );
+  }
+
+  async function verifyDeliverableResolutionToken(
+    paseo: PaseoApi,
+    input: {
+      readonly workspaceId: string;
+      readonly agentId: string;
+      readonly matterId?: string;
+      readonly resolvedMatterId: string;
+      readonly expectedResolutionToken: string;
+    },
+  ): Promise<boolean> {
+    const readStartMs = Date.now();
+    const agents = await loadBoardAgents(paseo, input.workspaceId, readStartMs);
+    const allKnownAgents = hostCache.isReady() ? hostCache.getAllAgents() : agents;
+    store.reconcileObservedAgents(agents);
+    const snapshotCards = buildWorkspaceBoardSnapshot({
+      workspaceId: input.workspaceId,
+      agents,
+      store,
+      focusedAgentId: input.agentId,
+      allAgents: allKnownAgents,
+      hostCache,
+      readOnly: true,
+    }).matters;
+    const card =
+      (input.matterId ? snapshotCards.find((item) => item.matterId === input.matterId) : undefined) ??
+      snapshotCards.find((item) => item.agentId === input.agentId) ??
+      (input.resolvedMatterId !== input.agentId
+        ? snapshotCards.find((item) => item.matterId === input.resolvedMatterId)
+        : undefined) ??
+      snapshotCards.find((item) => item.subagents.some((member) => member.agentId === input.agentId));
+    if (!card) return false;
+    return store.resolutionToken(card) === input.expectedResolutionToken;
   }
 
   server.handle(boardClearAttentionRpc, tracked((input, { paseo }) => resolveMatter(paseo, input, "clear")));
@@ -1908,6 +2130,22 @@ export function registerMatterBoardServer(
               },
             );
           }
+          if (expectedResolutionToken !== undefined) {
+            const trimmedExpectedToken = expectedResolutionToken.trim();
+            if (!trimmedExpectedToken) {
+              return { issue: "stale" as const };
+            }
+            const tokenMatches = await verifyDeliverableResolutionToken(paseo, {
+              workspaceId,
+              agentId,
+              matterId,
+              resolvedMatterId,
+              expectedResolutionToken: trimmedExpectedToken,
+            });
+            if (!tokenMatches) {
+              return { issue: "stale" as const };
+            }
+          }
           const updated = store.recordDeliverableAcceptance({
             matterId: resolvedMatterId,
             agentId,
@@ -1924,6 +2162,23 @@ export function registerMatterBoardServer(
             focusedAgentId ?? null,
             [agentId],
           );
+        }
+
+        if (expectedResolutionToken !== undefined) {
+          const trimmedExpectedToken = expectedResolutionToken.trim();
+          if (!trimmedExpectedToken) {
+            return { issue: "stale" as const };
+          }
+          const tokenMatches = await verifyDeliverableResolutionToken(paseo, {
+            workspaceId,
+            agentId,
+            matterId,
+            resolvedMatterId,
+            expectedResolutionToken: trimmedExpectedToken,
+          });
+          if (!tokenMatches) {
+            return { issue: "stale" as const };
+          }
         }
 
         const matchedResult = resultId
@@ -2266,7 +2521,16 @@ export function registerMatterBoardServer(
   );
 
   cleanups.push(
-    server.addHook("agent.turn.before", tracked(async ({ agent, turnId }, { paseo }) => {
+    server.addHook("agent.turn.before", tracked(async (event, context) => {
+      const { agent, turnId } = event;
+      const { paseo } = context;
+      if (options?.onTurnBefore) {
+        try {
+          await options.onTurnBefore(event, context);
+        } catch (error) {
+          console.error("[paseo-prism/matter] onTurnBefore callback error:", error);
+        }
+      }
       try {
         notePaseo(paseo);
         if (isCompanionHelperAgent(agent)) return;
@@ -2284,7 +2548,16 @@ export function registerMatterBoardServer(
   );
 
   cleanups.push(
-    server.addHook("agent.turn.after", tracked(async ({ agent, turnId, outcome }, { paseo }) => {
+    server.addHook("agent.turn.after", tracked(async (event, context) => {
+      const { agent, turnId, outcome } = event;
+      const { paseo } = context;
+      if (options?.onTurnAfter) {
+        try {
+          await options.onTurnAfter(event, context);
+        } catch (error) {
+          console.error("[paseo-prism/matter] onTurnAfter callback error:", error);
+        }
+      }
       try {
         notePaseo(paseo);
         if (isCompanionHelperAgent(agent)) return;
@@ -2301,6 +2574,25 @@ export function registerMatterBoardServer(
           markAffectedByHook(agent, "turn_after", { turnId, outcome });
           scheduleNextReconcile();
         }
+        if (outcome.kind === "failed" && !isWorkerUnderLead(agent)) {
+          const errorText = outcome.error?.message?.trim() || "执行失败";
+          const agentTitle = agent.title?.trim() || agent.id.slice(0, 8);
+          const token = turnId?.trim() || hashNotificationToken(errorText);
+          await notificationDispatcher.dispatch({
+            targetId: agent.id,
+            kind: "error",
+            token,
+            title: `Error · 异常：${agentTitle}`,
+            body: completionDigest(errorText) || errorText.slice(0, 160),
+            open: { type: "agent", agentId: agent.id },
+            data: {
+              kind: "error",
+              agentId: agent.id,
+              ...(turnId ? { turnId } : {}),
+              ...(agent.workspaceId ? { workspaceId: agent.workspaceId } : {}),
+            },
+          });
+        }
       } catch (error) {
         console.error("[paseo-prism/matter] agent.turn.after error:", error);
       }
@@ -2314,6 +2606,32 @@ export function registerMatterBoardServer(
         await store.ensureLoaded();
         store.recordPermissionBefore(agent.id, agent.workspaceId, request);
         markAffectedByHook(agent, "permission_before");
+        const agentTitle = agent.title?.trim() || agent.id.slice(0, 8);
+        const permLabel =
+          (typeof request.title === "string" && request.title.trim()) ||
+          (typeof request.name === "string" && request.name.trim()) ||
+          "";
+        const permDesc =
+          typeof request.description === "string" && request.description.trim()
+            ? request.description.trim()
+            : "";
+        const body = permLabel && permDesc
+          ? `${permLabel}：${permDesc}`
+          : permLabel || permDesc || "需要你的权限确认";
+        await notificationDispatcher.dispatch({
+          targetId: agent.id,
+          kind: "approval",
+          token: request.id,
+          title: `Approval · 审批：${agentTitle}`,
+          body: body.slice(0, 160),
+          open: { type: "agent", agentId: agent.id },
+          data: {
+            kind: "approval",
+            agentId: agent.id,
+            requestId: request.id,
+            ...(agent.workspaceId ? { workspaceId: agent.workspaceId } : {}),
+          },
+        });
       } catch (error) {
         console.error("[paseo-prism/matter] agent.permission.before error:", error);
       }
@@ -2344,7 +2662,16 @@ export function registerMatterBoardServer(
   }
 
   cleanups.push(
-    server.addHook("agent.close.after", tracked(async ({ agent }, { paseo }) => {
+    server.addHook("agent.close.after", tracked(async (event, context) => {
+      const { agent } = event;
+      const { paseo } = context;
+      if (options?.onCloseAfter) {
+        try {
+          await options.onCloseAfter(event, context);
+        } catch (error) {
+          console.error("[paseo-prism/matter] onCloseAfter callback error:", error);
+        }
+      }
       try {
         notePaseo(paseo);
         if (isCompanionHelperAgent(agent)) return;
@@ -2362,7 +2689,16 @@ export function registerMatterBoardServer(
   );
 
   cleanups.push(
-    server.addHook("agent.archive.after", tracked(async ({ agent, archivedAt }, { paseo }) => {
+    server.addHook("agent.archive.after", tracked(async (event, context) => {
+      const { agent, archivedAt } = event;
+      const { paseo } = context;
+      if (options?.onArchiveAfter) {
+        try {
+          await options.onArchiveAfter(event, context);
+        } catch (error) {
+          console.error("[paseo-prism/matter] onArchiveAfter callback error:", error);
+        }
+      }
       try {
         notePaseo(paseo);
         if (isCompanionHelperAgent(agent)) return;
@@ -2437,6 +2773,7 @@ export function registerMatterBoardServer(
         markAffectedAgentWorkspacesDirty(agentId, workspaceId, "tool"),
       getOrchestrationSettings: () => cachedOrchestrationSettings,
       hostCache,
+      notificationDispatcher,
       tracked,
     }),
   );
@@ -2480,7 +2817,12 @@ export function registerMatterBoardServer(
     });
     try {
       await Promise.race([Promise.allSettled([...pending]), deadline]);
-      if (!expired) await Promise.race([batches.sweep(Date.now(), latestPaseo ?? undefined), deadline]);
+      if (!expired) {
+        await Promise.race([
+          batches.sweep(Date.now(), latestPaseo ?? undefined, { ignoreBackoff: true }),
+          deadline,
+        ]);
+      }
       const flushWithGrace = async (task: Promise<void>) => {
         if (!expired) {
           await Promise.race([task, deadline]);

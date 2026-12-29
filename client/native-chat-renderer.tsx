@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   useSettings,
   useTranslation,
@@ -10,11 +10,14 @@ import { Markdown, ScrollView, copyText, useToast } from "@getpaseo/plugin/clien
 import { Linking, Platform, Pressable, StyleSheet, Text, View, type TextStyle } from "react-native";
 import { z } from "zod";
 import {
-  chatTypographySettings,
   defaultChatTypographyPrefs,
   type ChatDensityMode,
   type ChatTypographyPrefs,
 } from "../shared/chat-typography-settings";
+import {
+  extractChatTypographyPrefs,
+  preferencesSettings,
+} from "../shared/preferences-settings";
 import { prismMessages } from "./messages";
 import {
   mixThemeColors,
@@ -32,6 +35,68 @@ export const denseAssistantMessageSchema = z.object({
 
 export type DenseAssistantMessageData = z.output<typeof denseAssistantMessageSchema>;
 
+type NativeChatTypographyListener = (enabled: boolean) => void;
+
+let resolvedEnabled: boolean | null = null;
+let mountedSyncCount = 0;
+const nativeChatTypographyListeners = new Set<NativeChatTypographyListener>();
+
+export function getNativeChatTypographyResolvedEnabled(): boolean | null {
+  return resolvedEnabled;
+}
+
+export function getNativeChatTypographyEnabled(): boolean {
+  return resolvedEnabled ?? true;
+}
+
+export function setNativeChatTypographyEnabled(enabled: boolean): void {
+  const next = Boolean(enabled);
+  if (next === resolvedEnabled) return;
+  resolvedEnabled = next;
+  for (const listener of Array.from(nativeChatTypographyListeners)) {
+    listener(next);
+  }
+}
+
+export function subscribeNativeChatTypographyEnabled(
+  listener: NativeChatTypographyListener,
+): () => void {
+  nativeChatTypographyListeners.add(listener);
+  return () => {
+    nativeChatTypographyListeners.delete(listener);
+  };
+}
+
+export function resetNativeChatTypographyStateForTests(): void {
+  resolvedEnabled = null;
+  mountedSyncCount = 0;
+  nativeChatTypographyListeners.clear();
+}
+
+export function NativeChatTypographySync() {
+  const settingsState = useSettings(preferencesSettings);
+  const readyEnabled =
+    settingsState.status === "ready" ? settingsState.values.chatTypographyEnabled : undefined;
+
+  useEffect(() => {
+    mountedSyncCount += 1;
+    return () => {
+      mountedSyncCount = Math.max(0, mountedSyncCount - 1);
+      if (mountedSyncCount === 0) {
+        resolvedEnabled = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof readyEnabled === "boolean") {
+      setNativeChatTypographyEnabled(readyEnabled);
+    }
+  }, [readyEnabled]);
+
+  return null;
+}
+
 export function getRuntimePlatformOs(): string {
   return Platform?.OS ?? "web";
 }
@@ -40,8 +105,10 @@ export function shouldTransformNativeAssistantMessage(input: {
   platformOs: string;
   phase: "streaming" | "complete";
   text?: string | null;
+  enabled?: boolean;
 }): boolean {
   if (input.platformOs === "web") return false;
+  if ((input.enabled ?? getNativeChatTypographyEnabled()) === false) return false;
   if (input.phase !== "complete") return false;
   return Boolean(input.text && input.text.trim().length > 0);
 }
@@ -165,10 +232,116 @@ function scaleMetrics(density: ChatDensityMode, theme: PluginTheme): NativeDensi
 
 const MONO_FONT =
   Platform?.select?.({
+    web: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     ios: "Menlo",
     android: "monospace",
     default: "monospace",
   }) ?? "monospace";
+
+const TABLE_MIN_COL_WIDTH = 64;
+const TABLE_MAX_COL_WIDTH = 260;
+
+function estimateCharWidthUnits(char: string): number {
+  const code = char.codePointAt(0) ?? 0;
+  if (
+    (code >= 0x1100 && code <= 0x115f) ||
+    (code >= 0x2e80 && code <= 0x303e) ||
+    (code >= 0x3040 && code <= 0x33ff) ||
+    (code >= 0x3400 && code <= 0x4dbf) ||
+    (code >= 0x4e00 && code <= 0xa4cf) ||
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe10 && code <= 0xfe6f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6)
+  ) {
+    return 1.05;
+  }
+  if (char === " " || char === "\t") return 0.34;
+  if (/[ilI1.,;:'"`!|]/.test(char)) return 0.36;
+  if (/[MW@#%&]/.test(char)) return 0.78;
+  if (/[A-Z]/.test(char)) return 0.66;
+  return 0.58;
+}
+
+function estimateTextWidthUnits(text: string): number {
+  let maxLineUnits = 0;
+  for (const line of text.split(/\r?\n/)) {
+    let units = 0;
+    for (const ch of line) {
+      units += estimateCharWidthUnits(ch);
+    }
+    if (units > maxLineUnits) {
+      maxLineUnits = units;
+    }
+  }
+  return maxLineUnits;
+}
+
+function estimateSpansWidthUnits(spans: readonly DenseInlineSpan[], isHeader: boolean): number {
+  let total = 0;
+  for (const span of spans) {
+    if (span.type === "text") {
+      total += estimateTextWidthUnits(span.text);
+    } else if (span.type === "strong") {
+      total += estimateSpansWidthUnits(span.children, isHeader) * 1.08;
+    } else if (span.type === "em" || span.type === "strike") {
+      total += estimateSpansWidthUnits(span.children, isHeader);
+    } else if (span.type === "code") {
+      let codeUnits = 0.7;
+      for (const ch of span.text) {
+        codeUnits += Math.max(0.62, estimateCharWidthUnits(ch));
+      }
+      total += codeUnits;
+    } else if (span.type === "link") {
+      total += estimateTextWidthUnits(span.label);
+      if (span.kind === "external") {
+        total += 0.9;
+      } else if (span.kind === "file") {
+        total += 0.7;
+      }
+    }
+  }
+  return isHeader ? total * 1.06 : total;
+}
+
+export function computeNativeTableColumnWidths(params: {
+  headers: readonly (readonly DenseInlineSpan[])[];
+  rows: readonly (readonly (readonly DenseInlineSpan[])[])[];
+  fontSize: number;
+  cellPadH: number;
+  minWidth?: number;
+  maxWidth?: number;
+}): number[] {
+  const {
+    headers,
+    rows,
+    fontSize,
+    cellPadH,
+    minWidth = TABLE_MIN_COL_WIDTH,
+    maxWidth = TABLE_MAX_COL_WIDTH,
+  } = params;
+  const columnCount = Math.max(
+    headers.length,
+    ...rows.map((row) => row.length),
+  );
+  const horizontalOverhead = cellPadH * 2 + 8;
+  const widths: number[] = [];
+
+  for (let colIdx = 0; colIdx < columnCount; colIdx += 1) {
+    let maxUnits = estimateSpansWidthUnits(headers[colIdx] ?? [], true);
+    for (const row of rows) {
+      const units = estimateSpansWidthUnits(row[colIdx] ?? [], false);
+      if (units > maxUnits) {
+        maxUnits = units;
+      }
+    }
+    const estimatedPx = Math.ceil(maxUnits * fontSize + horizontalOverhead);
+    widths.push(Math.max(minWidth, Math.min(maxWidth, estimatedPx)));
+  }
+
+  return widths;
+}
 
 interface Palette {
   readonly fg: string;
@@ -221,16 +394,39 @@ function CodeBlockCard({
   const { t } = useTranslation(prismMessages);
   const toast = useToast();
   const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleCopy = () => {
     void copyText(content)
       .then(() => {
+        if (!mountedRef.current) return;
         setCopied(true);
         toast.show(t("chatTypographyCopied"), { variant: "success", durationMs: 1400 });
-        setTimeout(() => setCopied(false), 1600);
+        if (copiedTimerRef.current !== null) {
+          clearTimeout(copiedTimerRef.current);
+          copiedTimerRef.current = null;
+        }
+        copiedTimerRef.current = setTimeout(() => {
+          copiedTimerRef.current = null;
+          if (!mountedRef.current) return;
+          setCopied(false);
+        }, 1600);
       })
       .catch(() => {
-        toast.error(t("saveSettingsFailed"));
+        if (!mountedRef.current) return;
+        toast.error(t("chatTypographyCopyFailed"));
       });
   };
 
@@ -269,7 +465,7 @@ function CodeBlockCard({
           </Text>
         </Pressable>
       </View>
-      <ScrollView horizontal showsHorizontalScrollIndicator>
+      <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator>
         <Text
           selectable
           style={{
@@ -292,14 +488,23 @@ export function NativeDenseAssistantMessage({
   item,
   theme,
 }: PluginTimelineItemProps<DenseAssistantMessageData>) {
-  const settingsState = useSettings(chatTypographySettings);
+  const settingsState = useSettings(preferencesSettings);
   const { t } = useTranslation(prismMessages);
   const toast = useToast();
-  const prefs: ChatTypographyPrefs =
-    settingsState.status === "ready" ? settingsState.values : defaultChatTypographyPrefs;
+  const isSettingsReady = settingsState.status === "ready";
+  const prefs: ChatTypographyPrefs = isSettingsReady
+    ? extractChatTypographyPrefs(settingsState.values)
+    : defaultChatTypographyPrefs;
   const text = item.data.text;
+  const isReadyDisabled = isSettingsReady && !settingsState.values.chatTypographyEnabled;
 
-  const fallback = !prefs.enabled || shouldFallbackToNativeMarkdown(text);
+  useEffect(() => {
+    if (isReadyDisabled) {
+      setNativeChatTypographyEnabled(false);
+    }
+  }, [isReadyDisabled]);
+
+  const fallback = !isSettingsReady || !prefs.enabled || shouldFallbackToNativeMarkdown(text);
   const blocks = useMemo(
     () => (fallback ? [] : parseDenseMarkdownBlocks(text)),
     [fallback, text],
@@ -311,6 +516,7 @@ export function NativeDenseAssistantMessage({
 
   const metrics = scaleMetrics(prefs.density, theme);
   const palette = derivePalette(theme);
+  const compactTablesAndCode = prefs.density !== "balanced";
 
   const openExternal = (href: string) => {
     void Linking.openURL(href).catch(() => {
@@ -357,7 +563,7 @@ export function NativeDenseAssistantMessage({
         );
       }
       if (span.type === "code") {
-        const asFileChip = prefs.distinctLinks && span.isFilePath;
+        const asFileChip = span.isFilePath;
         return (
           <Text
             key={key}
@@ -384,11 +590,11 @@ export function NativeDenseAssistantMessage({
               textDecorationLine: "underline",
             }}
           >
-            {prefs.distinctLinks ? `${span.label}\u2197\uFE0E` : span.label}
+            {`${span.label}\u2197\uFE0E`}
           </Text>
         );
       }
-      if (span.kind === "file" && prefs.distinctLinks) {
+      if (span.kind === "file") {
         return (
           <Text
             key={key}
@@ -537,7 +743,7 @@ export function NativeDenseAssistantMessage({
             content={block.content}
             metrics={metrics}
             palette={palette}
-            compactCode={prefs.compactTablesAndCode}
+            compactCode={compactTablesAndCode}
           />
         );
       }
@@ -585,20 +791,39 @@ export function NativeDenseAssistantMessage({
         );
       }
 
-      const compactTbl = prefs.compactTablesAndCode;
+      const compactTbl = compactTablesAndCode;
       const cellPadV = compactTbl ? metrics.tableCellPadV : metrics.tableCellPadV + 2;
       const cellPadH = compactTbl ? metrics.tableCellPadH : metrics.tableCellPadH + 2;
       const tblFont = compactTbl ? metrics.tableFontSize : metrics.bodySize - 0.5;
+      const columnWidths = computeNativeTableColumnWidths({
+        headers: block.headers,
+        rows: block.rows,
+        fontSize: tblFont,
+        cellPadH,
+      });
+      const totalTableWidth = columnWidths.reduce((sum, width) => sum + width, 0);
       return (
         <ScrollView
           key={key}
           horizontal
+          nestedScrollEnabled
           showsHorizontalScrollIndicator
+          testID="prism-native-table-scroll"
           style={{ marginVertical: metrics.blockGap }}
           contentContainerStyle={styles.tableScrollContent}
         >
-          <View style={[styles.tableWrap, { borderColor: palette.border }]}>
+          <View
+            testID="prism-native-table-wrap"
+            style={[
+              styles.tableWrap,
+              {
+                width: totalTableWidth + StyleSheet.hairlineWidth * 2,
+                borderColor: palette.border,
+              },
+            ]}
+          >
             <View
+              testID="prism-native-table-header"
               style={[
                 styles.tableRow,
                 {
@@ -608,15 +833,19 @@ export function NativeDenseAssistantMessage({
                 },
               ]}
             >
-              {block.headers.map((headerSpans, colIdx) => (
+              {columnWidths.map((colWidth, colIdx) => {
+                const headerSpans = block.headers[colIdx] ?? [];
+                return (
                 <View
                   key={`${key}-th-${colIdx}`}
+                  testID={`prism-native-table-th-${colIdx}`}
                   style={[
                     styles.tableCell,
                     {
+                      width: colWidth,
                       paddingVertical: cellPadV,
                       paddingHorizontal: cellPadH,
-                      borderRightWidth: colIdx === block.headers.length - 1 ? 0 : StyleSheet.hairlineWidth,
+                      borderRightWidth: colIdx === columnWidths.length - 1 ? 0 : StyleSheet.hairlineWidth,
                       borderRightColor: palette.border,
                     },
                   ]}
@@ -635,11 +864,13 @@ export function NativeDenseAssistantMessage({
                     {renderSpans(headerSpans, `${key}-th-${colIdx}`, palette.muted)}
                   </Text>
                 </View>
-              ))}
+                );
+              })}
             </View>
             {block.rows.map((row, rowIdx) => (
               <View
                 key={`${key}-tr-${rowIdx}`}
+                testID={`prism-native-table-row-${rowIdx}`}
                 style={[
                   styles.tableRow,
                   {
@@ -649,15 +880,19 @@ export function NativeDenseAssistantMessage({
                   },
                 ]}
               >
-                {row.map((cellSpans, colIdx) => (
+                {columnWidths.map((colWidth, colIdx) => {
+                  const cellSpans = row[colIdx] ?? [];
+                  return (
                   <View
                     key={`${key}-td-${rowIdx}-${colIdx}`}
+                    testID={`prism-native-table-td-${rowIdx}-${colIdx}`}
                     style={[
                       styles.tableCell,
                       {
+                        width: colWidth,
                         paddingVertical: cellPadV,
                         paddingHorizontal: cellPadH,
-                        borderRightWidth: colIdx === row.length - 1 ? 0 : StyleSheet.hairlineWidth,
+                        borderRightWidth: colIdx === columnWidths.length - 1 ? 0 : StyleSheet.hairlineWidth,
                         borderRightColor: palette.border,
                       },
                     ]}
@@ -675,7 +910,8 @@ export function NativeDenseAssistantMessage({
                       {renderSpans(cellSpans, `${key}-td-${rowIdx}-${colIdx}`, palette.body)}
                     </Text>
                   </View>
-                ))}
+                  );
+                })}
               </View>
             ))}
           </View>
@@ -740,10 +976,9 @@ const styles = StyleSheet.create({
     fontWeight: "500",
   },
   tableScrollContent: {
-    minWidth: "100%",
+    flexGrow: 1,
   },
   tableWrap: {
-    minWidth: "100%",
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 6,
     overflow: "hidden",
@@ -753,9 +988,7 @@ const styles = StyleSheet.create({
     alignItems: "stretch",
   },
   tableCell: {
-    minWidth: 64,
-    maxWidth: 240,
-    flexGrow: 1,
-    flexShrink: 1,
+    flexGrow: 0,
+    flexShrink: 0,
   },
 });

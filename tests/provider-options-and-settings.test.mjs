@@ -815,6 +815,10 @@ test("settings-section: loading/error 态渲染与 enableOrchestration 开关联
   const harness = mountSettingsSection();
   let tree = await harness.settle();
   let nodes = collectNodes(tree);
+  assert.equal(nodes.some((n) => n.props?.testID === "matter-advanced-body"), false, "高级编排抽屉默认折叠");
+  nodes.find((n) => n.props?.testID === "matter-advanced-toggle").props.onPress();
+  tree = await harness.settle();
+  nodes = collectNodes(tree);
   const toggle = nodes.find((n) => n.type === "SettingsSwitch");
   assert.equal(toggle.props.value, true);
 
@@ -827,8 +831,9 @@ test("settings-section: loading/error 态渲染与 enableOrchestration 开关联
   const disabledBtns = nodes.filter((n) => n.type === "CompactButton");
   assert.ok(disabledBtns.length >= 9);
   assert.ok(disabledBtns.every((n) => n.props.disabled === true), "关闭编排开关后所有角色与并发按钮应禁用");
-  const input = nodes.find((n) => n.type === "TextInput");
-  assert.equal(input.props.editable, false, "关闭编排开关后并发输入框应不可编辑");
+  const inputs = nodes.filter((n) => n.type === "TextInput");
+  assert.equal(inputs.length, 2);
+  assert.ok(inputs.every((n) => n.props.editable === false), "关闭编排开关后并发输入框应不可编辑");
 
   // Re-enable orchestration
   nodes.find((n) => n.type === "SettingsSwitch").props.onValueChange(true);
@@ -839,7 +844,7 @@ test("settings-section: loading/error 态渲染与 enableOrchestration 开关联
   harness.unmount();
 });
 
-test("settings-section: L1/L2 继承与自定义模型切换、modeId/thinkingOptionId 联动重置与模型折叠展开", async () => {
+test("settings-section: L1/L2 继承与自定义模型切换、modeId/thinkingOptionId 联动重置与全量模型直出", async () => {
   const harness = mountSettingsSection();
   let tree = await harness.settle();
 
@@ -847,6 +852,16 @@ test("settings-section: L1/L2 继承与自定义模型切换、modeId/thinkingOp
   const rowButtons = (row) => collectNodes(row).filter((n) => n.type === "CompactButton");
   const rowModelChips = (row) =>
     collectNodes(row).filter((n) => n.type === "Pressable" && n.props.accessibilityRole === "button");
+
+  // Unified advanced orchestration drawer starts collapsed by default with lazy provider loading
+  assert.equal(roleRows(tree).length, 0, "高级编排配置默认应处于折叠态");
+  assert.equal(harness.rpcCalls.length, 0, "默认折叠态不得预拉取 provider 列表");
+  const advancedToggle = collectNodes(tree).find((n) => n.props?.testID === "matter-advanced-toggle");
+  assert.ok(advancedToggle);
+  advancedToggle.props.onPress();
+  tree = await harness.settle();
+  assert.equal(roleRows(tree).length, 2, "展开高级编排后应直接渲染 L1/L2 两个角色行");
+  assert.equal(harness.rpcCalls.length, 1, "首次展开应懒加载一次 provider 列表");
 
   // Open L1 custom picker
   let [l1Row] = roleRows(tree);
@@ -872,7 +887,6 @@ test("settings-section: L1/L2 继承与自定义模型切换、modeId/thinkingOp
     model: "gpt-5",
     modeId: null,
     thinkingOptionId: null,
-    features: {},
   });
 
   // Select modeId="code" and thinkingOptionId="high" on L1
@@ -900,10 +914,9 @@ test("settings-section: L1/L2 继承与自定义模型切换、modeId/thinkingOp
     model: "gpt-5-mini",
     modeId: null,
     thinkingOptionId: null,
-    features: {},
   });
 
-  // Configure L2 independently using Claude (10 models -> initially 8 visible, expands to 10)
+  // Configure L2 independently using Claude (10 models -> all 10 rendered directly without showAllModels folding)
   let [, l2Row] = roleRows(tree);
   rowButtons(l2Row).find((b) => b.props.label === "customModel").props.onPress();
   tree = await harness.settle();
@@ -911,13 +924,12 @@ test("settings-section: L1/L2 继承与自定义模型切换、modeId/thinkingOp
   rowButtons(l2Row).find((b) => b.props.label === "Claude").props.onPress();
   tree = await harness.settle();
   [, l2Row] = roleRows(tree);
-  assert.equal(rowModelChips(l2Row).length, 8, "超过 8 个模型时默认折叠显示前 8 个");
-  const expandBtn = rowButtons(l2Row).find((b) => b.props.label === "expandModels(count=10)");
-  assert.ok(expandBtn);
-  expandBtn.props.onPress();
-  tree = await harness.settle();
-  [, l2Row] = roleRows(tree);
-  assert.equal(rowModelChips(l2Row).length, 10, "点击展开后显示全部 10 个模型");
+  assert.equal(rowModelChips(l2Row).length, 10, "取消模型二次折叠后应直接平铺全部 10 个模型");
+  assert.equal(
+    rowButtons(l2Row).some((b) => String(b.props.label ?? "").startsWith("expandModels")),
+    false,
+    "不再渲染 expandModels 折叠按钮",
+  );
   rowModelChips(l2Row).find((chip) => textOf(chip) === "Claude M10").props.onPress();
   tree = await harness.settle();
   assert.equal(harness.settings.values.l2.provider, "claude");
@@ -933,12 +945,63 @@ test("settings-section: L1/L2 继承与自定义模型切换、modeId/thinkingOp
     model: null,
     modeId: null,
     thinkingOptionId: null,
-    features: {},
   });
   assert.equal(harness.settings.values.l2.strategy, "custom");
   assert.equal(harness.settings.values.l2.model, "claude-m10");
 
   harness.unmount();
+});
+
+test("matter-settings: 移除死字段 features 且平滑兼容老配置 JSON 迁移不报错", () => {
+  assert.equal("features" in matterSettings.DEFAULT_ROLE_AGENT_CONFIG, false);
+  assert.equal("providerFeatureValueSchema" in matterSettings, false);
+  assert.equal("providerFeaturesRecordSchema" in matterSettings, false);
+
+  const legacyRaw = {
+    enableOrchestration: true,
+    enableVisualReplies: false,
+    l1: {
+      strategy: "custom",
+      provider: " codex ",
+      model: " gpt-5 ",
+      modeId: "code",
+      thinkingOptionId: "high",
+      features: { fast: false, sandbox: "read-only", broken: 123 },
+    },
+    l2: {
+      strategy: "inherit",
+      features: { legacyFlag: true },
+    },
+    maxL1Concurrency: 2,
+    maxL2Concurrency: 4,
+  };
+
+  const parsed = matterSettings.matterOrchestrationSettingsSchema.safeParse(legacyRaw);
+  assert.equal(parsed.success, true, "Zod schema 解析带历史 features 字段的老 JSON 不得报错");
+  assert.equal("features" in parsed.data.l1, false);
+  assert.equal("features" in parsed.data.l2, false);
+
+  const migrated = matterSettings.matterOrchestrationSettings.migrate(legacyRaw, 2);
+  assert.deepEqual(migrated, {
+    enableOrchestration: true,
+    enableVisualReplies: false,
+    l1: {
+      strategy: "custom",
+      provider: "codex",
+      model: "gpt-5",
+      modeId: "code",
+      thinkingOptionId: "high",
+    },
+    l2: {
+      strategy: "inherit",
+      provider: null,
+      model: null,
+      modeId: null,
+      thinkingOptionId: null,
+    },
+    maxL1Concurrency: 2,
+    maxL2Concurrency: 4,
+  });
 });
 
 test("settings-section: maxL2Concurrency 快捷档位、0-50 边界校验及保存失败回退", async () => {
@@ -957,6 +1020,8 @@ test("settings-section: maxL2Concurrency 快捷档位、0-50 边界校验及保�
   });
 
   let tree = await harness.settle();
+  collectNodes(tree).find((n) => n.props?.testID === "matter-advanced-toggle").props.onPress();
+  tree = await harness.settle();
   const getInput = () =>
     collectNodes(tree).find((n) => n.type === "TextInput" && n.props.testID === "matter-l2-concurrency-input");
   const getPresetBtn = (label) =>
@@ -1039,6 +1104,8 @@ test("settings-section: maxL1Concurrency 快捷档位、0-50 边界校验与禁�
   });
 
   let tree = await harness.settle();
+  collectNodes(tree).find((n) => n.props?.testID === "matter-advanced-toggle").props.onPress();
+  tree = await harness.settle();
   const getL1Input = () =>
     collectNodes(tree).find((n) => n.type === "TextInput" && n.props.testID === "matter-l1-concurrency-input");
   const getL1Preset = (num) =>
@@ -1118,6 +1185,10 @@ test("settings-section: Provider 与模型详情加载失败时展示错误并�
   let tree = await harness.settle();
   const getL1Row = (root) => collectNodes(root).filter((n) => n.type === "RoleConfigRow")[0];
   const buttonsOf = (row) => collectNodes(row).filter((n) => n.type === "CompactButton");
+
+  // Expand collapsed advanced orchestration drawer first
+  collectNodes(tree).find((n) => n.props?.testID === "matter-advanced-toggle").props.onPress();
+  tree = await harness.settle();
 
   // Open L1 picker while initial provider list failed -> shows error and Retry button
   buttonsOf(getL1Row(tree)).find((b) => b.props.label === "customModel").props.onPress();

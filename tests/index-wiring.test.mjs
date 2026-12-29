@@ -18,12 +18,22 @@ import {
 import { asideTitleKey } from "../shared/aside-title.ts";
 import { measureVisualPayloadBytes } from "../server/visual-queue.ts";
 import { prismMessages } from "../client/messages.ts";
+import * as matterSettingsMod from "../shared/matter-settings.ts";
+import * as preferencesSettingsMod from "../shared/preferences-settings.ts";
 
 // Load the actual entry point without starting matter subscriptions or touching host data.
 const isolation = registerHooks({
   resolve(specifier, context, next) {
     if (specifier === "./server/matter/register.ts") {
-      return { shortCircuit: true, url: "data:text/javascript,export const registerMatterBoardServer = () => () => {}" };
+      const stub = `export const registerMatterBoardServer = (server, _s, _c, opts = {}) => {
+        const cleanups = [];
+        if (opts.onTurnBefore) cleanups.push(server.addHook("agent.turn.before", opts.onTurnBefore));
+        if (opts.onTurnAfter) cleanups.push(server.addHook("agent.turn.after", opts.onTurnAfter));
+        if (opts.onCloseAfter) cleanups.push(server.addHook("agent.close.after", opts.onCloseAfter));
+        if (opts.onArchiveAfter) cleanups.push(server.addHook("agent.archive.after", opts.onArchiveAfter));
+        return () => { for (const fn of cleanups) fn?.(); };
+      };`;
+      return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(stub)}` };
     }
     return next(specifier, context);
   },
@@ -433,13 +443,18 @@ test("Prism message keys and interpolation parameters match in English and Chine
   assert.match(zh.sideSettingHint, /手动清理/);
 });
 
-test("/dispatch prefers managed spawning and requires live mode checks in both locales", () => {
+test("/dispatch preserves core orchestration guidance and concise fallback without verbose mode-check manual", () => {
+  const { en, "zh-CN": zh } = prismMessages.resources;
+  assert.match(en.dispatchDelegate, /role lock/i);
+  assert.match(en.dispatchDelegate, /1\/2\/3-layer/i);
+  assert.match(zh.dispatchDelegate, /角色一致性锁/);
+  assert.match(zh.dispatchDelegate, /1\/2\/3\s*层分流/);
   for (const { dispatchDelegate } of Object.values(prismMessages.resources)) {
-    assert.match(dispatchDelegate, /matter_spawn_agent.*create_agent/);
-    assert.match(dispatchDelegate, /get_agent_status.*\{\{agentId\}\}.*currentModeId.*settings\.modeId/);
-    for (const token of ["inspect_provider", "matter.root_agent_id", "matter.parent_lead_id", "subscribe: true"]) {
-      assert.ok(dispatchDelegate.includes(token), token);
-    }
+    assert.match(dispatchDelegate, /matter_spawn_agent[\s\S]*create_agent/);
+    assert.ok(dispatchDelegate.includes("maxL2Concurrency"), "maxL2Concurrency");
+    assert.equal(dispatchDelegate.includes("get_agent_status"), false, "get_agent_status");
+    assert.equal(dispatchDelegate.includes("inspect_provider"), false, "inspect_provider");
+    assert.equal(dispatchDelegate.includes("{{agentId}}"), false, "{{agentId}}");
   }
 });
 
@@ -568,10 +583,15 @@ function loadClient(fileName, modules) {
 
 test("cold settings keep commands off, reloads retain the last ready snapshot", () => {
   let state = { status: "loading" };
+  let orchState = { status: "loading" };
   const preferences = loadClient("client/settings.tsx", {
     "@getpaseo/plugin": sdk, zod: { z },
     "react-native": { StyleSheet: { create: x => x } },
-    "@getpaseo/plugin/client": { useSettings: () => state },
+    "../shared/matter-settings": matterSettingsMod,
+    "../shared/preferences-settings": preferencesSettingsMod,
+    "@getpaseo/plugin/client": {
+      useSettings: def => (def?.id === "matter-orchestration" ? orchState : state),
+    },
   });
   const contributions = new Map();
   const client = new Proxy({ i18n: { t: (_, key) => key } }, {
@@ -590,7 +610,13 @@ test("cold settings keep commands off, reloads retain the last ready snapshot", 
   const open = () => board.onSelect({ workspaceLayout: { open() {}, explorer: { show() {} } } });
   assert.throws(open, /settingsLoading/);
   assert.equal(restore(), null);
-  assert.ok(Object.values(preferences.useCompanionPreferences()).every(value => value === false));
+  const coldPrefs = preferences.useCompanionPreferences();
+  assert.equal(coldPrefs.enableCompanion, false);
+  assert.equal(coldPrefs.enableSelectionBar, false);
+  assert.equal(coldPrefs.enableMatterBoard, false);
+  assert.equal(coldPrefs.chatTypographyEnabled, false);
+  assert.equal(coldPrefs.chatTypographyDensity, "efficient");
+  assert.equal(preferences.useVisualRepliesEnabled(), false);
   const values = { ...preferences.defaultPreferences, enableCompanion: false, enableMatterBoard: false };
   state = { status: "ready", values };
   assert.deepEqual(preferences.useCompanionPreferences(), values);
@@ -607,15 +633,29 @@ test("cold settings keep commands off, reloads retain the last ready snapshot", 
   assert.doesNotThrow(open);
   state = { status: "loading" };
   assert.equal(restore().type, "panel");
+  orchState = {
+    status: "ready",
+    values: { ...matterSettingsMod.DEFAULT_MATTER_ORCHESTRATION_SETTINGS, enableVisualReplies: true },
+  };
+  assert.equal(preferences.useVisualRepliesEnabled(), true);
+  orchState = { status: "error" };
+  assert.equal(preferences.useVisualRepliesEnabled(), false);
+  assert.equal(preferences.visualRepliesMessageKey(), "settingsUnavailable");
 });
 
 test("settings merge rapid edits, preserve newer host changes and allow retry with the board off", () => {
-  const slots = [], saves = [], errors = [];
-  let cursor = 0, effect, retries = 0;
+  const slots = [], saves = [], orchSaves = [], errors = [];
+  let cursor = 0, effects = [], retries = 0;
   const settings = {
     status: "ready", revision: "r1",
     save: (values, revision) => new Promise(resolve => saves.push({ values, revision, resolve })),
     reload: () => retries++,
+  };
+  const orchSettings = {
+    status: "ready", revision: "o1",
+    values: { ...matterSettingsMod.DEFAULT_MATTER_ORCHESTRATION_SETTINGS },
+    save: (values, revision) => new Promise(resolve => orchSaves.push({ values, revision, resolve })),
+    reload: () => {},
   };
   function useState(value) {
     const i = cursor++;
@@ -626,19 +666,25 @@ test("settings merge rapid edits, preserve newer host changes and allow retry wi
   const jsx = (type, props) => controls.set(props.label ?? type, props);
   const ui = loadClient("client/settings.tsx", {
     "@getpaseo/plugin": sdk, zod: { z },
-    react: { useState, useRef: current => useState({ current })[0], useEffect: fn => { effect = fn; } },
+    react: { useState, useRef: current => useState({ current })[0], useEffect: fn => { effects.push(fn); } },
     "react/jsx-runtime": { jsx, jsxs: jsx },
     "react-native": { StyleSheet: { create: x => x } },
-    "@getpaseo/plugin/client": { useSettings: () => ({ ...settings }), useTranslation: () => ({ t: key => key }) },
+    "../shared/matter-settings": matterSettingsMod,
+    "../shared/preferences-settings": preferencesSettingsMod,
+    "@getpaseo/plugin/client": {
+      useSettings: def => (def?.id === "matter-orchestration" ? { ...orchSettings } : { ...settings }),
+      useTranslation: () => ({ t: key => key }),
+    },
     "@getpaseo/plugin/client/ui": { useToast: () => ({ error: message => errors.push(message) }) },
     "./matter/settings-section": { MatterOrchestrationSettingsSection: "host" },
   });
   settings.values = ui.defaultPreferences;
   function render() {
     cursor = 0;
+    effects = [];
     controls.clear();
     ui.CompanionSettingsScreen({ theme: { colors: {} }, layout: {} });
-    effect();
+    for (const runEffect of effects) runEffect();
   }
   render();
   controls.get("boardSetting").onValueChange(false);
@@ -647,6 +693,10 @@ test("settings merge rapid edits, preserve newer host changes and allow retry wi
   controls.get("visualSetting").onValueChange(false);
   controls.get("sideSetting").onValueChange(false);
   render();
+  assert.equal(orchSaves.length, 1);
+  assert.equal(orchSaves[0].revision, "o1");
+  assert.equal(orchSaves[0].values.enableVisualReplies, false);
+  orchSaves[0].resolve(true);
   saves[0].resolve(true);
   return nextTick().then(() => {
     render();
@@ -657,9 +707,10 @@ test("settings merge rapid edits, preserve newer host changes and allow retry wi
     render();
     render();
     assert.deepEqual(saves.map(save => save.revision), ["r1", "r2"]);
-    for (const key of ["enableCompanion", "enableVisualReplies", "enableSelectionBar", "enableMatterBoard"]) {
+    for (const key of ["enableCompanion", "enableSelectionBar", "enableMatterBoard"]) {
       assert.equal(saves[1].values[key], false, key);
     }
+    assert.equal("enableVisualReplies" in saves[1].values, false);
     settings.status = "loading";
     render();
     assert.equal(controls.get("boardSetting").value, false);
@@ -680,7 +731,8 @@ test("settings merge rapid edits, preserve newer host changes and allow retry wi
 });
 
 test("all side-chat entry points, board and visual commands honor guards, image messages stay native", async () => {
-  const preferences = { enableCompanion: true, enableMatterBoard: false, enableVisualReplies: false };
+  const preferences = { enableCompanion: true, enableMatterBoard: false };
+  let visualRepliesEnabled = false;
   const contributions = new Map();
   const client = new Proxy({ i18n: { t: (_, key) => key } }, {
     get: (obj, key) => obj[key] ?? (entry => contributions.set(entry?.id ?? entry?.name, entry)),
@@ -688,18 +740,26 @@ test("all side-chat entry points, board and visual commands honor guards, image 
   const plugin = loadClient("index.client.tsx", {
     zod: { z }, "./client/companion/quote-format": { parseQuotedUserMessage },
     "./client/companion/pill": { canLaunchSideChat, createSideChatComposerPill() {}, createSideChatBringBackPill() {} },
-    "./client/settings": { getLatestCompanionPreferences: () => preferences, preferenceMessageKey: key => key },
+    "./client/settings": {
+      getLatestCompanionPreferences: () => preferences,
+      getLatestVisualRepliesEnabled: () => visualRepliesEnabled,
+      useVisualRepliesEnabled: () => visualRepliesEnabled,
+      preferenceMessageKey: key => key,
+      visualRepliesMessageKey: () => "visualDisabled",
+    },
     "./client/icons": { companionIcons: {} }, "./client/messages": { prismMessages },
   });
   plugin.default(client);
+  assert.equal(contributions.has("btw"), false);
+  assert.equal(contributions.has("visual-demo"), true);
   const context = { agent: child, args: "question" };
-  for (const name of ["side", "btw", "cmd-open-aside", "companion.open-aside"]) {
+  for (const name of ["side", "cmd-open-aside", "companion.open-aside"]) {
     const { onSelect, onSubmit, run } = contributions.get(name);
     await assert.rejects((onSelect ?? onSubmit ?? run)(context), /sideUnsupported/);
   }
   assert.throws(() => contributions.get("open-matter-board").onSelect({}), /boardDisabled/);
   await assert.rejects(contributions.get("visual").onSubmit(context), /visualDisabled/);
-  preferences.enableVisualReplies = true;
+  visualRepliesEnabled = true;
   await assert.rejects(contributions.get("visual-demo").onSubmit({ args: "x".repeat(161) }), /demoTitleTooLong/);
   const { transform } = contributions.get("quoted-user-message");
   const item = { text: "> quoted\n\nmy question" };

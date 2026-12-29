@@ -524,8 +524,9 @@ export function useGlobalWorkspaceSignal(
 
 const INBOX_KIND_RANK: Readonly<Record<GlobalInboxItem["kind"], number>> = {
   approval: 0,
-  decision: 1,
-  error: 2,
+  error: 1,
+  decision: 2,
+  review: 3,
 };
 
 export function compareGlobalInboxEntries(a: GlobalInboxEntry, b: GlobalInboxEntry): number {
