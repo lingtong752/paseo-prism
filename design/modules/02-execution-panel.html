@@ -1,0 +1,2805 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-device="desktop" data-effect="comet" data-annotate="false">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Prism 模块 2：主会话执行面板（1:1 线上源码基线）</title>
+<style>
+:root {
+  /* Host theme baseline (Light) */
+  --bg: var(--paseo-bg, #f6f7f9);
+  --s0: var(--paseo-surface, #ffffff);
+  --surface1: var(--paseo-surface-2, #f8f9fb);
+  --s2: #eef0f4;
+  --fg: var(--paseo-text, #18181b);
+  --border: var(--paseo-border, rgba(24, 24, 27, 0.10));
+  --accent: var(--paseo-accent, #2563eb);
+
+  /* Exact panelColors(light) from client/matter/execution-panel-elements.tsx:14-35 */
+  --c-running: #3730a3;
+  --c-done: #065f46;
+  --c-permission: #854009;
+  --c-permission-ink: #ffffff;
+  --c-error: #991b1b;
+  --c-stopped: #535c6c;
+  --c-pending: #666e7d;
+  --m-running: #4338ca;
+  --m-done: #08785b;
+  --m-permission: #a54a08;
+  --m-error: #bd2525;
+  --m-stopped: #666e7d;
+  --c-line: #787f8e;
+  --c-text: var(--fg);
+  --c-muted: #535c6c;
+  --c-eye: #ffffff;
+
+  /* Exact hex-alpha derived backgrounds (+ "1a", + "0f" and + "10") */
+  --b-running: #4338ca1a;
+  --b-done: #08785b1a;
+  --b-permission: #a54a081a;
+  --b-error: #bd25251a;
+  --b-stopped: #666e7d1a;
+  --row-running: #4338ca0f;
+  --row-permission: #a54a0810;
+
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", Roboto, sans-serif;
+}
+
+[data-theme="dark"] {
+  --bg: #0f1014;
+  --s0: #14151a;
+  --surface1: #1a1c23;
+  --s2: #232631;
+  --fg: #f4f5f7;
+  --border: rgba(255, 255, 255, 0.10);
+  --accent: #3b82f6;
+
+  /* Exact panelColors(dark) from client/matter/execution-panel-elements.tsx:14-35 */
+  --c-running: #c7d2fe;
+  --c-done: #6ee7b7;
+  --c-permission: #fcd34d;
+  --c-permission-ink: #291b04;
+  --c-error: #fca5a5;
+  --c-stopped: #c3c8d5;
+  --c-pending: #a1a7b3;
+  --m-running: #a5b4fc;
+  --m-done: #34d399;
+  --m-permission: #fbbf24;
+  --m-error: #f87171;
+  --m-stopped: #a1a7b3;
+  --c-line: #878d9b;
+  --c-text: var(--fg);
+  --c-muted: #c3c8d5;
+  --c-eye: #ffffff;
+
+  --b-running: #a5b4fc1a;
+  --b-done: #34d3991a;
+  --b-permission: #fbbf241a;
+  --b-error: #f871711a;
+  --b-stopped: #a1a7b31a;
+  --row-running: #a5b4fc0f;
+  --row-permission: #fbbf2410;
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--sans);
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+
+.page {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Workbench chrome (strictly outside the 1:1 panels) */
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--s0);
+  border: 1px solid var(--border);
+}
+.brand {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.embed-meta {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.embed-meta-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.embed-clock-pill {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--c-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.brand h1 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.pill-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--b-running);
+  color: var(--c-running);
+}
+.pill-tag.neutral {
+  background: var(--b-stopped);
+  color: var(--c-muted);
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ctrl-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface1);
+  border: 1px solid var(--border);
+}
+.ctrl-btn {
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--c-muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ctrl-btn:hover { color: var(--fg); }
+.ctrl-btn.active {
+  background: var(--s0);
+  color: var(--fg);
+  border-color: var(--border);
+  font-weight: 600;
+}
+.ctrl-action {
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface1);
+  color: var(--fg);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ctrl-action:hover { border-color: var(--m-running); color: var(--c-running); }
+.ctrl-action.active {
+  background: var(--b-running);
+  border-color: var(--m-running);
+  color: var(--c-running);
+  font-weight: 600;
+}
+
+.nav-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.nav-tab {
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--s0);
+  color: var(--c-muted);
+  cursor: pointer;
+}
+.nav-tab.active {
+  background: var(--fg);
+  color: var(--s0);
+  border-color: var(--fg);
+  font-weight: 600;
+}
+
+.scenarios {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+
+.scene-card {
+  background: var(--s0);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.scene-card.hidden { display: none; }
+.scene-hd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface1);
+}
+.scene-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.scene-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.scene-sub {
+  font-size: 11px;
+  color: var(--c-muted);
+}
+.scene-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.mini-btn {
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--s0);
+  color: var(--c-muted);
+  cursor: pointer;
+}
+.mini-btn:hover { color: var(--fg); }
+.mini-btn.active {
+  background: var(--b-running);
+  color: var(--c-running);
+  border-color: var(--m-running);
+  font-weight: 600;
+}
+
+.scene-stage {
+  padding: 12px 16px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Simulated chat footer viewport frame */
+.viewport-shell {
+  width: 100%;
+  max-width: 720px;
+  transition: max-width 180ms ease;
+}
+body[data-viewport="mobile"] .viewport-shell {
+  max-width: 375px;
+  padding: 0 8px;
+  border-left: 1px dashed var(--border);
+  border-right: 1px dashed var(--border);
+}
+body[data-viewport="narrow"] .viewport-shell {
+  max-width: 440px;
+  padding: 0 6px;
+  border-left: 1px dashed var(--border);
+  border-right: 1px dashed var(--border);
+}
+
+/* Mock composer cue below footer to give spatial context */
+.composer-hint {
+  height: 30px;
+  border-radius: 9px;
+  border: 1px dashed var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  font-size: 10.5px;
+  color: var(--c-muted);
+  opacity: 0.72;
+  user-select: none;
+}
+
+.spec-strip {
+  display: none;
+  width: 100%;
+  max-width: 720px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--b-running);
+  color: var(--c-running);
+  border: 1px dashed var(--m-running);
+  overflow-wrap: break-word;
+}
+body[data-spec="on"] .spec-strip { display: block; }
+
+/* ==========================================================================
+   1:1 EXACT EXECUTION PANEL STYLES
+   Source: client/matter/subagent-tree.tsx & execution-panel-elements.tsx
+   ========================================================================== */
+
+.ep-outer {
+  width: 100%;
+  padding-top: 10px;
+  padding-bottom: 6px;
+}
+.ep-outer.compact {
+  padding-top: 6px;
+  padding-bottom: 4px;
+}
+
+.ep-panel {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 4px 10px;
+  background: var(--surface1);
+  overflow: hidden;
+}
+.ep-panel.compact {
+  padding: 2px 10px;
+}
+
+.ep-total {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ep-header {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 9px;
+  min-height: 30px;
+}
+.ep-header.compact {
+  gap: 5px;
+}
+
+.ep-header-body {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  gap: 6px;
+  align-items: center;
+  min-height: 32px;
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  overflow: hidden;
+}
+.ep-header-body.compact {
+  min-height: 44px;
+}
+
+.ep-badge {
+  min-width: 72px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 5px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+.ep-badge-text {
+  font-size: 10.5px;
+  line-height: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ep-purpose {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--c-text);
+  flex-shrink: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ep-suffix {
+  font-size: 10.5px;
+  font-weight: 400;
+  flex-shrink: 0;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ep-action {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 44px;
+  min-width: 44px;
+  flex-shrink: 0;
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+  transition: opacity 80ms linear;
+}
+.ep-action.dense {
+  min-height: 32px;
+}
+.ep-action:active,
+.ep-action:disabled {
+  opacity: 0.55;
+}
+.ep-action:disabled {
+  cursor: default;
+}
+.ep-action-text {
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  line-height: 1.25;
+}
+.ep-action-text.filled {
+  display: inline-block;
+  border-radius: 5px;
+  overflow: hidden;
+  padding: 4px 8px;
+  font-weight: 600;
+}
+
+/* Unified Card Header Right-Zone ([Info] [Action] | [Collapse]) */
+.hdr-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.hdr-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--border);
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+.hdr-action-btn {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--c-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+.hdr-action-btn:hover:not(:disabled) { background: rgba(15, 23, 42, 0.06); color: var(--c-text); }
+[data-theme="dark"] .hdr-action-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.08); color: var(--c-text); }
+.hdr-action-btn:active:not(:disabled),
+.hdr-action-btn:disabled { opacity: 0.55; }
+.hdr-action-btn:disabled { cursor: default; }
+.hdr-action-btn.danger { color: var(--c-error); }
+.hdr-action-btn.danger:hover:not(:disabled) { background: rgba(189, 37, 37, 0.09); color: var(--c-error); }
+[data-theme="dark"] .hdr-action-btn.danger:hover:not(:disabled) { background: rgba(248, 113, 113, 0.16); color: var(--c-error); }
+.hdr-action-btn.confirm { color: var(--c-error); background: rgba(189, 37, 37, 0.12); font-weight: 600; }
+[data-theme="dark"] .hdr-action-btn.confirm { background: rgba(248, 113, 113, 0.20); }
+.ep-header.compact .hdr-action-btn { height: 34px; padding: 0 9px; }
+.hdr-collapse-btn {
+  height: 24px;
+  padding: 0 5px 0 6px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--c-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+.hdr-collapse-btn:hover { background: rgba(15, 23, 42, 0.06); color: var(--c-text); }
+[data-theme="dark"] .hdr-collapse-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--c-text); }
+.hdr-collapse-btn:active { opacity: 0.65; }
+.ep-header.compact .hdr-collapse-btn { height: 34px; padding: 0 7px; }
+
+.ep-divider {
+  height: 1px;
+  margin: 5px 0;
+  background: var(--border);
+}
+
+/* TaskList & TaskLine */
+.ep-task-scroll {
+  max-height: 192px; /* 8 * 24 */
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.ep-task-scroll::-webkit-scrollbar { display: none; }
+
+.ep-task {
+  height: 24px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5.5px;
+}
+.ep-task.in_progress {
+  background: var(--row-running);
+  border-radius: 5px;
+  padding: 0 4px;
+  margin: 0 -4px;
+}
+
+.ep-square {
+  width: 12.5px;
+  height: 12.5px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+.ep-square.pending {
+  border: 1.4px solid var(--c-pending);
+  background: transparent;
+}
+.ep-square.in_progress {
+  background: var(--m-running);
+  animation: epTaskPulse 1700ms ease-in-out infinite;
+}
+.ep-square.completed {
+  background: var(--m-done);
+}
+
+@keyframes epTaskPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+.ep-task-text {
+  flex: 1 1 0%;
+  min-width: 0;
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Timer */
+.ep-timer {
+  font-size: 11px;
+  font-weight: 400;
+  text-align: right;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+.ep-timer.col {
+  min-width: 48px;
+}
+
+/* Segments (2px collapsed progress bar) */
+.ep-track {
+  height: 2px;
+  margin: 5px 0;
+  display: flex;
+  flex-direction: row;
+  border-radius: 1px;
+  overflow: hidden;
+}
+.ep-seg {
+  flex: 1 1 0%;
+}
+
+/* Agent List ScrollView */
+.ep-agent-scroll {
+  overflow-y: auto;
+}
+.ep-agent-scroll.hide-bar {
+  scrollbar-width: none;
+}
+.ep-agent-scroll.hide-bar::-webkit-scrollbar { display: none; }
+
+/* AgentRow & Branch Geometry */
+.ep-agent-wrap {
+  position: relative;
+}
+.ep-agent-wrap.running {
+  background: var(--row-running);
+  border-radius: 5px;
+}
+.ep-agent-wrap.permission {
+  background: var(--row-permission);
+  border-radius: 5px;
+}
+
+.ep-branch {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.ep-stem {
+  position: absolute;
+  width: 1px;
+  bottom: 0;
+}
+.ep-elbow {
+  position: absolute;
+  top: 0;
+  width: 11.5px; /* indent(19) - 7.5 */
+  border-left: 1px solid;
+  border-bottom: 1px solid;
+  border-bottom-left-radius: 3px;
+}
+
+/* Pixel Bot (14x14) */
+.ep-bot-pos {
+  position: absolute;
+  pointer-events: none;
+}
+.ep-bot {
+  width: 14px;
+  height: 14px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  position: relative;
+}
+.ep-ears {
+  position: absolute;
+  width: 14px;
+  height: 4.5px;
+  border-radius: 1.5px;
+}
+.ep-head {
+  position: relative;
+  width: 11px;
+  height: 10px;
+  border-radius: 3.7px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.ep-eyes {
+  display: flex;
+  flex-direction: row;
+  gap: 2.5px;
+  transform-origin: center center;
+}
+.ep-eyes.blink {
+  /* delay 3200ms + 90ms close + 130ms open = 3420ms (RN Animated.timing default ease-in-out) */
+  animation: epBotBlink 3420ms ease-in-out infinite;
+}
+.ep-eye {
+  width: 2px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--c-eye);
+}
+
+@keyframes epBotBlink {
+  0%, 93.57% { transform: scaleY(1); }
+  96.20% { transform: scaleY(0.18); }
+  100% { transform: scaleY(1); }
+}
+
+/* AgentRow content */
+.ep-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+.ep-title-area {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+}
+.ep-title-link {
+  min-width: 0;
+  flex-shrink: 1;
+  max-width: 100%;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.ep-name {
+  display: block;
+  max-width: 100%;
+  font-size: 11.5px;
+  line-height: 16px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ep-title-link:hover .ep-name,
+.ep-title-link:focus-visible .ep-name,
+.ep-title-link:active .ep-name {
+  color: var(--c-running) !important;
+  text-decoration: underline;
+}
+.ep-title-link:focus-visible {
+  outline: none;
+}
+.ep-progress {
+  font-size: 10.5px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--c-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* AgentMetadata */
+.ep-metadata {
+  display: flex;
+  flex-direction: row;
+  column-gap: 11px;
+  align-items: center;
+  margin-right: 5px;
+  max-width: 52%;
+  pointer-events: none;
+  flex-shrink: 1;
+  min-width: 0;
+}
+.ep-metadata.wrapped {
+  flex: 1 1 0%;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+  column-gap: 7px;
+  row-gap: 2px;
+}
+.ep-meta {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 150px;
+}
+.ep-metadata.wrapped .ep-meta {
+  max-width: 100%;
+}
+.ep-meta svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+.ep-small {
+  font-size: 10.5px;
+  line-height: 14px;
+  font-weight: 400;
+  flex-shrink: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ep-status-text {
+  flex-shrink: 0;
+}
+.ep-status-text.active {
+  font-weight: 500;
+}
+
+/* Compact / narrow secondLine */
+.ep-second-line {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  padding-bottom: 6px; /* compactAgentRowHeight(44) - compactTitleHeight(24) - metadataLineHeight(14) */
+}
+
+/* Indented detail area (permission / error) */
+.ep-detail-wrap {
+  padding-bottom: 5px;
+}
+.ep-detail {
+  font-size: 11.5px;
+  line-height: 16px;
+  font-weight: 400;
+  word-break: break-word;
+  user-select: text;
+}
+.ep-detail.clamp-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.ep-detail.clamp-3 {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Palette & Geometry Reference Card */
+.ref-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(195px, 100%), 1fr));
+  gap: 6px;
+  padding: 12px;
+}
+.swatch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface1);
+}
+.swatch-chip {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.swatch-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.swatch-key {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.swatch-val {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--c-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.obs-list {
+  padding: 10px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--c-muted);
+}
+.obs-item {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface1);
+  overflow-wrap: break-word;
+}
+.obs-item strong { color: var(--fg); }
+.obs-item code {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--s0);
+  border: 1px solid var(--border);
+  color: var(--fg);
+}
+
+/* Toast */
+.toast-host {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  z-index: 100;
+  pointer-events: none;
+}
+.toast {
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--fg);
+  color: var(--s0);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ep-square.in_progress,
+  .ep-eyes.blink {
+    animation: none !important;
+  }
+}
+[data-embedded="true"] .page {
+  padding: 10px 14px 16px;
+  gap: 10px;
+}
+[data-embedded="true"] .topbar .brand,
+[data-embedded="true"] .topbar .ctrl-group,
+[data-embedded="true"] #btnSpecToggle {
+  display: none;
+}
+[data-embedded="true"] .embed-meta {
+  display: inline-flex;
+}
+[data-embedded="true"] .topbar {
+  padding: 6px 10px;
+  border-radius: 10px;
+  gap: 8px;
+  justify-content: space-between;
+}
+[data-embedded="true"] .ctrl-action {
+  font-size: 11px;
+  padding: 4px 8px;
+}
+[data-embedded="true"] .nav-tabs {
+  gap: 5px;
+}
+[data-embedded="true"] .nav-tab {
+  font-size: 11px;
+  padding: 4px 8px;
+  border-radius: 7px;
+}
+</style>
+</head>
+<body data-theme="light" data-viewport="desktop" data-effect="comet" data-spec="off">
+<div class="page">
+  <header class="topbar">
+    <div class="brand">
+      <h1>Prism · 模块 2：主会话执行面板</h1>
+      <span class="pill-tag">1:1 线上源码基线</span>
+      <span class="pill-tag neutral">v1.3.1 · 零 emoji · Lucide 12px SVG</span>
+    </div>
+    <div class="embed-meta">
+      <span class="embed-meta-title">主会话执行面板调试</span>
+      <span class="embed-clock-pill" id="embedClockMeta">live 1s tick</span>
+    </div>
+    <div class="controls">
+      <div class="ctrl-group" role="group" aria-label="主题切换">
+        <button type="button" class="ctrl-btn active" data-set-theme="light">浅色</button>
+        <button type="button" class="ctrl-btn" data-set-theme="dark">深色</button>
+      </div>
+      <div class="ctrl-group" role="group" aria-label="视口宽度切换">
+        <button type="button" class="ctrl-btn active" data-set-viewport="desktop">桌面 Web (720px)</button>
+        <button type="button" class="ctrl-btn" data-set-viewport="narrow">窄屏 Web (440px)</button>
+        <button type="button" class="ctrl-btn" data-set-viewport="mobile">手机 compact (375px)</button>
+      </div>
+      <button type="button" class="ctrl-action active" id="btnTickToggle">计时步进：运行中</button>
+      <button type="button" class="ctrl-action" id="btnBoundaryJump">跳至 8s / 58s 边界验不抖动</button>
+      <button type="button" class="ctrl-action" id="btnSpecToggle">源码几何标注：关</button>
+    </div>
+  </header>
+
+  <nav class="nav-tabs" aria-label="场景筛选">
+    <button type="button" class="nav-tab active" data-filter="all">全部场景（5）</button>
+    <button type="button" class="nav-tab" data-filter="running">1. 运行中（L1+L2 / 滚动 / 二次停止）</button>
+    <button type="button" class="nav-tab" data-filter="permission">2. 含待审批（浅琥珀底 + 允许）</button>
+    <button type="button" class="nav-tab" data-filter="error-stopped">3. 含异常 + 已停止</button>
+    <button type="button" class="nav-tab" data-filter="done">4. 全部完成（总耗时 + 自动收起）</button>
+    <button type="button" class="nav-tab" data-filter="strip">5. 收起态待审批 strip + Segments</button>
+    <button type="button" class="nav-tab" data-filter="reference">色板与现状观察</button>
+  </nav>
+
+  <main class="scenarios" id="scenariosRoot">
+    <!-- Scenario 1 -->
+    <section class="scene-card" data-scene="running">
+      <div class="scene-hd">
+        <div class="scene-title-wrap">
+          <div class="scene-title">场景 1 · 运行中（L1 + L2 两级嵌套子代理树 + 子任务列表）</div>
+          <div class="scene-sub">覆盖：3 态方块（无勾纯绿/蓝紫呼吸 1700ms 0.45-1.0/1.4px 空心框）、in_progress 与 running 浅蓝柔底（marks.running + "0f"）、超过 8 条 maxHeight:192 滚动、hasContinuingL1Trunk + childTone、3200ms 眨眼、仅标题可点、二次确认停止、Timer 48px 定宽防抖</div>
+        </div>
+        <div class="scene-tools">
+          <button type="button" class="mini-btn active" id="btnTasks3">子任务 3 条</button>
+          <button type="button" class="mini-btn" id="btnTasks10">子任务 10 条（超 8 滚动）</button>
+          <button type="button" class="mini-btn" id="btnResetS1">重置场景 1</button>
+        </div>
+      </div>
+      <div class="scene-stage">
+        <div class="viewport-shell">
+          <div id="mount-running"></div>
+          <div class="composer-hint"><span>主会话输入框（Composer）上方页脚槽位 · id: matter-subagent-tree</span><span id="s1ClockMeta">live 1s tick</span></div>
+        </div>
+        <div class="spec-strip">axis=6.25 | indent=19 | botLeft(1)=18.25 (padL=37.25) | botLeft(2)=37.25 (padL=56.25) | L1 stem x=5.75 | L2 stem x=24.75 | elbow w=11.5 rBL=3 | Timer minWidth=48 | in_progress/running 行底 marks.running+"0f" (r=5) | subagent-tree.tsx status={tone!=="done"}</div>
+      </div>
+    </section>
+
+    <!-- Scenario 2 -->
+    <section class="scene-card" data-scene="permission">
+      <div class="scene-hd">
+        <div class="scene-title-wrap">
+          <div class="scene-title">场景 2 · 含待审批（展开态：浅琥珀行底 + 实心「允许」+ 缩进详情）</div>
+          <div class="scene-sub">覆盖：SectionHeader 琥珀徽章 + suffix「· 待审批 N」、remainingTones 向上染琥珀竖干、marks.permission+"10" 行底、可内联审批（完整详情）vs 只读回退（3 行截断 + 引导文案）</div>
+        </div>
+        <div class="scene-tools">
+          <button type="button" class="mini-btn" id="btnResetS2">重置审批态</button>
+        </div>
+      </div>
+      <div class="scene-stage">
+        <div class="viewport-shell">
+          <div id="mount-permission"></div>
+        </div>
+        <div class="spec-strip">permission row: bg=marks.permission+"10" (#a54a0810 / #fbbf2410), radius=5 | Action fill=marks.permission, color=permissionInk (#fff / #291b04), padding 4px 8px, radius=5 | remainingTones: permission(3) &gt; error(2) &gt; running(1) &gt; done/stopped(0)</div>
+      </div>
+    </section>
+
+    <!-- Scenario 3 -->
+    <section class="scene-card" data-scene="error-stopped">
+      <div class="scene-hd">
+        <div class="scene-title-wrap">
+          <div class="scene-title">场景 3 · 含异常 + 已停止（红字缩进详情 + 唯一显式状态文字「已停止」）</div>
+          <div class="scene-sub">覆盖：error 行无行底色仅缩进 2 行红字、stopped 行显示「已停止」与 muted 标题、done 行中性灰线 colors.line；可切换观察「纯已停止」时区块头显示 suffix「已停止」</div>
+        </div>
+        <div class="scene-tools">
+          <button type="button" class="mini-btn active" id="btnS3Mixed">混合态（含异常）</button>
+          <button type="button" class="mini-btn" id="btnS3StoppedOnly">纯已停止态（区头 suffix）</button>
+        </div>
+      </div>
+      <div class="scene-stage">
+        <div class="viewport-shell">
+          <div id="mount-error-stopped"></div>
+        </div>
+        <div class="spec-strip">subagent-tree.tsx → status={tone !== "done"}：运行中/待审批/出错/已停止行均在 Timer 左侧展示语义状态词，done 行保持安静；error 行 detail numberOfLines=2 color=colors.error；done 分支线使用 colors.line (#787f8e / #878d9b)</div>
+      </div>
+    </section>
+
+    <!-- Scenario 4 -->
+    <section class="scene-card" data-scene="done">
+      <div class="scene-hd">
+        <div class="scene-title-wrap">
+          <div class="scene-title">场景 4 · 全部完成（首区标题行内联「总耗时」+ 自动收起 2px Segments + 手动展开）</div>
+          <div class="scene-sub">优化布局：取消顶部独立总耗时行避免空间浪费，双区时将联合「总耗时」内联至首区标题行右侧、次区保留区头「耗时」；单区时直接显示区头「总耗时」；全完成后自动收起且子代理标题变为「已完成」</div>
+        </div>
+        <div class="scene-tools">
+          <button type="button" class="mini-btn active" data-s4-mode="both">双区全完成</button>
+          <button type="button" class="mini-btn" data-s4-mode="tasks-only">仅子任务区</button>
+          <button type="button" class="mini-btn" data-s4-mode="agents-only">仅子代理区</button>
+          <button type="button" class="mini-btn" id="btnResetS4">恢复自动收起</button>
+        </div>
+      </div>
+      <div class="scene-stage">
+        <div class="viewport-shell">
+          <div id="mount-done"></div>
+        </div>
+        <div class="spec-strip">设计稿优化（原 subagent-tree.tsx:371-389 顶行独立 total）→ 取消顶行，首区标题行内联显示 whole「总耗时」（hover 查看拆分耗时），次区保留区头「耗时」；tone==="done" &amp;&amp; !expanded 时子代理区标题切换为「已完成」；收起态 2px Segments gap=2</div>
+      </div>
+    </section>
+
+    <!-- Scenario 5 -->
+    <section class="scene-card" data-scene="strip">
+      <div class="scene-hd">
+        <div class="scene-title-wrap">
+          <div class="scene-title">场景 5 · 收起态待审批 strip 行 + 2px Segments</div>
+          <div class="scene-sub">覆盖：visibleTreeRows(rows, false) 仅抽离待审批行；无 Branch 树线、静态 Bot 在 left:4、paddingLeft:23、隐藏 metadata、实心「允许」保留在第一行右侧，底部附全局 2px 彩条</div>
+        </div>
+        <div class="scene-tools">
+          <button type="button" class="mini-btn" id="btnResetS5">恢复收起态</button>
+        </div>
+      </div>
+      <div class="scene-stage">
+        <div class="viewport-shell">
+          <div id="mount-strip"></div>
+        </div>
+        <div class="spec-strip">strip=true: Bot left=4 running=false | paddingLeft=23 | metadata=null | (!small || strip) 恒真 → 手机窄屏「允许」仍在第一行右侧 | ScrollView maxHeight desktop=180 / compact=156 | 底部全量 Segments</div>
+      </div>
+    </section>
+
+    <!-- Reference: 16 panelColors & Baseline Observations -->
+    <section class="scene-card" data-scene="reference">
+      <div class="scene-hd">
+        <div class="scene-title-wrap">
+          <div class="scene-title">源码色板核对（panelColors 全部色槽 + 行底色）与 P1-2 运行态升级记录</div>
+          <div class="scene-sub">色值随顶部浅色 / 深色切换实时映射 client/matter/execution-panel-elements.tsx</div>
+        </div>
+      </div>
+      <div class="ref-grid" id="paletteGrid"></div>
+      <div class="obs-list">
+        <div class="obs-item">
+          <strong>P1-2 升级 1（运行态存在感增强与共享时钟）</strong>：<code>in_progress</code> 子任务行与 <code>running</code> 子代理行已统一叠加柔和浅蓝底 <code>runningRowBg = marks.running + "0f"</code>（<code>borderRadius: 5</code>，保持 24px / 32px / 44px 紧凑行高与 <code>axis=6.25</code> 树轴对齐），并将呼吸动效调整为 <code>EXECUTION_MOTION_TOKENS</code>（方块 <code>1.0 → 0.45 → 1.0</code> / <code>1700ms</code>，Bot 眨眼 <code>3200ms + 90ms + 130ms</code>，遵守 <code>prefers-reduced-motion</code>）。同时 <code>subagent-tree.tsx</code> 已移除自建 1s <code>setInterval</code>，接入 <code>useSharedSecondClock</code>。
+        </div>
+        <div class="obs-item">
+          <strong>P1-2 升级 2（状态口径统一）</strong>：<code>client/matter/subagent-tree.tsx</code> 调用 <code>&lt;AgentRow&gt;</code> 时显式传入 <code>status={tone !== "done"}</code>，使运行中 / 待审批 / 出错 / 已停止四类活跃与异常状态在主会话执行面板与侧边看板间保持清晰一致的语义标签，同时让已完成（<code>done</code>）行继续保持克制静默，且不改变区块头 <code>suffix</code> 仅保留审批/已停止的紧凑规则。
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="toast-host" id="toastHost" aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  const AXIS = 12.5 / 2; // 6.25
+  const INDENT = 19;
+  const COMPACT_TITLE_HEIGHT = 24;
+  const COMPACT_ROW_HEIGHT = 44;
+  const WEB_ROW_HEIGHT = 32;
+
+  const botLeft = (depth) => AXIS + depth * INDENT - 7; // depth=1 -> 18.25, depth=2 -> 37.25
+
+  const PALETTE_DEFS = [
+    { key: "running", light: "#3730a3", dark: "#c7d2fe", css: "--c-running" },
+    { key: "done", light: "#065f46", dark: "#6ee7b7", css: "--c-done" },
+    { key: "permission", light: "#854009", dark: "#fcd34d", css: "--c-permission" },
+    { key: "permissionInk", light: "#ffffff", dark: "#291b04", css: "--c-permission-ink" },
+    { key: "error", light: "#991b1b", dark: "#fca5a5", css: "--c-error" },
+    { key: "stopped", light: "#535c6c", dark: "#c3c8d5", css: "--c-stopped" },
+    { key: "pending", light: "#666e7d", dark: "#a1a7b3", css: "--c-pending" },
+    { key: "marks.running", light: "#4338ca", dark: "#a5b4fc", css: "--m-running" },
+    { key: "marks.done", light: "#08785b", dark: "#34d399", css: "--m-done" },
+    { key: "marks.permission", light: "#a54a08", dark: "#fbbf24", css: "--m-permission" },
+    { key: "marks.error", light: "#bd2525", dark: "#f87171", css: "--m-error" },
+    { key: "marks.stopped", light: "#666e7d", dark: "#a1a7b3", css: "--m-stopped" },
+    { key: "line", light: "#787f8e", dark: "#878d9b", css: "--c-line" },
+    { key: "text", light: "theme.colors.foreground (#18181b)", dark: "theme.colors.foreground (#f4f5f7)", css: "--c-text" },
+    { key: "muted", light: "#535c6c", dark: "#c3c8d5", css: "--c-muted" },
+    { key: "runningRowBg", light: "#4338ca0f", dark: "#a5b4fc0f", css: "--row-running" },
+    { key: "permissionRowBg", light: "#a54a0810", dark: "#fbbf2410", css: "--row-permission" },
+    { key: "Bot.eye", light: "#fff", dark: "#fff", css: "--c-eye" },
+  ];
+
+  const LUCIDE_BOX =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"></path>' +
+    '<path d="m3.3 7 8.7 5 8.7-5"></path>' +
+    '<path d="M12 22V12"></path>' +
+    "</svg>";
+
+  const LUCIDE_SHIELD =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path>' +
+    "</svg>";
+
+  const TONE_LABEL = {
+    running: "运行中",
+    permission: "待审批",
+    error: "出错",
+    stopped: "已停止",
+    done: "已完成",
+  };
+
+  const appState = {
+    theme: "light",
+    viewport: "desktop", // desktop | narrow | mobile
+    effect: "comet", // comet | subtle | breathe
+    filter: "all",
+    specOverlay: false,
+    ticking: true,
+    tickOffsetSec: 0,
+  };
+
+  function escapeHtml(text) {
+    return String(text ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function formatCompactElapsed(ms) {
+    if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
+    const seconds = Math.floor(ms / 1000);
+    if (seconds < 60) return seconds + "s";
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return minutes + "m" + (seconds % 60) + "s";
+    return Math.floor(minutes / 60) + "h" + (minutes % 60) + "m";
+  }
+
+  function shortenModelLabel(provider, model) {
+    const raw = String(model || provider || "").trim();
+    if (!raw) return "";
+    const parts = raw.split("/");
+    return parts[parts.length - 1] || raw;
+  }
+
+  function toneColorVar(tone) {
+    return "var(--c-" + tone + ")";
+  }
+
+  function markColorVar(tone) {
+    return tone === "pending" ? "var(--c-pending)" : "var(--m-" + tone + ")";
+  }
+
+  function badgeBgVar(tone) {
+    return "var(--b-" + tone + ")";
+  }
+
+  function lineColorVar(tone) {
+    return tone === "done" ? "var(--c-line)" : "var(--m-" + tone + ")";
+  }
+
+  // Exact remainingTones from client/matter/execution-panel-model.ts:571-581
+  function remainingTones(siblings) {
+    const rank = { done: 0, stopped: 0, running: 1, error: 2, permission: 3 };
+    const tones = [];
+    let strongest = "done";
+    for (let i = siblings.length - 1; i >= 0; i--) {
+      const tone = siblings[i].tone;
+      if (rank[tone] > rank[strongest]) strongest = tone;
+      tones[i] = strongest;
+    }
+    return tones;
+  }
+
+  // Build TreeRow[] with exact L1 + L2 fields from execution-panel-model.ts:642-655
+  function buildTreeRows(treeSpec) {
+    const trunks = remainingTones(treeSpec);
+    const rows = [];
+    treeSpec.forEach((parent, i) => {
+      const next = treeSpec[i + 1];
+      const nested = parent.children || [];
+      const trunkTone = trunks[i + 1] || "done";
+      const branches = remainingTones(nested);
+      rows.push({
+        ...parent,
+        depth: 1,
+        isLastSibling: !next,
+        hasContinuingL1Trunk: Boolean(next),
+        branchTone: parent.tone,
+        trunkTone,
+        childTone: branches[0],
+      });
+      nested.forEach((child, j) => {
+        rows.push({
+          ...child,
+          depth: 2,
+          isLastSibling: j === nested.length - 1,
+          hasContinuingL1Trunk: Boolean(next),
+          branchTone: child.tone,
+          trunkTone,
+          childTone: branches[j + 1],
+        });
+      });
+    });
+    return rows;
+  }
+
+  // Exact visibleTreeRows from execution-panel-model.ts:659-664
+  function visibleTreeRows(rows, expanded) {
+    if (expanded) return rows;
+    const approvals = rows.filter((r) => r.tone === "permission");
+    return approvals.map((row, i) => ({
+      ...row,
+      depth: 1,
+      isLastSibling: i === approvals.length - 1,
+      hasContinuingL1Trunk: i < approvals.length - 1,
+      trunkTone: "permission",
+      childTone: undefined,
+    }));
+  }
+
+  function showToast(msg) {
+    const host = document.getElementById("toastHost");
+    if (!host) return;
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = msg;
+    host.appendChild(el);
+    setTimeout(() => {
+      el.remove();
+    }, 2600);
+  }
+
+  // =========================================================================
+  // SCENARIO DATA FACTORIES
+  // =========================================================================
+
+  function makeTasks3() {
+    return [
+      { key: "t1", text: "读取 execution-panel-elements.tsx 与 subagent-tree.tsx", status: "completed", fixedSec: 14 },
+      { key: "t2", text: "正在核对 L1/L2 树枝几何与 16 组 panelColors 颜色值", status: "in_progress", baseSec: 56 },
+      { key: "t3", text: "输出 02-execution-panel.spec.md 与 02-execution-panel.html", status: "pending", fixedSec: null },
+    ];
+  }
+
+  function makeTasks10() {
+    return [
+      { key: "t1", text: "核对 index.client.tsx chatFooterItem 挂载点与开关守卫", status: "completed", fixedSec: 8 },
+      { key: "t2", text: "提取 panelColors 浅/深色全部 16 组色值与 Hex Alpha 派生色", status: "completed", fixedSec: 12 },
+      { key: "t3", text: "核对 SectionHeader 徽章、suffix 与二次确认停止状态机", status: "completed", fixedSec: 19 },
+      { key: "t4", text: "校验 TaskList 三态方块尺寸、1.4px 边框与 1700ms 呼吸周期", status: "completed", fixedSec: 15 },
+      { key: "t5", text: "验证 ElapsedTotal 顶部联合总耗时与单区/双区文案分流", status: "completed", fixedSec: 11 },
+      { key: "t6", text: "正在核对 L1 延续竖干 hasContinuingL1Trunk 与 L2 childTone 几何", status: "in_progress", baseSec: 56 },
+      { key: "t7", text: "还原 Bot 14×14 像素结构与 3200ms 间隔眨眼动画", status: "pending", fixedSec: null },
+      { key: "t8", text: "还原桌面单行与窄屏 <470px 双行堆叠 secondLine 布局", status: "pending", fixedSec: null },
+      { key: "t9", text: "还原收起态待审批 strip 行与底部 2px Segments 进度条", status: "pending", fixedSec: null },
+      { key: "t10", text: "运行 node 脚本校验内联 JavaScript 语法并复查 1:1 像素还原度", status: "pending", fixedSec: null },
+    ];
+  }
+
+  function createScenario1State() {
+    return {
+      taskVariant: "3", // "3" | "10"
+      tasksOpen: true,
+      agentsOpen: true,
+      stopPhase: "idle", // "idle" | "confirm" | "stopping"
+      stopTimer: null,
+      taskTitle: "主会话执行面板 1:1 现状还原",
+      batchTitle: "棱镜模块 2：几何核对、色板提取等 6 项",
+      tasks: makeTasks3(),
+      tree: [
+        {
+          id: "s1-l1-1",
+          title: "模块 2 规范文档与分支几何核对",
+          tone: "running",
+          progress: "2/4",
+          provider: "anthropic",
+          model: "anthropic/claude-sonnet-4-5",
+          modeId: "auto",
+          baseSec: 56,
+          children: [
+            {
+              id: "s1-l2-1a",
+              title: "提取 panelColors 与样式常量表",
+              tone: "done",
+              provider: "openai",
+              model: "openai/gpt-5.3-codex",
+              modeId: "auto",
+              fixedSec: 18,
+            },
+            {
+              id: "s1-l2-1b",
+              title: "校验 L2 childTone 竖干与圆角折线",
+              tone: "running",
+              progress: "1/3",
+              provider: "openai",
+              model: "openai/gpt-5.3-codex",
+              modeId: "auto",
+              baseSec: 6,
+            },
+          ],
+        },
+        {
+          id: "s1-l1-2",
+          title: "盘点 messages.ts 双语文案映射",
+          tone: "done",
+          provider: "anthropic",
+          model: "anthropic/claude-haiku-4-5",
+          modeId: "auto",
+          fixedSec: 42,
+          children: [],
+        },
+        {
+          id: "s1-l1-3",
+          title: "构建零外链高保真 HTML 验收原型",
+          tone: "running",
+          provider: "anthropic",
+          model: "anthropic/claude-sonnet-4-5",
+          modeId: "plan",
+          baseSec: 8,
+          children: [
+            {
+              id: "s1-l2-3a",
+              title: "嵌入 Lucide Box / Shield 12px SVG",
+              tone: "done",
+              provider: "openai",
+              model: "openai/gpt-5.3-codex",
+              modeId: "auto",
+              fixedSec: 11,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  function createScenario2State() {
+    return {
+      agentsOpen: true,
+      stopPhase: "idle",
+      stopTimer: null,
+      batchTitle: "发布前构建检查与分支同步",
+      tree: [
+        {
+          id: "s2-l1-1",
+          title: "执行构建并验证回归测试",
+          tone: "running",
+          progress: "3/4",
+          provider: "anthropic",
+          model: "claude-sonnet-4-5",
+          modeId: "auto",
+          baseSec: 84,
+          children: [
+            {
+              id: "s2-l2-1a",
+              title: "推送设计基线变更到远程分支",
+              tone: "permission",
+              provider: "openai",
+              model: "gpt-5.3-codex",
+              modeId: "default",
+              baseSec: 27,
+              canAllow: true,
+              approving: false,
+              permissionDetail:
+                'Bash · Run shell command · {"command":"git push origin main"}',
+            },
+          ],
+        },
+        {
+          id: "s2-l1-2",
+          title: "跨工作区同步 Prism 插件清单（只读回退示例）",
+          tone: "permission",
+          provider: "anthropic",
+          model: "claude-opus-4-1",
+          modeId: "default",
+          baseSec: 41,
+          canAllow: false,
+          approving: false,
+          permissionDetail:
+            'Write · 更新跨工作区配置清单 paseo-plugin.json 与版本字段，包含多个文件写入与宿主注册校验，需进入原会话逐项核对参数范围',
+          children: [],
+        },
+        {
+          id: "s2-l1-3",
+          title: "静态类型检查与单测汇总",
+          tone: "done",
+          provider: "openai",
+          model: "gpt-5.3-codex",
+          modeId: "auto",
+          fixedSec: 23,
+          children: [],
+        },
+      ],
+    };
+  }
+
+  function createScenario3State() {
+    return {
+      variant: "mixed", // "mixed" | "stopped-only"
+      agentsOpen: true,
+      batchTitle: "回归测试排查与中断子代理回收",
+      treeMixed: [
+        {
+          id: "s3-l1-1",
+          title: "运行 Web 端窄屏溢出端到端验收",
+          tone: "error",
+          provider: "openai",
+          model: "gpt-5.3-codex",
+          modeId: "auto",
+          fixedSec: null,
+          errorDetail:
+            "Playwright 启动失败：未找到本地 Chromium 可执行文件，且端口 9222 已被其他进程占用。请检查宿主环境后重试。",
+          children: [
+            {
+              id: "s3-l2-1a",
+              title: "采集 375px 视口实时截图与 DOM 测量",
+              tone: "stopped",
+              provider: "anthropic",
+              model: "claude-sonnet-4-5",
+              modeId: "auto",
+              fixedSec: null,
+            },
+          ],
+        },
+        {
+          id: "s3-l1-2",
+          title: "核对 timeline 退订与重试退避单测",
+          tone: "done",
+          provider: "openai",
+          model: "gpt-5.3-codex",
+          modeId: "auto",
+          fixedSec: 34,
+          children: [],
+        },
+      ],
+      treeStoppedOnly: [
+        {
+          id: "s3-s-1",
+          title: "批量重构历史快照采样逻辑",
+          tone: "stopped",
+          provider: "anthropic",
+          model: "claude-sonnet-4-5",
+          modeId: "auto",
+          fixedSec: null,
+          children: [
+            {
+              id: "s3-s-1a",
+              title: "重新索引子任务边界时间戳",
+              tone: "stopped",
+              provider: "openai",
+              model: "gpt-5.3-codex",
+              modeId: "auto",
+              fixedSec: null,
+            },
+          ],
+        },
+        {
+          id: "s3-s-2",
+          title: "核对时间线退订与重连单测",
+          tone: "done",
+          provider: "openai",
+          model: "gpt-5.3-codex",
+          modeId: "auto",
+          fixedSec: 29,
+          children: [],
+        },
+      ],
+    };
+  }
+
+  function createScenario4State() {
+    return {
+      mode: "both", // "both" | "tasks-only" | "agents-only"
+      tasksOpen: false, // auto-folded on all completed
+      agentsOpen: false, // auto-folded on all completed
+      taskTitle: "模块 2 现状设计稿验收交付",
+      batchTitle: "棱镜模块 2：规范与原型",
+      combinedSec: 134, // 2m14s
+      tasksTotalSec: 98, // 1m38s
+      agentsTotalSec: 112, // 1m52s
+      tasks: [
+        { key: "d1", text: "完整阅读执行面板与子代理树全部源码", status: "completed", fixedSec: 24 },
+        { key: "d2", text: "整理 panelColors 16 色与全部控件几何规格", status: "completed", fixedSec: 31 },
+        { key: "d3", text: "编写 02-execution-panel.spec.md 规范文档", status: "completed", fixedSec: 22 },
+        { key: "d4", text: "编写并校验 02-execution-panel.html 可交互原型", status: "completed", fixedSec: 21 },
+      ],
+      tree: [
+        {
+          id: "s4-l1-1",
+          title: "输出 02-execution-panel.spec.md",
+          tone: "done",
+          provider: "anthropic",
+          model: "claude-sonnet-4-5",
+          modeId: "auto",
+          fixedSec: 54,
+          children: [
+            {
+              id: "s4-l2-1a",
+              title: "逐行核对 L1/L2 坐标公式与行号",
+              tone: "done",
+              provider: "openai",
+              model: "gpt-5.3-codex",
+              modeId: "auto",
+              fixedSec: 27,
+            },
+          ],
+        },
+        {
+          id: "s4-l1-2",
+          title: "构建 02-execution-panel.html 零外链原型",
+          tone: "done",
+          provider: "anthropic",
+          model: "claude-sonnet-4-5",
+          modeId: "auto",
+          fixedSec: 68,
+          children: [
+            {
+              id: "s4-l2-2a",
+              title: "校验内联脚本语法与双端响应布局",
+              tone: "done",
+              provider: "openai",
+              model: "gpt-5.3-codex",
+              modeId: "auto",
+              fixedSec: 19,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  function createScenario5State() {
+    return {
+      agentsOpen: false, // collapsed by default to showcase strip + 2px Segments
+      stopPhase: "idle",
+      stopTimer: null,
+      batchTitle: "发布流水线：构建、签名等 4 项",
+      tree: [
+        {
+          id: "s5-l1-1",
+          title: "校验 package.json 与发布产物清单",
+          tone: "done",
+          provider: "openai",
+          model: "gpt-5.3-codex",
+          modeId: "auto",
+          fixedSec: 16,
+          children: [],
+        },
+        {
+          id: "s5-l1-2",
+          title: "持续监听 CI 单测与类型检查状态",
+          tone: "running",
+          progress: "2/3",
+          provider: "anthropic",
+          model: "claude-sonnet-4-5",
+          modeId: "auto",
+          baseSec: 49,
+          children: [
+            {
+              id: "s5-l2-2a",
+              title: "执行插件打包脚本并写入 dist 产物",
+              tone: "permission",
+              provider: "openai",
+              model: "gpt-5.3-codex",
+              modeId: "default",
+              baseSec: 32,
+              canAllow: true,
+              approving: false,
+              permissionDetail:
+                'Bash · 执行发版前校验脚本 · {"command":"npm run typecheck && npm test"}',
+            },
+          ],
+        },
+        {
+          id: "s5-l1-3",
+          title: "检查线上远程标签冲突",
+          tone: "error",
+          provider: "anthropic",
+          model: "claude-haiku-4-5",
+          modeId: "auto",
+          fixedSec: null,
+          errorDetail: "读取远端 git ls-remote 超时（15000ms），请检查网络代理配置。",
+          children: [],
+        },
+      ],
+    };
+  }
+
+  let s1 = createScenario1State();
+  let s2 = createScenario2State();
+  let s3 = createScenario3State();
+  let s4 = createScenario4State();
+  let s5 = createScenario5State();
+
+  // =========================================================================
+  // 1:1 COMPONENT RENDERERS (matching execution-panel-elements.tsx verbatim)
+  // =========================================================================
+
+  function isCompact() {
+    return appState.viewport === "mobile";
+  }
+
+  function isSmall() {
+    return appState.viewport === "mobile" || appState.viewport === "narrow";
+  }
+
+  function renderElapsedTotal(sec, whole, titleAttr) {
+    const text = formatCompactElapsed(sec != null ? sec * 1000 : null);
+    if (!text) return "";
+    const tip = titleAttr ? ' title="' + escapeHtml(titleAttr) + '"' : "";
+    return (
+      '<span class="ep-total"' + tip + '>' +
+      '<span class="ep-small" style="color:var(--c-muted)">' +
+      (whole ? "总耗时" : "耗时") +
+      "</span>" +
+      '<span class="ep-timer" style="color:var(--c-text)">' +
+      escapeHtml(text) +
+      "</span>" +
+      "</span>"
+    );
+  }
+
+  function renderAction(opts) {
+    const denseClass = opts.dense ? " dense" : "";
+    const disabledAttr = opts.disabled ? " disabled" : "";
+    const expandedAttr =
+      typeof opts.expanded === "boolean"
+        ? ' aria-expanded="' + String(opts.expanded) + '"'
+        : "";
+    const labelAttr = opts.ariaLabel
+      ? ' aria-label="' + escapeHtml(opts.ariaLabel) + '"'
+      : "";
+    const dataAttrs = opts.dataAttr || "";
+    const textClass = opts.fill ? "ep-action-text filled" : "ep-action-text";
+    const textStyle = opts.fill
+      ? "color:" + opts.color + ";background:" + opts.fill
+      : "color:" + opts.color;
+    return (
+      '<button type="button" class="ep-action' +
+      denseClass +
+      '"' +
+      disabledAttr +
+      expandedAttr +
+      labelAttr +
+      " " +
+      dataAttrs +
+      ">" +
+      '<span class="' +
+      textClass +
+      '" style="' +
+      textStyle +
+      '">' +
+      escapeHtml(opts.label) +
+      "</span>" +
+      "</button>"
+    );
+  }
+
+  function renderChevronSvg(up) {
+    return (
+      '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+      '<path d="' +
+      (up ? "M4 10L8 6L12 10" : "M4 6L8 10L12 6") +
+      '" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    );
+  }
+
+  function renderSectionHeader(opts) {
+    const compact = isCompact();
+    const tone = opts.tone;
+    const suffixColor = tone === "permission" ? toneColorVar(tone) : "var(--c-muted)";
+    const hasExtra = Boolean(opts.childrenHtml && opts.childrenHtml.trim());
+    return (
+      '<div class="ep-header' +
+      (compact ? " compact" : "") +
+      '">' +
+      '<button type="button" class="ep-header-body' +
+      (compact ? " compact" : "") +
+      '" ' +
+      (opts.toggleAttr || "") +
+      ' aria-expanded="' +
+      String(Boolean(opts.expanded)) +
+      '">' +
+      '<span class="ep-badge" style="background:' +
+      badgeBgVar(tone) +
+      '">' +
+      '<span class="ep-badge-text" style="color:' +
+      toneColorVar(tone) +
+      '">' +
+      escapeHtml(opts.badge) +
+      "</span>" +
+      "</span>" +
+      '<span class="ep-purpose">' +
+      escapeHtml(opts.title) +
+      "</span>" +
+      (opts.suffix
+        ? '<span class="ep-suffix" style="color:' + suffixColor + '">' + escapeHtml(opts.suffix) + "</span>"
+        : "") +
+      "</button>" +
+      '<div class="hdr-right">' +
+      (opts.childrenHtml || "") +
+      (hasExtra ? '<span class="hdr-sep" aria-hidden="true"></span>' : "") +
+      '<button type="button" class="hdr-collapse-btn" ' +
+      (opts.toggleAttr || "") +
+      ' aria-expanded="' +
+      String(Boolean(opts.expanded)) +
+      '">' +
+      "<span>" +
+      (opts.expanded ? "收起" : "展开") +
+      "</span>" +
+      renderChevronSvg(Boolean(opts.expanded)) +
+      "</button>" +
+      "</div>" +
+      "</div>"
+    );
+  }
+
+  function renderSegments(tones) {
+    const gap = tones.length > 40 ? 0 : 2;
+    return (
+      '<div class="ep-track" style="gap:' +
+      gap +
+      'px">' +
+      tones
+        .map(
+          (t) =>
+            '<div class="ep-seg" style="background:' + markColorVar(t) + '"></div>',
+        )
+        .join("") +
+      "</div>"
+    );
+  }
+
+  function taskElapsedText(task) {
+    if (task.status === "pending") return "";
+    if (task.status === "in_progress") {
+      return formatCompactElapsed((task.baseSec + appState.tickOffsetSec) * 1000);
+    }
+    return task.fixedSec != null ? formatCompactElapsed(task.fixedSec * 1000) : "";
+  }
+
+  function renderTaskList(tasks, expanded, clockPrefix) {
+    if (!expanded) {
+      const tones = tasks.map((t) =>
+        t.status === "completed" ? "done" : t.status === "in_progress" ? "running" : "pending",
+      );
+      return renderSegments(tones);
+    }
+    const linesHtml = tasks
+      .map((task) => {
+        const active = task.status === "in_progress";
+        const elapsed = taskElapsedText(task);
+        const clockAttr = active ? ' data-live-base="' + task.baseSec + '" data-clock-id="' + clockPrefix + "-" + task.key + '"' : "";
+        return (
+          '<div class="ep-task' +
+          (active ? " in_progress" : "") +
+          '">' +
+          '<div class="ep-square ' +
+          task.status +
+          '"></div>' +
+          '<span class="ep-task-text" style="font-weight:' +
+          (active ? "600" : "400") +
+          ";color:" +
+          (active ? "var(--c-text)" : "var(--c-muted)") +
+          '">' +
+          escapeHtml(task.text) +
+          "</span>" +
+          (elapsed
+            ? '<span class="ep-timer col" style="color:' +
+              (active ? "var(--c-running)" : "var(--c-muted)") +
+              '"' +
+              clockAttr +
+              ">" +
+              escapeHtml(elapsed) +
+              "</span>"
+            : "") +
+          "</div>"
+        );
+      })
+      .join("");
+
+    return tasks.length > 8
+      ? '<div class="ep-task-scroll">' + linesHtml + "</div>"
+      : "<div>" + linesHtml + "</div>";
+  }
+
+  function renderBot(tone, running) {
+    const color = markColorVar(tone);
+    return (
+      '<div class="ep-bot">' +
+      '<div class="ep-ears" style="background:' +
+      color +
+      '"></div>' +
+      '<div class="ep-head" style="background:' +
+      color +
+      '">' +
+      '<div class="ep-eyes' +
+      (running ? " blink" : "") +
+      '">' +
+      '<div class="ep-eye"></div><div class="ep-eye"></div>' +
+      "</div>" +
+      "</div>" +
+      "</div>"
+    );
+  }
+
+  function renderBranch(row, height) {
+    const center = height / 2;
+    const x = botLeft(row.depth);
+    const branchColor = lineColorVar(row.branchTone);
+    let html = '<div class="ep-branch">';
+    if (row.hasContinuingL1Trunk) {
+      const stemTop = row.depth === 1 ? center - 4 : 0;
+      html +=
+        '<div class="ep-stem" style="left:' +
+        (AXIS - 0.5) +
+        "px;top:" +
+        stemTop +
+        "px;background:" +
+        lineColorVar(row.trunkTone) +
+        '"></div>';
+    }
+    if (row.childTone) {
+      const childTop = row.depth === 1 ? center + 4 : center - 4;
+      html +=
+        '<div class="ep-stem" style="left:' +
+        (AXIS + INDENT - 0.5) +
+        "px;top:" +
+        childTop +
+        "px;background:" +
+        lineColorVar(row.childTone) +
+        '"></div>';
+    }
+    html +=
+      '<div class="ep-elbow" style="height:' +
+      center +
+      "px;left:" +
+      (x + 7 - INDENT - 0.5) +
+      "px;border-left-color:" +
+      branchColor +
+      ";border-bottom-color:" +
+      branchColor +
+      '"></div>';
+    html +=
+      '<div class="ep-bot-pos" style="left:' +
+      x +
+      "px;top:" +
+      (center - 7) +
+      'px">' +
+      renderBot(row.tone, row.tone === "running") +
+      "</div>";
+    html += "</div>";
+    return html;
+  }
+
+  function renderMetadata(model, mode, wrap) {
+    if (!model && !mode) return "";
+    return (
+      '<div class="ep-metadata' +
+      (wrap ? " wrapped" : "") +
+      '">' +
+      (model
+        ? '<span class="ep-meta" style="color:var(--m-running)" aria-label="' +
+          escapeHtml("模型 " + model) +
+          '">' +
+          LUCIDE_BOX +
+          '<span class="ep-small" style="color:var(--c-muted);font-weight:500">' +
+          escapeHtml(model) +
+          "</span></span>"
+        : "") +
+      (mode
+        ? '<span class="ep-meta" style="color:var(--c-muted)" aria-label="' +
+          escapeHtml("权限模式 " + mode) +
+          '">' +
+          LUCIDE_SHIELD +
+          '<span class="ep-small" style="color:var(--c-muted)">' +
+          escapeHtml(mode) +
+          "</span></span>"
+        : "") +
+      "</div>"
+    );
+  }
+
+  function rowElapsedText(row) {
+    if (row.tone === "running" || row.tone === "permission") {
+      if (row.baseSec == null) return "";
+      return formatCompactElapsed((row.baseSec + appState.tickOffsetSec) * 1000);
+    }
+    return row.fixedSec != null ? formatCompactElapsed(row.fixedSec * 1000) : "";
+  }
+
+  // Exact AgentRow from client/matter/execution-panel-elements.tsx
+  // subagent-tree.tsx passes status={tone !== "done"} for consistent active/error/stopped state clarity
+  function renderAgentRow(row, opts) {
+    const compact = isCompact();
+    const small = isSmall();
+    const strip = Boolean(opts.strip);
+    const tone = row.tone;
+    const muted = tone === "done" || tone === "stopped";
+    const label = TONE_LABEL[tone] || tone;
+    const indent = strip ? 23 : botLeft(row.depth) + 19;
+    const model = shortenModelLabel(row.provider, row.model);
+    const mode = row.modeId ? row.modeId.trim() : "";
+    const metadataHtml = !strip && (model || mode) ? renderMetadata(model, mode, small) : "";
+    const canAllow = tone === "permission" && Boolean(row.canAllow);
+    const actionHtml = canAllow
+      ? renderAction({
+          label: row.approving ? "…" : "允许",
+          color: "var(--c-permission-ink)",
+          fill: "var(--m-permission)",
+          disabled: Boolean(row.approving),
+          dense: !compact,
+          ariaLabel: [
+            "允许执行",
+            row.title,
+            row.permissionDetail || "等待你的权限审批",
+          ].join(" · "),
+          dataAttr:
+            'data-allow-scene="' +
+            opts.sceneKey +
+            '" data-allow-id="' +
+            escapeHtml(row.id) +
+            '"',
+        })
+      : "";
+
+    const stacked = small && !strip && Boolean(metadataHtml || actionHtml);
+    const height = stacked ? COMPACT_TITLE_HEIGHT : small ? COMPACT_ROW_HEIGHT : WEB_ROW_HEIGHT;
+    const elapsed = rowElapsedText(row);
+    const liveClock = (tone === "running" || tone === "permission") && row.baseSec != null;
+    const timerColor =
+      tone === "running" || tone === "permission" ? toneColorVar(tone) : "var(--c-muted)";
+
+    let detailHtml = "";
+    if (tone === "permission") {
+      const detailText =
+        (row.permissionDetail || "等待你的权限审批") +
+        (!canAllow ? " · 点击子代理标题，进入会话核对审批请求。" : "");
+      detailHtml =
+        '<div class="ep-detail-wrap" style="margin-left:' +
+        indent +
+        'px"><div class="ep-detail' +
+        (canAllow ? "" : " clamp-3") +
+        '" style="color:var(--c-permission)">' +
+        escapeHtml(detailText) +
+        "</div></div>";
+    } else if (tone === "error") {
+      detailHtml =
+        '<div class="ep-detail-wrap" style="margin-left:' +
+        indent +
+        'px"><div class="ep-detail clamp-2" style="color:var(--c-error)">' +
+        escapeHtml(row.errorDetail || "运行异常，点击查看详情") +
+        "</div></div>";
+    }
+
+    const leftGraphic = strip
+      ? '<div class="ep-bot-pos" style="left:4px;top:' +
+        (height / 2 - 7) +
+        'px">' +
+        renderBot(tone, false) +
+        "</div>"
+      : renderBranch(row, height);
+
+    return (
+      '<div class="ep-agent-wrap' +
+      (tone === "permission" ? " permission" : tone === "running" ? " running" : "") +
+      '">' +
+      leftGraphic +
+      '<div class="ep-row" style="min-height:' +
+      height +
+      "px;padding-left:" +
+      indent +
+      'px">' +
+      '<div class="ep-title-area">' +
+      '<button type="button" class="ep-title-link" style="' +
+      (small ? "min-height:" + height + "px" : "") +
+      '" data-open-agent="' +
+      escapeHtml(row.title) +
+      '" aria-label="进入子代理会话 ' +
+      escapeHtml(row.title) +
+      '">' +
+      '<span class="ep-name" style="font-weight:' +
+      (muted ? "400" : "600") +
+      ";color:" +
+      (muted ? "var(--c-muted)" : "var(--c-text)") +
+      '">' +
+      escapeHtml(row.title) +
+      "</span>" +
+      "</button>" +
+      (row.progress ? '<span class="ep-progress">· ' + escapeHtml(row.progress) + "</span>" : "") +
+      "</div>" +
+      (!small ? metadataHtml : "") +
+      (tone !== "done"
+        ? '<span class="ep-small ep-status-text' +
+          (tone === "running" || tone === "permission" || tone === "error" ? " active" : "") +
+          '" style="color:' +
+          toneColorVar(tone) +
+          '">' +
+          escapeHtml(label) +
+          "</span>"
+        : "") +
+      (elapsed
+        ? '<span class="ep-timer col" style="color:' +
+          timerColor +
+          '"' +
+          (liveClock
+            ? ' data-live-base="' +
+              row.baseSec +
+              '" data-clock-id="' +
+              opts.sceneKey +
+              "-" +
+              row.id +
+              '"'
+            : "") +
+          ">" +
+          escapeHtml(elapsed) +
+          "</span>"
+        : "") +
+      (!small || strip ? actionHtml : "") +
+      "</div>" +
+      (stacked
+        ? '<div class="ep-second-line" style="margin-left:' +
+          indent +
+          'px">' +
+          metadataHtml +
+          actionHtml +
+          "</div>"
+        : "") +
+      detailHtml +
+      "</div>"
+    );
+  }
+
+  function summarizeAgentSection(rows) {
+    const done = rows.filter((r) => r.tone === "done").length;
+    const approvals = rows.filter((r) => r.tone === "permission").length;
+    const errors = rows.filter((r) => r.tone === "error").length;
+    const running = rows.filter((r) => r.tone === "running").length;
+    const tone = approvals
+      ? "permission"
+      : errors
+        ? "error"
+        : running
+          ? "running"
+          : done < rows.length
+            ? "stopped"
+            : "done";
+    const suffix =
+      approvals > 0
+        ? "· 待审批 " + approvals
+        : tone === "stopped"
+          ? "已停止"
+          : "";
+    return { done, approvals, errors, running, tone, suffix };
+  }
+
+  function renderAgentSection(opts) {
+    const compact = isCompact();
+    const rows = opts.rows;
+    const expanded = opts.expanded;
+    const stats = summarizeAgentSection(rows);
+    const title = stats.tone === "done" && !expanded ? "已完成" : opts.batchTitle;
+    const visible = visibleTreeRows(rows, expanded);
+
+    let headerExtra = "";
+    if (opts.totalSec != null) {
+      headerExtra += renderElapsedTotal(opts.totalSec, Boolean(opts.totalWhole));
+    }
+    if (stats.running > 0 && opts.stopPhase) {
+      const stopLabel =
+        opts.stopPhase === "stopping"
+          ? "停止中"
+          : opts.stopPhase === "confirm"
+            ? "确认停止"
+            : "停止";
+      const stopCls = opts.stopPhase === "confirm" ? "hdr-action-btn confirm" : "hdr-action-btn danger";
+      headerExtra +=
+        '<button type="button" class="' +
+        stopCls +
+        '"' +
+        (opts.stopPhase === "stopping" ? " disabled" : "") +
+        ' data-stop-scene="' +
+        opts.sceneKey +
+        '">' +
+        escapeHtml(stopLabel) +
+        "</button>";
+    }
+
+    const scrollMaxHeight = expanded
+      ? compact
+        ? (stats.approvals ? 5 : 4) * COMPACT_ROW_HEIGHT
+        : 270
+      : compact
+        ? 156
+        : 180;
+
+    return (
+      renderSectionHeader({
+        tone: stats.tone,
+        badge: "子代理 " + stats.done + "/" + rows.length,
+        title,
+        suffix: stats.suffix,
+        expanded,
+        toggleAttr: 'data-toggle-agents="' + opts.sceneKey + '"',
+        childrenHtml: headerExtra,
+      }) +
+      (visible.length > 0
+        ? '<div class="ep-agent-scroll' +
+          (expanded ? " hide-bar" : "") +
+          '" style="max-height:' +
+          scrollMaxHeight +
+          'px">' +
+          visible
+            .map((row) =>
+              renderAgentRow(row, {
+                strip: !expanded,
+                sceneKey: opts.sceneKey,
+              }),
+            )
+            .join("") +
+          "</div>"
+        : "") +
+      (!expanded ? renderSegments(rows.map((r) => r.tone)) : "")
+    );
+  }
+
+  function wrapPanel(innerHtml) {
+    const compact = isCompact();
+    return (
+      '<div class="ep-outer' +
+      (compact ? " compact" : "") +
+      '">' +
+      '<div class="ep-panel' +
+      (compact ? " compact" : "") +
+      '">' +
+      innerHtml +
+      "</div>" +
+      "</div>"
+    );
+  }
+
+  // =========================================================================
+  // MOUNT EACH SCENARIO
+  // =========================================================================
+
+  function renderScenario1() {
+    const rows = buildTreeRows(s1.tree);
+    const doneTasks = s1.tasks.filter((t) => t.status === "completed").length;
+    const hasUnfinishedTasks = doneTasks < s1.tasks.length;
+    let html = "";
+    html += renderSectionHeader({
+      tone: hasUnfinishedTasks ? "running" : "done",
+      badge: "子任务 " + doneTasks + "/" + s1.tasks.length,
+      title: s1.taskTitle,
+      expanded: s1.tasksOpen,
+      toggleAttr: 'data-toggle-tasks="s1"',
+    });
+    html += renderTaskList(s1.tasks, s1.tasksOpen, "s1");
+    if (s1.tasksOpen && rows.length > 0) {
+      html += '<div class="ep-divider"></div>';
+    }
+    html += renderAgentSection({
+      sceneKey: "s1",
+      rows,
+      expanded: s1.agentsOpen,
+      batchTitle: s1.batchTitle,
+      stopPhase: s1.stopPhase,
+    });
+    document.getElementById("mount-running").innerHTML = wrapPanel(html);
+  }
+
+  function renderScenario2() {
+    const rows = buildTreeRows(s2.tree);
+    const html = renderAgentSection({
+      sceneKey: "s2",
+      rows,
+      expanded: s2.agentsOpen,
+      batchTitle: s2.batchTitle,
+      stopPhase: s2.stopPhase,
+    });
+    document.getElementById("mount-permission").innerHTML = wrapPanel(html);
+  }
+
+  function renderScenario3() {
+    const tree = s3.variant === "mixed" ? s3.treeMixed : s3.treeStoppedOnly;
+    const rows = buildTreeRows(tree);
+    const html = renderAgentSection({
+      sceneKey: "s3",
+      rows,
+      expanded: s3.agentsOpen,
+      batchTitle:
+        s3.variant === "mixed"
+          ? s3.batchTitle
+          : "历史快照采样重构与单测核对",
+      stopPhase: null,
+    });
+    document.getElementById("mount-error-stopped").innerHTML = wrapPanel(html);
+  }
+
+  function renderScenario4() {
+    const showTasks = s4.mode === "both" || s4.mode === "tasks-only";
+    const showAgents = s4.mode === "both" || s4.mode === "agents-only";
+    const rows = showAgents ? buildTreeRows(s4.tree) : [];
+    let html = "";
+    if (showTasks) {
+      const combinedTip = showAgents
+        ? "任务 " +
+          formatCompactElapsed(s4.tasksTotalSec * 1000) +
+          " · 子代理 " +
+          formatCompactElapsed(s4.agentsTotalSec * 1000) +
+          " · 联合总耗时 " +
+          formatCompactElapsed(s4.combinedSec * 1000)
+        : "";
+      html += renderSectionHeader({
+        tone: "done",
+        badge: "子任务 " + s4.tasks.length + "/" + s4.tasks.length,
+        title: s4.taskTitle,
+        expanded: s4.tasksOpen,
+        toggleAttr: 'data-toggle-tasks="s4"',
+        childrenHtml: renderElapsedTotal(showAgents ? s4.combinedSec : s4.tasksTotalSec, true, combinedTip),
+      });
+      html += renderTaskList(s4.tasks, s4.tasksOpen, "s4");
+      if (s4.tasksOpen && showAgents) {
+        html += '<div class="ep-divider"></div>';
+      }
+    }
+    if (showAgents) {
+      html += renderAgentSection({
+        sceneKey: "s4",
+        rows,
+        expanded: s4.agentsOpen,
+        batchTitle: s4.batchTitle,
+        totalSec: s4.agentsTotalSec,
+        totalWhole: !showTasks,
+      });
+    }
+    document.getElementById("mount-done").innerHTML = wrapPanel(html);
+  }
+
+  function renderScenario5() {
+    const rows = buildTreeRows(s5.tree);
+    const html = renderAgentSection({
+      sceneKey: "s5",
+      rows,
+      expanded: s5.agentsOpen,
+      batchTitle: s5.batchTitle,
+      stopPhase: s5.stopPhase,
+    });
+    document.getElementById("mount-strip").innerHTML = wrapPanel(html);
+  }
+
+  function renderPaletteGrid() {
+    const isDark = appState.theme === "dark";
+    const grid = document.getElementById("paletteGrid");
+    grid.innerHTML = PALETTE_DEFS.map((item) => {
+      const val = isDark ? item.dark : item.light;
+      return (
+        '<div class="swatch">' +
+        '<div class="swatch-chip" style="background:var(' +
+        item.css +
+        ')"></div>' +
+        '<div class="swatch-meta">' +
+        '<span class="swatch-key">' +
+        escapeHtml(item.key) +
+        "</span>" +
+        '<span class="swatch-val">' +
+        escapeHtml(val) +
+        "</span>" +
+        "</div>" +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  function renderAll() {
+    renderScenario1();
+    renderScenario2();
+    renderScenario3();
+    renderScenario4();
+    renderScenario5();
+    renderPaletteGrid();
+  }
+
+  // Update live timer text in-place every second to preserve scroll position & hover states
+  function updateLiveClocksInPlace() {
+    const nodes = document.querySelectorAll("[data-live-base]");
+    nodes.forEach((node) => {
+      const base = Number(node.getAttribute("data-live-base"));
+      if (!Number.isFinite(base)) return;
+      node.textContent = formatCompactElapsed((base + appState.tickOffsetSec) * 1000);
+    });
+  }
+
+  function findTreeNode(tree, id) {
+    for (const parent of tree) {
+      if (parent.id === id) return parent;
+      if (parent.children) {
+        for (const child of parent.children) {
+          if (child.id === id) return child;
+        }
+      }
+    }
+    return null;
+  }
+
+  function handleStopClick(sceneKey) {
+    const target = sceneKey === "s1" ? s1 : sceneKey === "s2" ? s2 : sceneKey === "s5" ? s5 : null;
+    if (!target || target.stopPhase === "stopping") return;
+
+    if (target.stopPhase === "idle") {
+      target.stopPhase = "confirm";
+      clearTimeout(target.stopTimer);
+      target.stopTimer = setTimeout(() => {
+        if (target.stopPhase === "confirm") {
+          target.stopPhase = "idle";
+          renderAll();
+        }
+      }, 3500);
+      showToast("已刷新前台轮次，3.5 秒内再次点击「确认停止」将中断运行中子代理");
+      renderAll();
+      return;
+    }
+
+    if (target.stopPhase === "confirm") {
+      clearTimeout(target.stopTimer);
+      target.stopPhase = "stopping";
+      renderAll();
+      target.stopTimer = setTimeout(() => {
+        const latest = sceneKey === "s1" ? s1 : sceneKey === "s2" ? s2 : sceneKey === "s5" ? s5 : null;
+        if (latest !== target) return;
+        let stoppedCount = 0;
+        const stopRunning = (list) => {
+          for (const item of list) {
+            if (item.tone === "running") {
+              item.tone = "stopped";
+              item.fixedSec = null;
+              item.progress = "";
+              stoppedCount += 1;
+            }
+            if (item.children) stopRunning(item.children);
+          }
+        };
+        stopRunning(target.tree);
+        target.stopPhase = "idle";
+        showToast("已中断 " + stoppedCount + " 个运行中的子智能体");
+        renderAll();
+      }, 750);
+    }
+  }
+
+  function handleAllowClick(sceneKey, id) {
+    const target = sceneKey === "s2" ? s2 : sceneKey === "s5" ? s5 : null;
+    if (!target) return;
+    const node = findTreeNode(target.tree, id);
+    if (!node || node.approving || node.tone !== "permission" || !node.canAllow) return;
+    node.approving = true;
+    renderAll();
+    setTimeout(() => {
+      const latest = sceneKey === "s2" ? s2 : sceneKey === "s5" ? s5 : null;
+      if (latest !== target) return;
+      node.approving = false;
+      node.tone = "running";
+      node.canAllow = false;
+      // Matches subagent-tree.tsx:254-256: runningIds changed -> batchKey changed -> confirm invalidated
+      if (target.stopPhase === "confirm") {
+        clearTimeout(target.stopTimer);
+        target.stopPhase = "idle";
+      }
+      showToast("允许执行 · 已向「" + node.title + "」发送批准响应");
+      renderAll();
+    }, 650);
+  }
+
+  // =========================================================================
+  // EVENT BINDINGS
+  // =========================================================================
+
+  function applyTheme(theme) {
+    if (theme !== "light" && theme !== "dark") return;
+    appState.theme = theme;
+    document.documentElement.setAttribute("data-theme", theme);
+    document.body.setAttribute("data-theme", theme);
+    document.querySelectorAll("[data-set-theme]").forEach((b) =>
+      b.classList.toggle("active", b.getAttribute("data-set-theme") === theme),
+    );
+    renderPaletteGrid();
+  }
+
+  function applyViewport(viewport) {
+    if (viewport !== "desktop" && viewport !== "narrow" && viewport !== "mobile") return;
+    appState.viewport = viewport;
+    document.documentElement.setAttribute("data-device", viewport);
+    document.body.setAttribute("data-viewport", viewport);
+    document.querySelectorAll("[data-set-viewport]").forEach((b) =>
+      b.classList.toggle("active", b.getAttribute("data-set-viewport") === viewport),
+    );
+    renderAll();
+  }
+
+  function applyEffect(effect) {
+    if (effect !== "comet" && effect !== "subtle" && effect !== "breathe") return;
+    appState.effect = effect;
+    document.documentElement.setAttribute("data-effect", effect);
+    document.body.setAttribute("data-effect", effect);
+  }
+
+  function applySpecOverlay(enabled) {
+    appState.specOverlay = Boolean(enabled);
+    document.documentElement.setAttribute("data-annotate", appState.specOverlay ? "true" : "false");
+    document.body.setAttribute("data-spec", appState.specOverlay ? "on" : "off");
+    const btn = document.getElementById("btnSpecToggle");
+    if (btn) {
+      btn.classList.toggle("active", appState.specOverlay);
+      btn.textContent = appState.specOverlay ? "源码几何标注：开" : "源码几何标注：关";
+    }
+  }
+
+  function syncClockStatusLabels() {
+    const text = appState.ticking ? "live 1s tick" : "paused";
+    const meta = document.getElementById("s1ClockMeta");
+    if (meta) meta.textContent = text;
+    const embedMeta = document.getElementById("embedClockMeta");
+    if (embedMeta) embedMeta.textContent = text;
+  }
+
+  function applyFilter(filterKey) {
+    appState.filter = filterKey;
+    document.querySelectorAll("[data-filter]").forEach((b) =>
+      b.classList.toggle("active", b.getAttribute("data-filter") === filterKey),
+    );
+    document.querySelectorAll("[data-scene]").forEach((sec) => {
+      const key = sec.getAttribute("data-scene");
+      sec.classList.toggle("hidden", appState.filter !== "all" && appState.filter !== key);
+    });
+  }
+
+  function detectEmbedded() {
+    if (document.documentElement.getAttribute("data-embedded") === "true") return true;
+    try {
+      if (window.location && window.location.protocol === "about:") return true;
+      const search = window.location && typeof window.location.search === "string" ? window.location.search : "";
+      if (search && new URLSearchParams(search).get("embed") === "1") return true;
+    } catch (_) {
+      // Sandboxed about:srcdoc without allow-same-origin may restrict location access
+    }
+    try {
+      if (window.self !== window.top) return true;
+    } catch (_) {
+      return true;
+    }
+    return false;
+  }
+
+  document.addEventListener("click", (event) => {
+    const themeBtn = event.target.closest("[data-set-theme]");
+    if (themeBtn) {
+      applyTheme(themeBtn.getAttribute("data-set-theme"));
+      return;
+    }
+
+    const vpBtn = event.target.closest("[data-set-viewport]");
+    if (vpBtn) {
+      applyViewport(vpBtn.getAttribute("data-set-viewport"));
+      return;
+    }
+
+    const filterBtn = event.target.closest("[data-filter]");
+    if (filterBtn) {
+      applyFilter(filterBtn.getAttribute("data-filter"));
+      return;
+    }
+
+    const toggleTasksBtn = event.target.closest("[data-toggle-tasks]");
+    if (toggleTasksBtn) {
+      const key = toggleTasksBtn.getAttribute("data-toggle-tasks");
+      if (key === "s1") {
+        s1.tasksOpen = !s1.tasksOpen;
+        renderScenario1();
+      } else if (key === "s4") {
+        s4.tasksOpen = !s4.tasksOpen;
+        renderScenario4();
+      }
+      return;
+    }
+
+    const toggleAgentsBtn = event.target.closest("[data-toggle-agents]");
+    if (toggleAgentsBtn) {
+      const key = toggleAgentsBtn.getAttribute("data-toggle-agents");
+      if (key === "s1") { s1.agentsOpen = !s1.agentsOpen; renderScenario1(); }
+      else if (key === "s2") { s2.agentsOpen = !s2.agentsOpen; renderScenario2(); }
+      else if (key === "s3") { s3.agentsOpen = !s3.agentsOpen; renderScenario3(); }
+      else if (key === "s4") { s4.agentsOpen = !s4.agentsOpen; renderScenario4(); }
+      else if (key === "s5") { s5.agentsOpen = !s5.agentsOpen; renderScenario5(); }
+      return;
+    }
+
+    const stopBtn = event.target.closest("[data-stop-scene]");
+    if (stopBtn) {
+      handleStopClick(stopBtn.getAttribute("data-stop-scene"));
+      return;
+    }
+
+    const allowBtn = event.target.closest("[data-allow-scene]");
+    if (allowBtn) {
+      handleAllowClick(
+        allowBtn.getAttribute("data-allow-scene"),
+        allowBtn.getAttribute("data-allow-id"),
+      );
+      return;
+    }
+
+    const openAgentBtn = event.target.closest("[data-open-agent]");
+    if (openAgentBtn) {
+      const title = openAgentBtn.getAttribute("data-open-agent");
+      showToast("进入子代理会话：" + title);
+      return;
+    }
+
+    const s4ModeBtn = event.target.closest("[data-s4-mode]");
+    if (s4ModeBtn) {
+      s4.mode = s4ModeBtn.getAttribute("data-s4-mode");
+      document.querySelectorAll("[data-s4-mode]").forEach((b) =>
+        b.classList.toggle("active", b === s4ModeBtn),
+      );
+      renderScenario4();
+    }
+  });
+
+  document.getElementById("btnTickToggle").addEventListener("click", (event) => {
+    appState.ticking = !appState.ticking;
+    event.currentTarget.classList.toggle("active", appState.ticking);
+    event.currentTarget.textContent = appState.ticking ? "计时步进：运行中" : "计时步进：已暂停";
+    syncClockStatusLabels();
+  });
+
+  document.getElementById("btnBoundaryJump").addEventListener("click", () => {
+    // Restore scenario 1 running tree if user previously stopped all agents
+    const hasRunning = buildTreeRows(s1.tree).some((r) => r.tone === "running");
+    if (!hasRunning) {
+      clearTimeout(s1.stopTimer);
+      const variant = s1.taskVariant;
+      s1 = createScenario1State();
+      s1.taskVariant = variant;
+      s1.tasks = variant === "10" ? makeTasks10() : makeTasks3();
+    }
+    s1.tasksOpen = true;
+    s1.agentsOpen = true;
+    // Set scenario 1 live items directly to 8s and 58s boundaries without disturbing s2/s5 clocks
+    const activeTask = s1.tasks.find((t) => t.status === "in_progress");
+    if (activeTask) activeTask.baseSec = 58 - appState.tickOffsetSec;
+    const l1a = findTreeNode(s1.tree, "s1-l1-1");
+    const l2b = findTreeNode(s1.tree, "s1-l2-1b");
+    const l1c = findTreeNode(s1.tree, "s1-l1-3");
+    if (l1a) l1a.baseSec = 58 - appState.tickOffsetSec;
+    if (l2b) l2b.baseSec = 8 - appState.tickOffsetSec;
+    if (l1c) l1c.baseSec = 8 - appState.tickOffsetSec;
+    if (!appState.ticking) {
+      appState.ticking = true;
+      const toggleBtn = document.getElementById("btnTickToggle");
+      toggleBtn.classList.add("active");
+      toggleBtn.textContent = "计时步进：运行中";
+    }
+    syncClockStatusLabels();
+    if (appState.filter !== "all" && appState.filter !== "running") {
+      applyFilter("running");
+    }
+    renderScenario1();
+    showToast("已定位至 8s / 58s，观察 9s→10s 与 59s→1m0s 跳变时前方元数据保持静止");
+  });
+
+  document.getElementById("btnSpecToggle").addEventListener("click", () => {
+    applySpecOverlay(!appState.specOverlay);
+  });
+
+  document.getElementById("btnTasks3").addEventListener("click", () => {
+    s1.taskVariant = "3";
+    s1.tasks = makeTasks3();
+    s1.tasksOpen = true;
+    document.getElementById("btnTasks3").classList.add("active");
+    document.getElementById("btnTasks10").classList.remove("active");
+    renderScenario1();
+  });
+
+  document.getElementById("btnTasks10").addEventListener("click", () => {
+    s1.taskVariant = "10";
+    s1.tasks = makeTasks10();
+    s1.tasksOpen = true;
+    document.getElementById("btnTasks10").classList.add("active");
+    document.getElementById("btnTasks3").classList.remove("active");
+    renderScenario1();
+  });
+
+  document.getElementById("btnResetS1").addEventListener("click", () => {
+    clearTimeout(s1.stopTimer);
+    s1 = createScenario1State();
+    document.getElementById("btnTasks3").classList.add("active");
+    document.getElementById("btnTasks10").classList.remove("active");
+    renderScenario1();
+    showToast("场景 1 已重置");
+  });
+
+  document.getElementById("btnResetS2").addEventListener("click", () => {
+    clearTimeout(s2.stopTimer);
+    s2 = createScenario2State();
+    renderScenario2();
+    showToast("场景 2 待审批状态已重置");
+  });
+
+  document.getElementById("btnS3Mixed").addEventListener("click", () => {
+    s3.variant = "mixed";
+    document.getElementById("btnS3Mixed").classList.add("active");
+    document.getElementById("btnS3StoppedOnly").classList.remove("active");
+    renderScenario3();
+  });
+
+  document.getElementById("btnS3StoppedOnly").addEventListener("click", () => {
+    s3.variant = "stopped-only";
+    document.getElementById("btnS3StoppedOnly").classList.add("active");
+    document.getElementById("btnS3Mixed").classList.remove("active");
+    renderScenario3();
+  });
+
+  document.getElementById("btnResetS4").addEventListener("click", () => {
+    s4 = createScenario4State();
+    document.querySelectorAll("[data-s4-mode]").forEach((b) =>
+      b.classList.toggle("active", b.getAttribute("data-s4-mode") === "both"),
+    );
+    renderScenario4();
+  });
+
+  document.getElementById("btnResetS5").addEventListener("click", () => {
+    clearTimeout(s5.stopTimer);
+    s5 = createScenario5State();
+    renderScenario5();
+  });
+
+  // Live 1-second timer interval
+  setInterval(() => {
+    if (!appState.ticking) return;
+    appState.tickOffsetSec += 1;
+    updateLiveClocksInPlace();
+  }, 1000);
+
+  if (detectEmbedded()) {
+    document.documentElement.setAttribute("data-embedded", "true");
+  }
+  window.addEventListener("message", (event) => {
+    const msg = event && event.data;
+    if (!msg || typeof msg !== "object" || msg.type !== "prism-baseline-sync") return;
+    if (typeof msg.embedded === "boolean") {
+      if (msg.embedded) {
+        document.documentElement.setAttribute("data-embedded", "true");
+      } else {
+        document.documentElement.removeAttribute("data-embedded");
+      }
+    } else {
+      document.documentElement.setAttribute("data-embedded", "true");
+    }
+    if (msg.theme === "light" || msg.theme === "dark") {
+      if (appState.theme !== msg.theme) applyTheme(msg.theme);
+    }
+    if (msg.device === "desktop" || msg.device === "narrow" || msg.device === "mobile") {
+      if (appState.viewport !== msg.device) applyViewport(msg.device);
+    }
+    if (msg.effect === "comet" || msg.effect === "subtle" || msg.effect === "breathe") {
+      if (appState.effect !== msg.effect) applyEffect(msg.effect);
+    }
+    if (typeof msg.annotate === "boolean" && appState.specOverlay !== msg.annotate) {
+      applySpecOverlay(msg.annotate);
+    }
+  });
+
+  renderAll();
+})();
+</script>
+</body>
+</html>

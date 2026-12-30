@@ -1,0 +1,3703 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-device="desktop" data-annotate="false">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Prism 模块 3 现状设计稿 — 旁聊与划词引用</title>
+<style>
+:root {
+  --bg: var(--paseo-bg, #f6f7f9);
+  --s0: var(--paseo-surface, #ffffff);
+  --s1: var(--paseo-surface-2, #f8f9fb);
+  --s2: #eef0f4;
+  --fg: var(--paseo-text, #18181b);
+  --muted: var(--paseo-muted, #535c6c);
+  --border: var(--paseo-border, rgba(24, 24, 27, 0.10));
+  --accent: var(--paseo-accent, #2563eb);
+  --accent-fg: var(--paseo-accent-fg, #ffffff);
+  --st-warn: var(--paseo-warning, #b45309);
+  --st-ok: var(--paseo-success, #15803d);
+  --st-err: var(--paseo-danger, #dc2626);
+
+  /* Exact statusPillPalette(light, surface0=#ffffff) from client/status/status-pill.tsx */
+  --pill-idle-bg: #f8f9fb;
+  --pill-idle-hbg: #eef0f4;
+  --pill-idle-bd: rgba(24, 24, 27, 0.10);
+  --pill-idle-hbd: rgba(24, 24, 27, 0.10);
+  --pill-idle-fg: #535c6c;
+  --pill-idle-hfg: #18181b;
+
+  --pill-run-bg: #eff4fe;
+  --pill-run-hbg: #e0e9fc;
+  --pill-run-bd: rgba(37, 99, 235, 0.16);
+  --pill-run-hbd: rgba(37, 99, 235, 0.32);
+  --pill-run-fg: #1d4ed8;
+  --pill-run-hfg: #1e40af;
+
+  --pill-perm-bg: #fcf2e8;
+  --pill-perm-hbg: #f9e9d7;
+  --pill-perm-bd: rgba(217, 119, 6, 0.22);
+  --pill-perm-hbd: rgba(217, 119, 6, 0.36);
+  --pill-perm-fg: #b45309;
+  --pill-perm-hfg: #b45309;
+
+  --pill-unr-bg: #eaf7ef;
+  --pill-unr-hbg: #dcf1e4;
+  --pill-unr-bd: rgba(22, 163, 74, 0.20);
+  --pill-unr-hbd: rgba(22, 163, 74, 0.34);
+  --pill-unr-fg: #15803d;
+  --pill-unr-hfg: #15803d;
+
+  --pill-err-bg: #fcecec;
+  --pill-err-hbg: #fadede;
+  --pill-err-bd: rgba(220, 38, 38, 0.22);
+  --pill-err-hbd: rgba(220, 38, 38, 0.36);
+  --pill-err-fg: #dc2626;
+  --pill-err-hfg: #dc2626;
+
+  /* Exact statusSurfaceColors(light) for CometCardFrame(rx=9) from client/status/comet-border.tsx */
+  --sf-run-bg: rgba(37, 99, 235, 0.048);
+  --sf-run-hbg: rgba(37, 99, 235, 0.085);
+  --sf-run-sbg: rgba(37, 99, 235, 0.105);
+  --sf-run-bd: rgba(37, 99, 235, 0.16);
+  --sf-run-hbd: rgba(37, 99, 235, 0.24);
+  --sf-run-sbd: rgba(37, 99, 235, 0.30);
+  --sf-run-fg: #1d4ed8;
+
+  --sf-perm-bg: rgba(217, 119, 6, 0.072);
+  --sf-perm-hbg: rgba(217, 119, 6, 0.105);
+  --sf-perm-sbg: rgba(217, 119, 6, 0.125);
+  --sf-perm-bd: rgba(217, 119, 6, 0.22);
+  --sf-perm-hbd: rgba(217, 119, 6, 0.34);
+  --sf-perm-sbd: rgba(217, 119, 6, 0.34);
+  --sf-perm-fg: #b45309;
+
+  --sf-unr-bg: rgba(22, 163, 74, 0.068);
+  --sf-unr-hbg: rgba(22, 163, 74, 0.095);
+  --sf-unr-sbg: rgba(22, 163, 74, 0.115);
+  --sf-unr-bd: rgba(22, 163, 74, 0.20);
+  --sf-unr-hbd: rgba(22, 163, 74, 0.32);
+  --sf-unr-sbd: rgba(22, 163, 74, 0.32);
+  --sf-unr-fg: #15803d;
+
+  --sf-err-bg: rgba(220, 38, 38, 0.068);
+  --sf-err-hbg: rgba(220, 38, 38, 0.095);
+  --sf-err-sbg: rgba(220, 38, 38, 0.115);
+  --sf-err-bd: rgba(220, 38, 38, 0.22);
+  --sf-err-hbd: rgba(220, 38, 38, 0.34);
+  --sf-err-sbd: rgba(220, 38, 38, 0.34);
+  --sf-err-fg: #dc2626;
+
+  --sf-idle-bg: rgba(255, 255, 255, 0.48);
+  --sf-idle-hbg: rgba(255, 255, 255, 0.85);
+  --sf-idle-sbg: #ffffff;
+  --sf-idle-bd: rgba(24, 24, 27, 0.06);
+  --sf-idle-hbd: rgba(24, 24, 27, 0.10);
+  --sf-idle-sbd: rgba(99, 102, 241, 0.34);
+  --sf-idle-bar: #6366f1;
+
+  --archive-hover-bg: rgba(15, 23, 42, 0.06);
+  --sel-shadow: 0 1.5px 6px rgba(79, 70, 229, 0.09);
+  --sel-shadow-run: 0 1.5px 6px rgba(37, 99, 235, 0.09);
+  --popover-shadow: 0 10px 30px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.06);
+  --chip-bg: rgba(37, 99, 235, 0.09);
+  --chip-bd: rgba(37, 99, 235, 0.26);
+  --chip-fg: #2563eb;
+  --mark-bg: rgba(37, 99, 235, 0.18);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", Roboto, sans-serif;
+}
+
+[data-theme="dark"] {
+  --bg: #0f1014;
+  --s0: #14151a;
+  --s1: #1a1c23;
+  --s2: #232631;
+  --fg: #f4f5f7;
+  --muted: #c3c8d5;
+  --border: rgba(255, 255, 255, 0.10);
+  --accent: #3b82f6;
+  --accent-fg: #ffffff;
+  --st-warn: #fbbf24;
+  --st-ok: #4ade80;
+  --st-err: #f87171;
+
+  /* Exact statusPillPalette(dark, surface0=#14151a) */
+  --pill-idle-bg: #1a1c23;
+  --pill-idle-hbg: #232631;
+  --pill-idle-bd: rgba(255, 255, 255, 0.10);
+  --pill-idle-hbd: rgba(255, 255, 255, 0.10);
+  --pill-idle-fg: #c3c8d5;
+  --pill-idle-hfg: #f4f5f7;
+
+  --pill-run-bg: #182834;
+  --pill-run-hbg: #243349;
+  --pill-run-bd: rgba(96, 165, 250, 0.20);
+  --pill-run-hbd: rgba(96, 165, 250, 0.36);
+  --pill-run-fg: #60a5fa;
+  --pill-run-hfg: #93c5fd;
+
+  --pill-perm-bg: #342818;
+  --pill-perm-hbg: #463317;
+  --pill-perm-bd: rgba(245, 158, 11, 0.28);
+  --pill-perm-hbd: rgba(245, 158, 11, 0.38);
+  --pill-perm-fg: #fbbf24;
+  --pill-perm-hfg: #fbbf24;
+
+  --pill-unr-bg: #162c23;
+  --pill-unr-hbg: #173828;
+  --pill-unr-bd: rgba(34, 197, 94, 0.26);
+  --pill-unr-hbd: rgba(34, 197, 94, 0.36);
+  --pill-unr-fg: #4ade80;
+  --pill-unr-hfg: #4ade80;
+
+  --pill-err-bg: #342226;
+  --pill-err-hbg: #46292d;
+  --pill-err-bd: rgba(248, 113, 113, 0.28);
+  --pill-err-hbd: rgba(248, 113, 113, 0.38);
+  --pill-err-fg: #f87171;
+  --pill-err-hfg: #f87171;
+
+  /* Exact statusSurfaceColors(dark) for CometCardFrame(rx=9) */
+  --sf-run-bg: rgba(56, 189, 248, 0.085);
+  --sf-run-hbg: rgba(56, 189, 248, 0.135);
+  --sf-run-sbg: rgba(56, 189, 248, 0.16);
+  --sf-run-bd: rgba(96, 165, 250, 0.20);
+  --sf-run-hbd: rgba(96, 165, 250, 0.28);
+  --sf-run-sbd: rgba(96, 165, 250, 0.36);
+  --sf-run-fg: #60a5fa;
+
+  --sf-perm-bg: rgba(245, 158, 11, 0.12);
+  --sf-perm-hbg: rgba(245, 158, 11, 0.155);
+  --sf-perm-sbg: rgba(245, 158, 11, 0.18);
+  --sf-perm-bd: rgba(245, 158, 11, 0.28);
+  --sf-perm-hbd: rgba(245, 158, 11, 0.38);
+  --sf-perm-sbd: rgba(245, 158, 11, 0.38);
+  --sf-perm-fg: #fbbf24;
+
+  --sf-unr-bg: rgba(34, 197, 94, 0.11);
+  --sf-unr-hbg: rgba(34, 197, 94, 0.145);
+  --sf-unr-sbg: rgba(34, 197, 94, 0.17);
+  --sf-unr-bd: rgba(34, 197, 94, 0.26);
+  --sf-unr-hbd: rgba(34, 197, 94, 0.36);
+  --sf-unr-sbd: rgba(34, 197, 94, 0.36);
+  --sf-unr-fg: #4ade80;
+
+  --sf-err-bg: rgba(248, 113, 113, 0.12);
+  --sf-err-hbg: rgba(248, 113, 113, 0.155);
+  --sf-err-sbg: rgba(248, 113, 113, 0.18);
+  --sf-err-bd: rgba(248, 113, 113, 0.28);
+  --sf-err-hbd: rgba(248, 113, 113, 0.38);
+  --sf-err-sbd: rgba(248, 113, 113, 0.38);
+  --sf-err-fg: #f87171;
+
+  --sf-idle-bg: rgba(255, 255, 255, 0.02);
+  --sf-idle-hbg: rgba(255, 255, 255, 0.055);
+  --sf-idle-sbg: #22252f;
+  --sf-idle-bd: rgba(255, 255, 255, 0.06);
+  --sf-idle-hbd: rgba(255, 255, 255, 0.10);
+  --sf-idle-sbd: rgba(129, 140, 248, 0.42);
+  --sf-idle-bar: #818cf8;
+
+  --archive-hover-bg: rgba(255, 255, 255, 0.10);
+  --sel-shadow: 0 1.5px 9px rgba(79, 70, 229, 0.34);
+  --sel-shadow-run: 0 1.5px 9px rgba(37, 99, 235, 0.34);
+  --popover-shadow: 0 14px 36px rgba(0, 0, 0, 0.48), 0 1px 4px rgba(0, 0, 0, 0.32);
+  --chip-bg: rgba(59, 130, 246, 0.16);
+  --chip-bd: rgba(96, 165, 250, 0.36);
+  --chip-fg: #60a5fa;
+  --mark-bg: rgba(96, 165, 250, 0.24);
+}
+
+/* Exact Comet Keyframes from client/status/comet-border.tsx */
+@keyframes paseoCompanionComet {
+  from { stroke-dashoffset: 100; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes paseoCompanionBreathe {
+  0%, 100% { border-color: rgba(37, 99, 235, 0.18); }
+  50% { border-color: rgba(14, 165, 233, 0.65); }
+}
+@keyframes paseoCompanionBreatheDark {
+  0%, 100% { border-color: rgba(96, 165, 250, 0.22); }
+  50% { border-color: rgba(125, 211, 252, 0.78); }
+}
+[data-paseo-comet-overlay] .pc-comet-seg {
+  fill: none;
+  stroke-linecap: round;
+  animation: paseoCompanionComet var(--pc-dur, 2.8s) linear infinite;
+}
+html[data-paseo-comet-paused="true"] [data-paseo-comet-overlay] .pc-comet-seg,
+html[data-paseo-comet-paused="true"] [data-pc-breathe],
+html[data-paseo-comet-paused="true"] .pc-status-pill[data-status="running"][data-effect="breathe"] {
+  animation-play-state: paused !important;
+}
+[data-pc-breathe="light"] {
+  animation: paseoCompanionBreathe 2.1s ease-in-out infinite;
+}
+[data-pc-breathe="dark"] {
+  animation: paseoCompanionBreatheDark 2.1s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pc-status-pill { transition: none !important; }
+  .pc-status-pill[data-status="running"][data-effect="breathe"] {
+    animation: none !important;
+    border-color: var(--pill-run-bd) !important;
+  }
+  [data-paseo-comet-overlay] .pc-comet-seg { animation: none !important; display: none; }
+  [data-paseo-comet-overlay] > rect:first-child { stroke: #3b82f6; stroke-opacity: 0.65; }
+  [data-pc-breathe] { animation: none !important; }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  font-family: var(--sans);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+.page {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 14px 16px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Top Sticky Bar */
+.topbar {
+  position: sticky;
+  top: 8px;
+  z-index: 40;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--s0);
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.05);
+}
+.brand {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.brand-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--chip-bg);
+  color: var(--chip-fg);
+  border: 1px solid var(--chip-bd);
+  flex-shrink: 0;
+}
+.brand-title {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.badge-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--s1);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.badge-pill.accent {
+  background: var(--chip-bg);
+  color: var(--chip-fg);
+  border-color: var(--chip-bd);
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.seg-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--s1);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+.seg-btn {
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.seg-btn:hover { color: var(--fg); }
+.seg-btn.active {
+  background: var(--s0);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.ctrl-btn {
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--s1);
+  color: var(--fg);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.ctrl-btn:hover { background: var(--s2); }
+.ctrl-btn.active {
+  background: var(--chip-bg);
+  border-color: var(--chip-bd);
+  color: var(--chip-fg);
+  font-weight: 600;
+}
+
+/* Section Cards */
+.section {
+  background: var(--s0);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: hidden;
+}
+.section-head {
+  padding: 11px 14px;
+  background: var(--s1);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.section-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.section-num {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--chip-bg);
+  color: var(--chip-fg);
+}
+.section-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  margin: 0;
+}
+.section-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.section-body {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.spec-note {
+  display: none;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.45;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--chip-bg);
+  color: var(--chip-fg);
+  border: 1px dashed var(--chip-bd);
+  width: fit-content;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+[data-annotate="true"] .spec-note { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+
+/* Responsive Grids */
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.grid-popover-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 336px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 860px) {
+  .grid-2, .grid-popover-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+[data-device="mobile"] .grid-2,
+[data-device="mobile"] .grid-popover-layout {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.sub-panel {
+  background: var(--s1);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.sub-panel-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+/* =========================================================================
+   1. StatusComposerPill (Exact 5 States + Opaque Pre-blended Surface)
+   ========================================================================= */
+.chat-backdrop-stage {
+  position: relative;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--s0);
+  overflow: hidden;
+  padding: 14px;
+}
+.chat-backdrop-text {
+  position: absolute;
+  inset: 0;
+  padding: 10px 14px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--fg);
+  opacity: 0.24;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+}
+.pill-showcase-row {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px;
+}
+.pill-spec-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.pill-meta-caption {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  background: var(--s0);
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+}
+
+/* Exact StatusComposerPill CSS from client/status/status-pill.tsx */
+.pc-status-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  max-width: 260px;
+  min-height: 32px;
+  border-radius: 16px;
+  border-style: solid;
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.25;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.pc-status-pill .pill-icon {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: visible;
+}
+.pc-status-pill .pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pc-status-pill[data-status="idle"] {
+  border-width: 1px;
+  gap: 6px;
+  padding: 4px 12px;
+  font-weight: 400;
+  background-color: var(--pill-idle-bg);
+  border-color: var(--pill-idle-bd);
+  color: var(--pill-idle-fg);
+}
+.pc-status-pill[data-status="idle"]:hover,
+.pc-status-pill[data-status="idle"][aria-expanded="true"] {
+  background-color: var(--pill-idle-hbg);
+  border-color: var(--pill-idle-hbd);
+  color: var(--pill-idle-hfg);
+}
+
+.pc-status-pill[data-status="running"] {
+  border-width: 1px;
+  gap: 5px;
+  padding: 4px 11px 4px 10px;
+  font-weight: 500;
+  background-color: var(--pill-run-bg);
+  border-color: var(--pill-run-bd);
+  color: var(--pill-run-fg);
+  overflow: visible;
+}
+.pc-status-pill[data-status="running"]:not([data-effect="breathe"]) {
+  border-color: transparent;
+}
+.pc-status-pill[data-status="running"]:hover,
+.pc-status-pill[data-status="running"][aria-expanded="true"] {
+  background-color: var(--pill-run-hbg);
+  color: var(--pill-run-hfg);
+}
+.pc-status-pill[data-status="running"][data-effect="breathe"][data-theme-mode="light"] {
+  animation: paseoCompanionBreathe 2.1s ease-in-out infinite;
+}
+.pc-status-pill[data-status="running"][data-effect="breathe"][data-theme-mode="dark"] {
+  animation: paseoCompanionBreatheDark 2.1s ease-in-out infinite;
+}
+
+.pc-status-pill[data-status="permission"] {
+  border-width: 1.25px;
+  gap: 5px;
+  padding: 4px 11px 4px 10px;
+  font-weight: 500;
+  background-color: var(--pill-perm-bg);
+  border-color: var(--pill-perm-bd);
+  color: var(--pill-perm-fg);
+}
+.pc-status-pill[data-status="permission"]:hover,
+.pc-status-pill[data-status="permission"][aria-expanded="true"] {
+  background-color: var(--pill-perm-hbg);
+  border-color: var(--pill-perm-hbd);
+  color: var(--pill-perm-hfg);
+}
+
+.pc-status-pill[data-status="unread"] {
+  border-width: 1.25px;
+  gap: 5px;
+  padding: 4px 11px 4px 10px;
+  font-weight: 500;
+  background-color: var(--pill-unr-bg);
+  border-color: var(--pill-unr-bd);
+  color: var(--pill-unr-fg);
+}
+.pc-status-pill[data-status="unread"]:hover,
+.pc-status-pill[data-status="unread"][aria-expanded="true"] {
+  background-color: var(--pill-unr-hbg);
+  border-color: var(--pill-unr-hbd);
+  color: var(--pill-unr-hfg);
+}
+
+.pc-status-pill[data-status="error"] {
+  border-width: 1.25px;
+  gap: 5px;
+  padding: 4px 11px 4px 10px;
+  font-weight: 500;
+  background-color: var(--pill-err-bg);
+  border-color: var(--pill-err-bd);
+  color: var(--pill-err-fg);
+}
+.pc-status-pill[data-status="error"]:hover,
+.pc-status-pill[data-status="error"][aria-expanded="true"] {
+  background-color: var(--pill-err-hbg);
+  border-color: var(--pill-err-hbd);
+  color: var(--pill-err-hfg);
+}
+
+/* Native (iOS/Android) pill padding & gap from client/status/status-pill.tsx:363-365, 415 */
+[data-device="mobile"] .pc-status-pill {
+  padding: 4px 10px;
+}
+[data-device="mobile"] .pc-status-pill[data-status="idle"] {
+  gap: 5px;
+}
+[data-device="mobile"] .pc-status-pill:not([data-status="idle"]) {
+  gap: 4.5px;
+}
+[data-device="mobile"] .pc-status-pill:active {
+  opacity: 0.88;
+}
+
+/* Priority Simulator Controls */
+.sim-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px;
+  border-radius: 8px;
+  background: var(--s0);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+}
+.stepper button {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--s1);
+  color: var(--fg);
+  cursor: pointer;
+  font-weight: 600;
+  line-height: 1;
+}
+.stepper button:hover { background: var(--s2); }
+.stepper .val {
+  min-width: 16px;
+  text-align: center;
+  font-family: var(--mono);
+  font-weight: 600;
+}
+.sim-result-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--s0);
+  border: 1px solid var(--border);
+}
+
+/* =========================================================================
+   2. SideChatListPopover (Desktop 312px vs Mobile Compact Sheet)
+   ========================================================================= */
+.popover-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+[data-device="mobile"] .popover-stage {
+  align-items: center;
+}
+.mobile-sheet-chrome {
+  display: none;
+  width: 100%;
+  padding: 8px 0 6px;
+  justify-content: center;
+}
+.mobile-sheet-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+}
+[data-device="mobile"] .mobile-sheet-chrome {
+  display: flex;
+}
+
+.sidechat-popover {
+  width: 312px;
+  max-width: 100%;
+  max-height: 380px;
+  padding: 7px 7px 6px;
+  background: var(--s0);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--popover-shadow);
+  display: flex;
+  flex-direction: column;
+}
+[data-device="mobile"] .sidechat-popover {
+  width: 100%;
+  max-width: 390px;
+  max-height: none;
+  padding: 0 14px 10px;
+  border-radius: 16px 16px 12px 12px;
+}
+
+.pop-header-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 5px;
+}
+[data-device="mobile"] .pop-header-bar {
+  display: none;
+}
+.pop-header-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.pop-title-text {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.pop-count-text {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.pop-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.pop-ghost-btn, .pop-action-btn {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  background: var(--s1);
+  cursor: pointer;
+  font-family: var(--sans);
+  white-space: nowrap;
+}
+.pop-ghost-btn {
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.pop-action-btn {
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.pop-ghost-btn:hover, .pop-action-btn:hover { background: var(--s2); }
+[data-device="mobile"] .pop-ghost-btn,
+[data-device="mobile"] .pop-action-btn {
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 9px;
+}
+
+.pop-list {
+  max-height: 288px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 1px 0;
+}
+[data-device="mobile"] .pop-list {
+  max-height: 340px;
+  gap: 5px;
+  padding: 0 0 2px;
+}
+
+.pop-footer-compact {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+[data-device="mobile"] .pop-footer-compact {
+  display: flex;
+}
+
+/* CometCardFrame (rx=9) + SideChatPopoverRow */
+.comet-card {
+  position: relative;
+  border-radius: 9px;
+  border: 1.5px solid var(--sf-idle-bd);
+  background: var(--sf-idle-bg);
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+.comet-card[data-live="idle"] {
+  background: var(--sf-idle-bg);
+  border-color: var(--sf-idle-bd);
+}
+.comet-card[data-live="idle"]:hover {
+  background: var(--sf-idle-hbg);
+  border-color: var(--sf-idle-hbd);
+}
+.comet-card[data-live="idle"][data-selected="true"] {
+  background: var(--sf-idle-sbg);
+  border-color: var(--sf-idle-sbd);
+  box-shadow: var(--sel-shadow);
+}
+
+.comet-card[data-live="running"] {
+  background: var(--sf-run-bg);
+  border-color: transparent;
+}
+.comet-card[data-live="running"]:hover {
+  background: var(--sf-run-hbg);
+}
+.comet-card[data-live="running"][data-selected="true"] {
+  background: var(--sf-run-sbg);
+  box-shadow: var(--sel-shadow-run);
+}
+
+.comet-card[data-live="permission"] {
+  background: var(--sf-perm-bg);
+  border-color: var(--sf-perm-bd);
+}
+.comet-card[data-live="permission"]:hover {
+  background: var(--sf-perm-hbg);
+  border-color: var(--sf-perm-hbd);
+}
+.comet-card[data-live="permission"][data-selected="true"] {
+  background: var(--sf-perm-sbg);
+  border-color: var(--sf-perm-sbd);
+  box-shadow: var(--sel-shadow);
+}
+
+.comet-card[data-live="unread"] {
+  background: var(--sf-unr-bg);
+  border-color: var(--sf-unr-bd);
+}
+.comet-card[data-live="unread"]:hover {
+  background: var(--sf-unr-hbg);
+  border-color: var(--sf-unr-hbd);
+}
+.comet-card[data-live="unread"][data-selected="true"] {
+  background: var(--sf-unr-sbg);
+  border-color: var(--sf-unr-sbd);
+  box-shadow: var(--sel-shadow);
+}
+
+.comet-card[data-live="error"] {
+  background: var(--sf-err-bg);
+  border-color: var(--sf-err-bd);
+}
+.comet-card[data-live="error"]:hover {
+  background: var(--sf-err-hbg);
+  border-color: var(--sf-err-hbd);
+}
+.comet-card[data-live="error"][data-selected="true"] {
+  background: var(--sf-err-sbg);
+  border-color: var(--sf-err-sbd);
+  box-shadow: var(--sel-shadow);
+}
+
+/* Exact selectedBar from client/status/comet-border.tsx:759-767 */
+.comet-selected-bar {
+  position: absolute;
+  left: 2.5px;
+  top: 7px;
+  bottom: 7px;
+  width: 2.5px;
+  border-radius: 999px;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.aside-row-btn {
+  width: 100%;
+  padding: 6.5px 10px 6.5px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  text-align: left;
+  font-family: var(--sans);
+  color: inherit;
+}
+.aside-row-btn:active { opacity: 0.78; }
+.aside-top-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 18px;
+}
+.aside-row-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 17px;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.aside-row-title.emphasis { font-weight: 500; }
+.aside-row-title.normal { font-weight: 400; }
+
+.current-badge {
+  padding: 1px 5px;
+  border-radius: 999px;
+  margin-right: 2px;
+  background: var(--s2);
+  color: var(--st-ok);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+/* Desktop right slot: hover replaces Current badge with 22x22 archive button */
+.aside-right-desktop {
+  position: relative;
+  min-width: 34px;
+  height: 19px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+.aside-right-desktop .current-badge {
+  transition: opacity 100ms ease;
+}
+.aside-hover-overlay {
+  position: absolute;
+  right: 0;
+  top: -1.5px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 100ms ease;
+}
+.comet-card:hover .aside-right-desktop .current-badge {
+  opacity: 0;
+}
+.comet-card:hover .aside-hover-overlay {
+  opacity: 1;
+  pointer-events: auto;
+}
+.archive-btn-desktop {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+.archive-btn-desktop:hover {
+  background: var(--archive-hover-bg);
+  color: var(--fg);
+}
+.archive-btn-desktop:active { opacity: 0.65; }
+
+/* Mobile right slot: Current badge + 28x28 archive button always visible together */
+.aside-right-mobile {
+  display: none;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.archive-btn-mobile {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+.archive-btn-mobile:active { opacity: 0.65; }
+
+.archive-confirm-btn {
+  height: 22px;
+  padding: 0 6.5px;
+  border-radius: 6px;
+  border: 1px solid rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.14);
+  color: var(--st-err);
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  font-family: var(--sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.archive-confirm-btn.permission {
+  border-color: rgba(217, 119, 6, 0.45);
+  background: rgba(217, 119, 6, 0.14);
+  color: var(--st-warn);
+}
+[data-theme="dark"] .archive-confirm-btn {
+  border-color: rgba(248, 113, 113, 0.52);
+  background: rgba(248, 113, 113, 0.22);
+}
+[data-theme="dark"] .archive-confirm-btn.permission {
+  border-color: rgba(245, 158, 11, 0.52);
+  background: rgba(245, 158, 11, 0.22);
+}
+.archive-confirm-btn.mobile {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+}
+.archive-confirm-btn:active { opacity: 0.65; }
+
+[data-device="mobile"] .aside-right-desktop { display: none; }
+[data-device="mobile"] .aside-right-mobile { display: flex; }
+
+.aside-sub-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  min-width: 0;
+}
+.aside-status-tag {
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.aside-row-facts {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Callout for Observation */
+.obs-box {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--sf-perm-bd);
+  background: var(--sf-perm-bg);
+  font-size: 12px;
+  line-height: 1.55;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.obs-title {
+  font-weight: 700;
+  color: var(--sf-perm-fg);
+}
+
+/* =========================================================================
+   3. Side Chat Internal Context Strip + Bring Back + Native Parent Hijack
+   ========================================================================= */
+.sidechat-frame {
+  background: var(--s0);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.sidechat-frame-hd {
+  padding: 8px 12px;
+  background: var(--s1);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.sidechat-body {
+  padding: 12px 14px;
+  min-height: 108px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.assistant-bubble-mini {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--s1);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+/* Exact companion-fork-quote-strip from client/companion/selection-bar.tsx */
+.fork-quote-wrap {
+  padding: 6px 14px;
+}
+.fork-quote-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--s1);
+}
+.fork-quote-bar {
+  width: 2.5px;
+  align-self: stretch;
+  border-radius: 2px;
+  background: var(--muted);
+  flex-shrink: 0;
+}
+.fork-quote-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.fork-quote-prefix {
+  color: var(--fg);
+  font-weight: 500;
+}
+.fork-quote-dismiss {
+  padding: 4px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+.fork-quote-dismiss:hover { background: var(--s2); color: var(--fg); }
+
+.composer-dock-mini {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--s0);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.composer-track-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.fake-composer-box {
+  border: 1px solid var(--border);
+  background: var(--s1);
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.hijack-log {
+  font-size: 11.5px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--sf-unr-bd);
+  background: var(--sf-unr-bg);
+  color: var(--sf-unr-fg);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* =========================================================================
+   4. Selection Floating Bar + PendingQuotesPill + PendingQuotePopover + Timeline
+   ========================================================================= */
+.assistant-selectable-box {
+  position: relative;
+  padding: 14px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--s0);
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--fg);
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+.assistant-selectable-box mark {
+  background: var(--mark-bg);
+  color: inherit;
+  border-radius: 3px;
+  padding: 1px 2px;
+}
+
+/* Exact Selection Bar CSS from client/host-compat/selection-overlay.ts */
+.selection-bar-anchor {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.selection-float-bar {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--s0);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  max-width: 100%;
+}
+.selection-float-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.sel-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 6px;
+  padding: 4px 9px;
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sel-btn.primary {
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+.sel-btn.secondary {
+  border: 1px solid var(--border);
+  background: var(--s1);
+  color: var(--fg);
+}
+.sel-btn.secondary:hover { background: var(--s2); }
+.sel-note-input {
+  width: 210px;
+  max-width: 100%;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-family: var(--sans);
+  font-size: 12px;
+  outline: none;
+  border: 1px solid var(--border);
+  background: var(--s1);
+  color: var(--fg);
+}
+
+/* Exact PendingQuotesPill CSS from client/companion/quote-pill.tsx */
+.pending-quote-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  max-width: 260px;
+  border-radius: 16px;
+  border: 1.5px solid var(--pill-run-bd);
+  background: var(--pill-run-bg);
+  color: var(--pill-run-fg);
+  padding: 0 6px 0 10px;
+  gap: 4px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+.pending-quote-pill:hover {
+  background: var(--pill-run-hbg);
+  border-color: var(--pill-run-hbd);
+}
+.pending-quote-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 1;
+  min-width: 0;
+  padding: 4px 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+}
+.pending-quote-main:active { opacity: 0.78; }
+.pending-quote-snippet {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pending-quote-close {
+  padding: 4px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.pending-quote-close:active { opacity: 0.65; }
+
+/* Exact PendingQuotePopover CSS from client/companion/quote-pill.tsx */
+.quote-popover {
+  width: 340px;
+  max-width: 100%;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--s0);
+  border: 1px solid var(--border);
+  box-shadow: var(--popover-shadow);
+  display: flex;
+  flex-direction: column;
+}
+[data-device="mobile"] .quote-popover {
+  width: 100%;
+  max-width: 390px;
+  border-radius: 16px 16px 12px 12px;
+  padding-bottom: 16px;
+}
+.quote-pop-head {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-bottom: 1px solid var(--border);
+}
+.quote-pop-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg);
+  font-size: 14px;
+  font-weight: 600;
+}
+.quote-pop-hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+.quote-pop-list {
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.quote-pop-card {
+  background: var(--s1);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 3px 8px 8px 3px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.quote-pop-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.quote-pop-source {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quote-pop-remove {
+  padding: 2px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+}
+.quote-pop-remove:hover { background: var(--s2); color: var(--fg); }
+.quote-pop-text {
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--fg);
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.quote-pop-note {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.quote-pop-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+}
+
+/* Exact CompactButton from client/ui-kit.tsx */
+.compact-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--s1);
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.compact-btn:hover { background: var(--s2); }
+.compact-btn.danger { color: var(--st-err); }
+.compact-btn.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+.compact-btn.primary:hover { filter: brightness(1.06); }
+[data-device="mobile"] .compact-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 6px 9px;
+}
+
+/* Simulated Composer Draft */
+.draft-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.draft-textarea {
+  width: 100%;
+  min-height: 78px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--s0);
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  line-height: 1.5;
+  outline: none;
+}
+.draft-textarea:focus { border-color: var(--accent); }
+
+/* Exact QuotedUserMessageCard CSS from client/companion/quoted-user-message.tsx */
+.timeline-stream {
+  background: var(--s0);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.quoted-user-outer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+  margin-bottom: 8px;
+}
+.quoted-user-bubble {
+  max-width: 90%;
+  min-width: 0;
+  background: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: 16px 4px 16px 16px;
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.quoted-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.quoted-block-card {
+  background: var(--s0);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 3px 8px 8px 3px;
+  padding: 6px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+}
+.quoted-block-card.expandable {
+  cursor: pointer;
+}
+.quoted-block-card.expandable:active {
+  opacity: 0.85;
+}
+.quoted-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.quoted-block-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent);
+}
+.quoted-block-tag {
+  font-size: 11px;
+  font-weight: 600;
+}
+.quoted-expand-hint {
+  font-size: 11px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.quoted-block-text {
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.quoted-block-text.clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.quoted-note-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding-top: 5px;
+  margin-top: 2px;
+  border-top: 1px solid var(--border);
+}
+.quoted-note-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  margin-top: 1px;
+  flex-shrink: 0;
+}
+.quoted-note-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.quoted-user-body {
+  font-size: 14px;
+  line-height: 21px;
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Toast */
+.toast-host {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  pointer-events: none;
+}
+.toast-item {
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: var(--fg);
+  color: var(--s0);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.22);
+  max-width: 360px;
+}
+[data-embedded="true"] .topbar { display: none; }
+[data-embedded="true"] .page { max-width: 100%; padding: 10px 12px 28px; }
+[data-embedded="true"] body { overflow-x: clip; }
+</style>
+</head>
+<body>
+<div class="page">
+  <!-- Sticky Header Controls -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon" id="brand-icon"></span>
+      <span class="brand-title">Prism · 模块 3 现状设计稿（旁聊与划词引用）</span>
+      <span class="badge-pill accent mono">v1.3.1</span>
+      <span class="badge-pill">100% 线上源码还原 · 零 emoji</span>
+    </div>
+    <div class="controls">
+      <div class="seg-group" role="group" aria-label="主题切换">
+        <button class="seg-btn active" type="button" data-set-theme="light">浅色 Light</button>
+        <button class="seg-btn" type="button" data-set-theme="dark">深色 Dark</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="视口布局">
+        <button class="seg-btn active" type="button" data-set-device="desktop">桌面 312px</button>
+        <button class="seg-btn" type="button" data-set-device="mobile">手机 Compact</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="运行态动效">
+        <button class="seg-btn active" type="button" data-set-effect="comet">极光 comet</button>
+        <button class="seg-btn" type="button" data-set-effect="subtle">柔和 subtle</button>
+        <button class="seg-btn" type="button" data-set-effect="breathe">呼吸 breathe</button>
+      </div>
+      <button class="ctrl-btn" type="button" id="btn-toggle-annotate">源码标注</button>
+    </div>
+  </header>
+
+  <!-- SECTION 1: StatusComposerPill 5 States & Priority Formula -->
+  <section class="section">
+    <div class="section-head">
+      <div class="section-title-wrap">
+        <span class="section-num">01</span>
+        <h2 class="section-title">StatusComposerPill 全部 5 态与文案优先级公式</h2>
+      </div>
+      <span class="section-sub">不透明预混实底防聊天透底 · 悬停查看真实 hover 色 · 24 层 SVG 极光流光</span>
+    </div>
+    <div class="section-body">
+      <div class="chat-backdrop-stage">
+        <div class="chat-backdrop-text" aria-hidden="true">
+          buildThreePartForkContext() 在 agent.open 钩子读取 metadata["paseo-companion.fork-seq"]，当未传 forkSeq 时按父会话最新时间线构建三段式分叉上下文并异步持久化 forkSeq 游标。浮动输入栏胶囊直接悬浮在滚动的聊天消息上方，必须使用 blendOverSurface() 预混为 100% 不透明十六进制实底，防止底层文字与代码片段透出干扰识别。Running 态保持 1px 透明边框并叠加 1B 极光双弧 24 层逆向 Alpha 合成丝光。
+        </div>
+        <div class="pill-showcase-row" id="five-state-pills"></div>
+      </div>
+      <span class="spec-note">client/status/status-pill.tsx:38-421 · client/status/comet-border.tsx:74-126 · client/host-compat/overlay-host.ts:181-389</span>
+
+      <div class="sub-panel">
+        <div class="sub-panel-title">
+          <span>文案优先级公式模拟器（formatSideChatPillPresentation）</span>
+          <span class="section-sub mono">creating &gt; permission &gt; error &gt; running &gt; unread &gt; idle</span>
+        </div>
+        <div class="sim-grid" id="priority-controls"></div>
+        <div class="sim-result-bar">
+          <div id="priority-pill-mount"></div>
+          <span class="section-sub" id="priority-trace"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 2: SideChatListPopover Desktop (312px) and Mobile (Compact) -->
+  <section class="section">
+    <div class="section-head">
+      <div class="section-title-wrap">
+        <span class="section-num">02</span>
+        <h2 class="section-title">SideChatListPopover 桌面（312px）切换为手机（Compact 底栏）</h2>
+      </div>
+      <div class="controls">
+        <span class="badge-pill mono" id="parent-seq-badge">主会话 seq #42</span>
+        <button class="ctrl-btn" type="button" id="btn-advance-parent-seq">推进父会话 +1</button>
+        <button class="ctrl-btn" type="button" id="btn-reset-sidechats">重置 7 条默认旁聊</button>
+      </div>
+    </div>
+    <div class="section-body">
+      <div class="grid-popover-layout">
+        <div class="popover-stage">
+          <div class="sidechat-popover" id="sidechat-popover">
+            <div class="mobile-sheet-chrome"><div class="mobile-sheet-handle"></div></div>
+            <div class="pop-header-bar" id="sidechat-pop-header"></div>
+            <div class="pop-list" id="sidechat-pop-list"></div>
+            <div class="pop-footer-compact" id="sidechat-pop-footer"></div>
+          </div>
+          <span class="spec-note">client/companion/model.ts:123-260 · client/companion/pill.tsx:159-890 · index.server.ts:172-220, 691-698 · CometCardFrame rx=9</span>
+        </div>
+
+        <div class="sub-panel">
+          <div class="sub-panel-title">
+            <span>交互说明与四类副文本覆盖</span>
+            <span class="badge-pill" id="popover-mode-badge">当前：桌面 312px</span>
+          </div>
+          <div class="section-sub" style="line-height:1.6">
+            <div>1. <strong>桌面态</strong>：顶部标题栏显示「旁聊 · N + 清理空旁聊 + 新建」；行内悬停时自动隐藏「当前」绿标，原地替换为 <code>22×22</code> 归档图标。</div>
+            <div>2. <strong>手机态</strong>：点击顶部「手机 Compact」切换，隐藏顶栏并出现底栏（有空壳时显示「清理空旁聊（K）」，无空壳时显示「共 N 条旁聊」+ 右侧「新旁聊」）；行内同时常显「当前」绿标与 <code>28×28</code> 归档图标。</div>
+            <div>3. <strong>四类副文本</strong>：运行/待审批/出错（<code>模型 · 时间</code>）、历史对话（<code>模型 · 时间</code>，默认第 7 条 <code>idle</code> 非空行，标题字重 <code>400</code>）、空引用旁聊（<code>针对「…」 · 时间</code>）、空普通旁聊（<code>尚未发消息 · 时间</code>）；运行态调用 <code>messages.ts:196-213</code> <code>formatRelativeTime</code>（<code>Intl.RelativeTimeFormat("zh-CN", { numeric: "auto" })</code>，无空格如「1分钟前」「昨天」）。</div>
+            <div>4. <strong>选中态</strong>：点击任意旁聊切换 Explorer 当前活跃项（<code>CometCardFrame</code> 左侧 <code>2.5px</code> 圆角选中条 + 抬升阴影）；选中「新回复」自动清未读。</div>
+          </div>
+          <div class="obs-box">
+            <div class="obs-title">P1-1 体验闭环：空旁聊防重复用 + 归档护栏 + forkSeqKey 强一致</div>
+            <div>1. <strong>基于 forkSeq 的空旁聊防重复用</strong>：通过「+ 新建 / + 新旁聊」、<code>/side</code> 或 <code>Mod+Alt+A</code>（已退役冗余 <code>/btw</code> 别名）发起无引用且无初始问题的旁聊时，<code>findReusableEmptySideChat</code> 校验同父会话下未归档、<code>idle</code>、无消息、无 <code>forkQuote</code> 且 <code>forkSeq &gt;= parentLatestSeq</code> 的空旁聊；命中即聚焦复用并弹轻提示。点击上方「推进父会话 +1」模拟主会话推进新消息后，旧空壳 <code>forkSeq</code> 落后，此时再点「+ 新建」会按最新上下文创建新旁聊；划词「问旁聊」或带初始提问始终新建。</div>
+            <div>2. <strong>运行/待审批态 3.5 秒归档护栏</strong>：<code>idle</code> / <code>unread</code> / <code>error</code> 保持一键顺滑归档；对 <code>running</code>（运行中）或 <code>permission</code>（待审批）点击归档时，<code>isSideChatArchiveGuarded</code> 触发 3.5 秒内联高亮「确认归档」按钮与提示，3.5 秒内再次点击才执行归档。</div>
+            <div>3. <strong>服务端 forkSeqKey 同步落定</strong>：<code>index.server.ts</code> 的 <code>agent.open.before</code> 通过 <code>persistForkCursorBounded</code>（350ms 安全超时与异常兜底）同步等待补写 <code>forkSeqKey</code>，消除异步火忘竞态且不永久阻塞 <code>open</code>。</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 3: Side Chat Internal Context Strip + Bring Back + Native Parent Return Hijack -->
+  <section class="section">
+    <div class="section-head">
+      <div class="section-title-wrap">
+        <span class="section-num">03</span>
+        <h2 class="section-title">旁聊内部专属态：「引用自：」条 + 带回主会话 + Web 原生返回劫持</h2>
+      </div>
+      <span class="section-sub">selection-bar.tsx:385-459 · pill.tsx:736-898 · composer-bridge.ts:143-240</span>
+    </div>
+    <div class="section-body">
+      <div class="grid-2">
+        <!-- State A: Before first message with forkQuote -->
+        <div class="sidechat-frame">
+          <div class="sidechat-frame-hd">
+            <span>态 A：未发消息且带 forkQuote（右侧 Explorer 旁聊）</span>
+            <button class="ctrl-btn" type="button" id="btn-restore-quote-strip" style="display:none">恢复引用条</button>
+          </div>
+          <div class="sidechat-body">
+            <div class="section-sub" style="text-align:center;padding:12px 0">尚未发出首条消息 · 已按 forkSeq=42 继承父会话上下文</div>
+          </div>
+          <div class="fork-quote-wrap" id="fork-quote-wrap">
+            <div class="fork-quote-strip">
+              <div class="fork-quote-bar"></div>
+              <div class="fork-quote-text">
+                <span class="fork-quote-prefix">引用自：</span>当 rawForkSeq == null 且 forkResult.maxSeq &gt; 0 时，服务端在 agent.open 钩子中异步写入 metadata[forkSeqKey] 固化本次分叉上下文游标，因此主会话继续推进后旧空壳上下文不再同步更新。
+              </div>
+              <button class="fork-quote-dismiss" type="button" id="btn-dismiss-quote-strip" title="隐藏引用提示" aria-label="隐藏引用提示"></button>
+            </div>
+          </div>
+          <div class="composer-dock-mini">
+            <div class="composer-track-row" id="sidechat-track-empty"></div>
+            <div class="fake-composer-box">
+              <span>针对这段实现继续追问…</span>
+              <span class="mono" style="font-size:10.5px">无回复时不显示「带回主会话」</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- State B: After assistant reply -->
+        <div class="sidechat-frame">
+          <div class="sidechat-frame-hd">
+            <span id="sidechat-stateb-title">态 B：已有助手回复（「带回主会话」出现 · 原生返回已劫持）</span>
+            <span class="badge-pill">hasReply = true</span>
+          </div>
+          <div class="sidechat-body">
+            <div class="assistant-bubble-mini" id="sidechat-reply-text">结论：防重复创建空旁聊时，仅当空旁聊满足（1）无 forkQuote、（2）status=idle 且无消息、（3）metadata.forkSeq 等于主会话最新 seq 才可直接复用；否则应归档旧空壳并新建最新上下文分叉。</div>
+            <div id="hijack-feedback-slot"></div>
+          </div>
+          <div class="composer-dock-mini">
+            <div class="composer-track-row" id="sidechat-track-replied"></div>
+            <div class="fake-composer-box">
+              <span>继续在旁聊中讨论…</span>
+              <span class="mono" style="font-size:10.5px">点「带回主会话」写入模块 04 待发送引用</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <span class="spec-note">client/companion/selection-bar.tsx:385-459 · client/companion/pill.tsx:764-898 · client/host-compat/composer-bridge.ts:143-240</span>
+    </div>
+  </section>
+
+  <!-- SECTION 4: Selection Bar -> PendingQuotesPill & Popover -> QuotedUserMessageCard -->
+  <section class="section">
+    <div class="section-head">
+      <div class="section-title-wrap">
+        <span class="section-num">04</span>
+        <h2 class="section-title">划词引用 / 批注 → 待发送引用弹窗 → 时间线引用气泡 完整链路</h2>
+      </div>
+      <div class="controls">
+        <div class="seg-group" role="group" aria-label="划词条场景">
+          <button class="seg-btn active" type="button" data-set-selmode="main">主会话划词条</button>
+          <button class="seg-btn" type="button" data-set-selmode="side">旁聊内划词条</button>
+        </div>
+      </div>
+    </div>
+    <div class="section-body">
+      <!-- 4A: Web Selection Floating Bar -->
+      <div class="sub-panel">
+        <div class="sub-panel-title">
+          <span>4A. Web 划词浮动条（支持直接点下方常驻条，或在消息中真实划词 ≥2 字）</span>
+          <span class="section-sub" id="sel-mode-desc">当前：主会话 [引用][批注][问旁聊]</span>
+        </div>
+        <div class="selection-bar-anchor">
+          <div class="selection-float-bar" id="selection-float-bar" data-testid="paseo-selection-cite-bar"></div>
+        </div>
+        <div class="assistant-selectable-box" id="assistant-selectable-box">
+          在 Web 端选中助手消息内任意两个及以上字符后，浮条出现在选区正上方。点击「批注」会<strong>原地保留第一行按钮并在下方展开 210px 单行输入框 + 添加 ↵</strong>：<mark id="default-marked-quote">划词引用优先调用 Paseo 原生 composer.addAttachment({ sourceId: "cite" })，仅当目标输入框暂不可用或锁定时降级进入 PendingQuotesPill 蓝胶囊暂存队列。</mark> 你也可以直接用鼠标在这段文字里拖选任意句子试试。
+        </div>
+        <span class="spec-note">client/host-compat/selection-overlay.ts:78-312 · client/companion/selection-bar.tsx:250-383 · 非 Web 移动端由 client/companion/quick-quote.tsx 接管</span>
+      </div>
+
+      <!-- 4B & 4C Grid -->
+      <div class="grid-2">
+        <!-- 4B: PendingQuotesPill + PendingQuotePopover + Composer Draft -->
+        <div class="sub-panel">
+          <div class="sub-panel-title">
+            <span>4B. PendingQuotesPill（1.5px 蓝胶囊）与 PendingQuotePopover</span>
+            <button class="ctrl-btn" type="button" id="btn-reset-quotes">恢复样例引用</button>
+          </div>
+          <div class="composer-track-row" id="pending-pill-mount"></div>
+          <div id="quote-popover-mount"></div>
+          <div class="draft-box">
+            <div class="section-sub">主会话输入框草稿（在存在待发送引用时按 Enter 将自动拦截并插入引用，再点「发送至时间线」预览气泡）：</div>
+            <textarea class="draft-textarea" id="main-draft-textarea" placeholder="输入你的补充问题，或先点上方「插入到输入框」…"></textarea>
+            <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
+              <button class="ctrl-btn" type="button" id="btn-clear-draft">清空草稿</button>
+              <button class="compact-btn primary" type="button" id="btn-send-to-timeline">发送至时间线</button>
+            </div>
+          </div>
+          <span class="spec-note">client/companion/quote-pill.tsx:99-487 · client/companion/pending-quotes.ts · client/ui-kit.tsx:15-98</span>
+        </div>
+
+        <!-- 4C: QuotedUserMessageCard Timeline Bubbles -->
+        <div class="sub-panel">
+          <div class="sub-panel-title">
+            <span>4C. QuotedUserMessageCard 时间线引用气泡</span>
+            <span class="section-sub">右对齐 surface2 (16/4/16/16) · 超 90 字或换行可展开/收起</span>
+          </div>
+          <div class="timeline-stream" id="timeline-stream"></div>
+          <span class="spec-note">client/companion/quoted-user-message.tsx:9-180 · shared/aside-title.ts:28-52</span>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div class="toast-host" id="toast-host" aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* =========================================================================
+     1. Exact 16x16 / 1.35px SVG Icon Set from shared/icons.ts (Zero Emoji)
+     ========================================================================= */
+  const STROKE_ATTRS = 'stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"';
+  const ICON_BODIES = {
+    sideChat:
+      `<path ${STROKE_ATTRS} d="M2.25 3.65A1.9 1.9 0 0 1 4.15 1.75h7.7a1.9 1.9 0 0 1 1.9 1.9v5.9a1.9 1.9 0 0 1-1.9 1.9H6.45L3.1 14c-.34.26-.85.02-.85-.41V3.65Z"/>` +
+      `<path ${STROKE_ATTRS} d="M5.25 5.45h5.5"/>` +
+      `<path ${STROKE_ATTRS} d="M5.25 8.15h3.5"/>`,
+    quote:
+      `<path ${STROKE_ATTRS} d="M2.5 2.75v10.5"/>` +
+      `<path ${STROKE_ATTRS} d="M6 4.5h7.5"/>` +
+      `<path ${STROKE_ATTRS} d="M6 8h6"/>` +
+      `<path ${STROKE_ATTRS} d="M6 11.5h4.25"/>`,
+    note:
+      `<path ${STROKE_ATTRS} d="M11 2.25a1.45 1.45 0 0 1 2.05 0l.7.7a1.45 1.45 0 0 1 0 2.05L6.25 12.5 2.5 13.4l.9-3.75 7.6-7.4Z"/>`,
+    bringBack:
+      `<path ${STROKE_ATTRS} d="M5.6 3.75 2.25 7.1l3.35 3.35"/>` +
+      `<path ${STROKE_ATTRS} d="M2.25 7.1h7.25a4 4 0 0 1 4 4V13"/>`,
+    insertDraft:
+      `<path ${STROKE_ATTRS} d="M13.25 3.5v4a2.25 2.25 0 0 1-2.25 2.25H3"/>` +
+      `<path ${STROKE_ATTRS} d="M6 6.75 3 9.75l3 3"/>`,
+    plus:
+      `<path ${STROKE_ATTRS} d="M8 2.75v10.5M2.75 8h10.5"/>`,
+    archive:
+      `<rect ${STROKE_ATTRS} x="2" y="2.75" width="12" height="3" rx="1"/>` +
+      `<path ${STROKE_ATTRS} d="M3.25 5.75v6.5A1.25 1.25 0 0 0 4.5 13.5h7a1.25 1.25 0 0 0 1.25-1.25v-6.5"/>` +
+      `<path ${STROKE_ATTRS} d="M6.25 9h3.5"/>`,
+    close:
+      `<path ${STROKE_ATTRS} d="M3.75 3.75 12.25 12.25M12.25 3.75 3.75 12.25"/>`,
+    trash:
+      `<path ${STROKE_ATTRS} d="M2.75 4.25h10.5"/>` +
+      `<path ${STROKE_ATTRS} d="M5.75 4.25V3a.85.85 0 0 1 .85-.85h2.8a.85.85 0 0 1 .85.85v1.25"/>` +
+      `<path ${STROKE_ATTRS} d="M4 4.25l.7 8.4a1.2 1.2 0 0 0 1.2 1.1h4.2a1.2 1.2 0 0 0 1.2-1.1l.7-8.4"/>`,
+    send:
+      `<path ${STROKE_ATTRS} d="M13.75 2.25 7.35 8.65"/>` +
+      `<path ${STROKE_ATTRS} d="M13.75 2.25 9.75 13.75 7.35 8.65 2.25 6.25 13.75 2.25Z"/>`,
+    subagent:
+      `<circle ${STROKE_ATTRS} cx="4.25" cy="3.5" r="1.65"/>` +
+      `<circle ${STROKE_ATTRS} cx="4.25" cy="12.5" r="1.65"/>` +
+      `<circle ${STROKE_ATTRS} cx="11.75" cy="8" r="1.65"/>` +
+      `<path ${STROKE_ATTRS} d="M4.25 5.15v5.7"/>` +
+      `<path ${STROKE_ATTRS} d="M4.25 5.5c0 1.6 1.25 2.5 3.1 2.5h2.75"/>`,
+  };
+
+  function iconSvg(name, size) {
+    const dim = size || 14;
+    const body = ICON_BODIES[name] || "";
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${dim}" height="${dim}" viewBox="0 0 16 16" fill="none" aria-hidden="true" style="display:block;flex-shrink:0">${body}</svg>`;
+  }
+
+  /* =========================================================================
+     2. Exact 24-Layer 1B Aurora Hairline SVG Generator
+        Ported verbatim from client/status/comet-border.tsx & overlay-host.ts
+     ========================================================================= */
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function lerpHex(h1, h2, t) {
+    const parse = (h) => [
+      parseInt(h.slice(1, 3), 16),
+      parseInt(h.slice(3, 5), 16),
+      parseInt(h.slice(5, 7), 16),
+    ];
+    const [r1, g1, b1] = parse(h1);
+    const [r2, g2, b2] = parse(h2);
+    const ch = (x) => Math.max(0, Math.min(255, Math.round(x))).toString(16).padStart(2, "0");
+    return `#${ch(lerp(r1, r2, t))}${ch(lerp(g1, g2, t))}${ch(lerp(b1, b2, t))}`;
+  }
+  function sampleStops(stops, t) {
+    const clamped = Math.max(0, Math.min(1, t));
+    const scaled = clamped * (stops.length - 1);
+    const idx = Math.min(stops.length - 2, Math.floor(scaled));
+    return lerpHex(stops[idx], stops[idx + 1], scaled - idx);
+  }
+  function buildInverseAlphaSilkLayers(lightStops, darkStops, steps, headWidth, tailScale) {
+    const out = [];
+    let prevTarget = 0;
+    for (let idx = 0; idx < steps; idx += 1) {
+      const u = (idx + 1) / steps;
+      const target = 0.03 + Math.pow(u, 1.98) * 0.93;
+      const layerAlpha = Math.max(0.025, Math.min(0.95, (target - prevTarget) / Math.max(0.035, 1 - prevTarget)));
+      prevTarget = target;
+      const tailFrac = idx / (steps - 1);
+      const ratio = +Math.pow(1 - tailFrac * 0.90, 1.16).toFixed(4);
+      const width = +(headWidth * (tailScale + (1 - tailScale) * tailFrac)).toFixed(2);
+      out.push({
+        ratio: Math.max(0.05, ratio),
+        opacity: +layerAlpha.toFixed(3),
+        width,
+        lightColor: sampleStops(lightStops, tailFrac),
+        darkColor: sampleStops(darkStops, tailFrac),
+      });
+    }
+    return out;
+  }
+
+  const COMET_LAYERS = buildInverseAlphaSilkLayers(
+    ["#818cf8", "#3b82f6", "#2563eb", "#0ea5e9", "#06b6d4"],
+    ["#818cf8", "#60a5fa", "#38bdf8", "#67e8f9", "#f0f9ff"],
+    12, 0.95, 0.45
+  );
+  const DUAL_ECHO_LAYERS = buildInverseAlphaSilkLayers(
+    ["#c4b5fd", "#a5b4fc", "#818cf8", "#60a5fa", "#38bdf8"],
+    ["#a78bfa", "#818cf8", "#93c5fd", "#bae6fd", "#eef2ff"],
+    12, 0.75, 0.45
+  );
+
+  function createCometSvgNode(options) {
+    const svgNs = "http://www.w3.org/2000/svg";
+    const subtle = options.effectMode === "subtle";
+    const effectiveDur = subtle ? +(options.durSec * 1.45).toFixed(2) : options.durSec;
+    const opacityScale = subtle ? 0.62 : 1;
+    const inset = options.insetPx !== undefined ? options.insetPx : -0.75;
+    const radius = String(Math.max(0, options.rx - Math.abs(inset)));
+    const span = inset === 0 ? "100%" : `calc(100% ${inset < 0 ? "+" : "-"} ${2 * Math.abs(inset)}px)`;
+    const primaryLen = Math.max(30, Math.min(40, Math.round(options.lenPct * 0.7)));
+    const echoLen = Math.max(22, Math.round(primaryLen * 0.72));
+
+    const svg = document.createElementNS(svgNs, "svg");
+    svg.setAttribute("data-paseo-comet-overlay", subtle ? "subtle" : "1");
+    svg.setAttribute("aria-hidden", "true");
+    svg.style.position = "absolute";
+    svg.style.inset = `${inset}px`;
+    svg.style.width = span;
+    svg.style.height = span;
+    svg.style.pointerEvents = "none";
+    svg.style.overflow = "visible";
+    svg.style.zIndex = "2";
+    svg.style.setProperty("--pc-dur", `${effectiveDur}s`);
+
+    const track = document.createElementNS(svgNs, "rect");
+    track.setAttribute("x", "0");
+    track.setAttribute("y", "0");
+    track.setAttribute("width", "100%");
+    track.setAttribute("height", "100%");
+    track.setAttribute("rx", radius);
+    track.setAttribute("ry", radius);
+    track.setAttribute("fill", "none");
+    track.setAttribute("stroke", options.dark ? "rgba(125, 211, 252, 0.11)" : "rgba(99, 102, 241, 0.10)");
+    track.setAttribute("stroke-width", "0.85");
+    svg.appendChild(track);
+
+    const appendSilkArc = (layers, arcLen, phaseOffsetPct, arcOpacityMul) => {
+      for (let idx = 0; idx < layers.length; idx += 1) {
+        const layer = layers[idx];
+        const segLen = +(arcLen * layer.ratio).toFixed(2);
+        const gap = +(100 - segLen).toFixed(2);
+        const leadShift = arcLen - segLen + phaseOffsetPct;
+        const delaySec = -((leadShift / 100) * effectiveDur);
+        const rect = document.createElementNS(svgNs, "rect");
+        rect.setAttribute("class", "pc-comet-seg");
+        rect.setAttribute("fill", "none");
+        rect.setAttribute("stroke-linecap", "round");
+        rect.setAttribute("x", "0");
+        rect.setAttribute("y", "0");
+        rect.setAttribute("width", "100%");
+        rect.setAttribute("height", "100%");
+        rect.setAttribute("rx", radius);
+        rect.setAttribute("ry", radius);
+        rect.setAttribute("pathLength", "100");
+        rect.setAttribute("stroke", options.dark ? layer.darkColor : layer.lightColor);
+        rect.setAttribute("stroke-opacity", String(+(layer.opacity * arcOpacityMul * opacityScale).toFixed(3)));
+        rect.setAttribute("stroke-width", String(layer.width));
+        rect.setAttribute("stroke-dasharray", `${segLen} ${gap}`);
+        rect.style.animationDelay = `${delaySec.toFixed(5)}s`;
+        svg.appendChild(rect);
+      }
+    };
+
+    appendSilkArc(COMET_LAYERS, primaryLen, 0, 1);
+    appendSilkArc(DUAL_ECHO_LAYERS, echoLen, 50 + primaryLen - echoLen, 0.72);
+    return svg;
+  }
+
+  function createCardBreatheRing(rx, dark, insetPx) {
+    const ring = document.createElement("div");
+    ring.setAttribute("aria-hidden", "true");
+    ring.setAttribute("data-pc-breathe", dark ? "dark" : "light");
+    ring.style.position = "absolute";
+    ring.style.inset = `${insetPx}px`;
+    ring.style.pointerEvents = "none";
+    ring.style.zIndex = "2";
+    ring.style.borderRadius = `${rx}px`;
+    ring.style.border = `1.5px solid ${dark ? "#60a5fa" : "#2563eb"}`;
+    return ring;
+  }
+
+  /* =========================================================================
+     3. Exact Text Helpers from client/companion/quote-format.ts & model.ts
+     ========================================================================= */
+  /* Exact formatRelativeTime from client/companion/messages.ts:196-213 (runtime used by pill.tsx:278) */
+  function formatRelativeTime(input, nowMs) {
+    const now = typeof nowMs === "number" ? nowMs : Date.now();
+    const timestamp = input == null ? NaN : new Date(input).getTime();
+    const seconds = Math.floor(Math.max(0, now - timestamp) / 1000);
+    if (!Number.isFinite(seconds) || seconds < 45) return "刚刚";
+    const format = typeof Intl !== "undefined" && typeof Intl.RelativeTimeFormat === "function"
+      ? new Intl.RelativeTimeFormat("zh-CN", { numeric: "auto" })
+      : null;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) {
+      const val = Math.max(1, minutes);
+      return format ? format.format(-val, "minute") : `${val}分钟前`;
+    }
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return format ? format.format(-hours, "hour") : `${hours}小时前`;
+    const days = Math.floor(hours / 24);
+    if (days < 30) return format ? format.format(-days, "day") : (days === 1 ? "昨天" : `${days}天前`);
+    const months = Math.floor(days / 30);
+    return format ? format.format(-months, "month") : `${months}个月前`;
+  }
+
+  function truncateCodePoints(text, maxChars) {
+    const chars = Array.from(text);
+    if (chars.length <= maxChars) return { text, truncated: false };
+    return { text: chars.slice(0, maxChars).join("") + "…", truncated: true };
+  }
+
+  function stripMarkdownForPreview(text) {
+    return text
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/^#{1,6}\s+/gm, "")
+      .replace(/^>\s?/gm, "")
+      .replace(/(\*\*|__|~~)/g, "")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function singleLineQuotePreview(text, maxChars) {
+    const flat = text.replace(/\s+/g, " ").trim();
+    return truncateCodePoints(flat, maxChars || 22).text;
+  }
+
+  function formatPendingQuotesForSend(quotes, userText) {
+    const sections = [];
+    for (let idx = 0; idx < quotes.length; idx += 1) {
+      const item = quotes[idx];
+      const cleanQuote = item.quote.trimEnd();
+      if (!cleanQuote) continue;
+      const cleanNote = (item.note || "").trim();
+      const block = cleanQuote.split(/\r?\n/).map((line) => `> ${line}`).join("\n");
+      sections.push(cleanNote ? `${block}\n批注：${cleanNote}` : block);
+    }
+    const cleanUser = (userText || "").replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd();
+    if (sections.length === 0) return cleanUser;
+    if (!cleanUser) return sections.join("\n\n");
+    return `${sections.join("\n\n")}\n\n${cleanUser}`;
+  }
+
+  function parseQuotePrefix(rawText) {
+    const lines = rawText.replace(/\r\n/g, "\n").split("\n");
+    const quotes = [];
+    let idx = 0;
+    const skipBlank = () => { while (idx < lines.length && !lines[idx].trim()) idx += 1; };
+    skipBlank();
+    while (idx < lines.length && /^>[ \t]/.test(lines[idx])) {
+      if (/^>\s*(?:[=<>]|[+-]?(?:\d|\.\d))/.test(lines[idx])) break;
+      const block = [];
+      while (idx < lines.length && /^>(?:[ \t]|$)/.test(lines[idx])) {
+        block.push(lines[idx].replace(/^>[ \t]?/, ""));
+        idx += 1;
+      }
+      const quote = block.join("\n").trimEnd();
+      if (!quote) return null;
+      skipBlank();
+      const noteMatch = lines[idx] ? lines[idx].trim().match(/^(?:批注|Note)\s*[:：]\s*(.*)$/i) : null;
+      if (noteMatch) idx += 1;
+      quotes.push(noteMatch && noteMatch[1] ? { quote, note: noteMatch[1] } : { quote });
+      skipBlank();
+    }
+    return quotes.length ? { quotes, body: lines.slice(idx).join("\n").trimEnd(), rawText } : null;
+  }
+
+  /* Exact formatSideChatPillPresentation from client/status/model.ts */
+  function formatSideChatPillPresentation(counts) {
+    if (counts.creating) {
+      return { label: "创建旁聊…", tone: "running", rule: "瞬态 creating === true -> running" };
+    }
+    if (counts.permission > 0) {
+      return {
+        label: counts.total > 1 ? `旁聊 ${counts.total} · ${counts.permission} 待审批` : "旁聊 · 待审批",
+        tone: "permission",
+        rule: "优先级 1: permission > 0 -> permission (1.25px)",
+      };
+    }
+    if (counts.error > 0) {
+      return {
+        label: counts.total > 1 ? `旁聊 ${counts.total} · ${counts.error} 出错` : "旁聊 · 出错",
+        tone: "error",
+        rule: "优先级 2: error > 0 -> error (1.25px)",
+      };
+    }
+    if (counts.running > 0) {
+      const insetLabel = state.device === "mobile" ? "-0.5" : "0";
+      const runSuffix = state.effectMode === "breathe"
+        ? "1px 呼吸态 2.1s（无双层边框）"
+        : state.effectMode === "subtle"
+          ? `1px + 24层柔和流光 insetPx=${insetLabel}`
+          : `1px + 24层SVG极光 insetPx=${insetLabel}`;
+      return {
+        label: counts.total > 1 ? `旁聊 · ${counts.running}/${counts.total} 运行中` : "旁聊 · 运行中",
+        tone: "running",
+        rule: `优先级 3: running > 0 -> running (${runSuffix})`,
+      };
+    }
+    if (counts.unread > 0) {
+      return {
+        label: counts.total > 1 ? `旁聊 ${counts.total} · ${counts.unread} 新回复` : "旁聊 · 新回复",
+        tone: "unread",
+        rule: "优先级 4: unread > 0 -> unread (1.25px)",
+      };
+    }
+    return {
+      label: counts.total > 0 ? `旁聊 · ${counts.total}` : "旁聊",
+      tone: "idle",
+      rule: counts.total > 0 ? "兜底 idle (total > 0 -> 旁聊 · N, 1px)" : "兜底 idle (total === 0 -> 旁聊, 1px)",
+    };
+  }
+
+  /* =========================================================================
+     4. App State
+     ========================================================================= */
+  function initialSideChats() {
+    const now = Date.now();
+    return [
+      {
+        id: "sc-1",
+        title: "排查 forkSeq 游标持久化时机",
+        liveStatus: "running",
+        stateGroup: "active",
+        model: "claude-sonnet-4",
+        updatedAt: now - 10 * 1000,
+        isEmpty: false,
+        forkQuote: null,
+        forkSeq: 39,
+      },
+      {
+        id: "sc-2",
+        title: "确认归档前 timeline 复核边界",
+        liveStatus: "permission",
+        stateGroup: "attention",
+        model: "claude-sonnet-4",
+        updatedAt: now - 90 * 1000,
+        isEmpty: false,
+        forkQuote: null,
+        forkSeq: 40,
+      },
+      {
+        id: "sc-3",
+        title: "核对双语翻译键与复数规则",
+        liveStatus: "unread",
+        stateGroup: "idle",
+        model: "gpt-5.4",
+        updatedAt: now - 6 * 60 * 1000,
+        isEmpty: false,
+        forkQuote: null,
+        forkSeq: 38,
+      },
+      {
+        id: "sc-4",
+        title: "分析旧版 selection 选区兼容失败",
+        liveStatus: "error",
+        stateGroup: "attention",
+        model: "gpt-5.4",
+        updatedAt: now - 3 * 60 * 1000,
+        isEmpty: false,
+        forkQuote: null,
+        forkSeq: 37,
+      },
+      {
+        id: "sc-5",
+        title: "buildThreePartForkContext 截断",
+        liveStatus: "idle",
+        stateGroup: "idle",
+        model: "claude-sonnet-4",
+        updatedAt: now - 20 * 1000,
+        isEmpty: true,
+        forkQuote: "buildThreePartForkContext 读取 metadata[forkSeqKey] 并构建三段式分叉上下文",
+        forkSeq: 40,
+      },
+      {
+        id: "sc-6",
+        title: "",
+        liveStatus: "idle",
+        stateGroup: "idle",
+        model: "claude-sonnet-4",
+        updatedAt: now - 5 * 1000,
+        isEmpty: true,
+        forkQuote: null,
+        forkSeq: 42,
+      },
+      {
+        id: "sc-7",
+        title: "复盘 composer 附件与降级边界",
+        liveStatus: "idle",
+        stateGroup: "idle",
+        model: "gpt-5.4",
+        updatedAt: now - 26 * 60 * 60 * 1000,
+        isEmpty: false,
+        forkQuote: null,
+        forkSeq: 31,
+      },
+    ];
+  }
+
+  function initialPendingQuotes() {
+    return [
+      {
+        id: "pq-1",
+        quote: "划词引用优先调用 Paseo 原生 composer.addAttachment({ sourceId: \"cite\" })，仅当目标输入框暂不可用或锁定时降级进入 PendingQuotesPill 蓝胶囊暂存队列。",
+        note: "核实 Web 端按 Enter 拦截后不会触发重复发送",
+        sourceKind: undefined,
+        sourceLabel: undefined,
+      },
+      {
+        id: "pq-2",
+        quote: "结论：防重复创建空旁聊时，仅当空旁聊满足无 forkQuote、idle 且无消息、且 metadata.forkSeq 等于主会话最新 seq 才可直接复用。",
+        note: undefined,
+        sourceKind: "side-chat",
+        sourceLabel: "排查 forkSeq 游标持久化时机",
+      },
+    ];
+  }
+
+  function initialTimelineMessages() {
+    return [
+      {
+        id: "tm-1",
+        quotes: [
+          {
+            quote: "statusPillPalette 通过 blendOverSurface 将半透明色预混为 100% 不透明实底。",
+            note: "确认深色模式 surface0=#14151a 下的悬停对比度",
+          },
+        ],
+        body: "帮我顺便核对一下 1.25px 边框在 Retina 屏上的渲染清晰度。",
+      },
+      {
+        id: "tm-2",
+        quotes: [
+          {
+            quote: "当旁聊首次触发服务端 agent.open 钩子时，index.server.ts:620-647 会读取 request.metadata[\"paseo-companion.fork-seq\"]。\n若创建时未传入 forkSeq（例如点击弹窗里的 + 新建按钮），服务端会拉取父会话当前最新时间线构建三段式上下文，并在 rawForkSeq == null && forkResult.maxSeq > 0 时异步写回 metadata[forkSeqKey] 固化截断点。",
+            note: "这段超过 90 字且含换行，点击卡片本身可展开或收起",
+          },
+          {
+            quote: "桌面端 hover 旁聊行时隐藏「当前」绿标，原地替换为 22×22 归档图标；手机端则同时常显「当前」绿标与 28×28 归档图标。",
+          },
+        ],
+        body: "以上两条引用合并进同一条用户消息气泡，请据此给出下一轮迭代拆分建议。",
+      },
+    ];
+  }
+
+  const state = {
+    theme: "light",
+    device: "desktop",
+    effectMode: "comet",
+    annotate: false,
+    priority: { total: 4, permission: 0, error: 0, running: 1, unread: 1, creating: false },
+    sideChats: initialSideChats(),
+    activeSideChatId: "sc-1",
+    parentLatestSeq: 42,
+    pendingArchiveId: null,
+    pendingArchiveTimer: null,
+    emptySpawnSeq: 1,
+    quoteStripDismissed: false,
+    hijackReturned: false,
+    selMode: "main",
+    selNoteOpen: false,
+    selQuoteText: "划词引用优先调用 Paseo 原生 composer.addAttachment({ sourceId: \"cite\" })，仅当目标输入框暂不可用或锁定时降级进入 PendingQuotesPill 蓝胶囊暂存队列。",
+    pendingQuotes: initialPendingQuotes(),
+    quotePopoverOpen: true,
+    timelineMessages: initialTimelineMessages(),
+    expandedQuotes: {},
+  };
+
+  /* =========================================================================
+     5. Toast Helper
+     ========================================================================= */
+  function showToast(message) {
+    const host = document.getElementById("toast-host");
+    if (!host) return;
+    const item = document.createElement("div");
+    item.className = "toast-item";
+    item.textContent = message;
+    host.appendChild(item);
+    setTimeout(() => {
+      item.style.opacity = "0";
+      item.style.transition = "opacity 180ms ease";
+      setTimeout(() => item.remove(), 200);
+    }, 2600);
+  }
+
+  /* =========================================================================
+     6. Render Helpers
+     ========================================================================= */
+  function buildStatusPillEl(options) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pc-status-pill";
+    btn.setAttribute("data-status", options.status);
+    btn.setAttribute("data-effect", state.effectMode);
+    btn.setAttribute("data-theme-mode", state.theme);
+    if (options.title) btn.title = options.title;
+    if (options.expanded) btn.setAttribute("aria-expanded", "true");
+
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "pill-icon";
+    iconWrap.innerHTML = iconSvg(options.icon, 14);
+
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "pill-label";
+    labelSpan.textContent = options.label;
+
+    btn.appendChild(iconWrap);
+    btn.appendChild(labelSpan);
+
+    if (options.status === "running" && state.effectMode !== "breathe") {
+      btn.appendChild(createCometSvgNode({
+        rx: 16,
+        lenPct: 52,
+        durSec: 2.8,
+        dark: state.theme === "dark",
+        effectMode: state.effectMode,
+        insetPx: state.device === "mobile" ? -0.5 : 0,
+      }));
+    }
+
+    if (options.onClick) {
+      btn.addEventListener("click", options.onClick);
+    }
+    return btn;
+  }
+
+  /* Render Section 1: 5-State Pills + Priority Formula Simulator */
+  function renderFiveStatePills() {
+    const mount = document.getElementById("five-state-pills");
+    mount.innerHTML = "";
+    const insetLabel = state.device === "mobile" ? "-0.5" : "0";
+    const runMeta = state.effectMode === "breathe"
+      ? "running · 1px · 呼吸态 2.1s（无双层边框）"
+      : state.effectMode === "subtle"
+        ? `running · 1px · 24层柔和流光 (inset ${insetLabel})`
+        : `running · 1px · 24层SVG极光 (inset ${insetLabel})`;
+    const specs = [
+      { status: "idle", label: "旁聊 · 3", meta: "idle · 1px · surface1" },
+      { status: "running", label: "旁聊 · 1/3 运行中", meta: runMeta },
+      { status: "permission", label: "旁聊 3 · 1 待审批", meta: "permission · 1.25px · 实底" },
+      { status: "unread", label: "旁聊 3 · 1 新回复", meta: "unread · 1.25px · 实底" },
+      { status: "error", label: "旁聊 3 · 1 出错", meta: "error · 1.25px · 实底" },
+    ];
+    for (let idx = 0; idx < specs.length; idx += 1) {
+      const item = specs[idx];
+      const col = document.createElement("div");
+      col.className = "pill-spec-col";
+      col.appendChild(buildStatusPillEl({
+        icon: "sideChat",
+        label: item.label,
+        status: item.status,
+        title: `${item.status} 状态胶囊（悬停查看 hover 实底色）`,
+        onClick: () => showToast(`点击了 ${item.status} 态胶囊：「${item.label}」`),
+      }));
+      const caption = document.createElement("span");
+      caption.className = "pill-meta-caption";
+      caption.textContent = item.meta;
+      col.appendChild(caption);
+      mount.appendChild(col);
+    }
+  }
+
+  function renderPrioritySimulator() {
+    const ctrlMount = document.getElementById("priority-controls");
+    ctrlMount.innerHTML = "";
+    const fields = [
+      { key: "total", label: "总数 total" },
+      { key: "permission", label: "待审批" },
+      { key: "error", label: "出错" },
+      { key: "running", label: "运行中" },
+      { key: "unread", label: "新回复" },
+    ];
+    for (let idx = 0; idx < fields.length; idx += 1) {
+      const field = fields[idx];
+      const wrap = document.createElement("div");
+      wrap.className = "stepper";
+      const lbl = document.createElement("span");
+      lbl.textContent = field.label;
+      const minus = document.createElement("button");
+      minus.type = "button";
+      minus.textContent = "-";
+      minus.addEventListener("click", () => {
+        state.priority[field.key] = Math.max(0, state.priority[field.key] - 1);
+        if (field.key === "total") {
+          ["permission", "error", "running", "unread"].forEach((k) => {
+            if (state.priority[k] > state.priority.total) state.priority[k] = state.priority.total;
+          });
+        }
+        renderPrioritySimulator();
+      });
+      const val = document.createElement("span");
+      val.className = "val";
+      val.textContent = String(state.priority[field.key]);
+      const plus = document.createElement("button");
+      plus.type = "button";
+      plus.textContent = "+";
+      plus.addEventListener("click", () => {
+        state.priority[field.key] = Math.min(9, state.priority[field.key] + 1);
+        if (field.key !== "total" && state.priority[field.key] > state.priority.total) {
+          state.priority.total = state.priority[field.key];
+        }
+        renderPrioritySimulator();
+      });
+      wrap.appendChild(lbl);
+      wrap.appendChild(minus);
+      wrap.appendChild(val);
+      wrap.appendChild(plus);
+      ctrlMount.appendChild(wrap);
+    }
+
+    const creatingBtn = document.createElement("button");
+    creatingBtn.type = "button";
+    creatingBtn.className = `ctrl-btn${state.priority.creating ? " active" : ""}`;
+    creatingBtn.textContent = state.priority.creating ? "瞬态 creating: 开启" : "瞬态 creating: 关闭";
+    creatingBtn.addEventListener("click", () => {
+      state.priority.creating = !state.priority.creating;
+      renderPrioritySimulator();
+    });
+    ctrlMount.appendChild(creatingBtn);
+
+    const res = formatSideChatPillPresentation(state.priority);
+    const pillMount = document.getElementById("priority-pill-mount");
+    pillMount.innerHTML = "";
+    pillMount.appendChild(buildStatusPillEl({
+      icon: "sideChat",
+      label: res.label,
+      status: res.tone,
+      title: state.priority.total > 0 ? "查看或新建分叉旁聊" : "新建并打开分叉旁聊",
+    }));
+    document.getElementById("priority-trace").textContent = `命中：${res.rule}`;
+  }
+
+  /* Render Section 2: SideChatListPopover */
+  function statusColorVar(liveStatus) {
+    if (liveStatus === "running") return "var(--sf-run-fg)";
+    if (liveStatus === "permission") return "var(--sf-perm-fg)";
+    if (liveStatus === "unread") return "var(--sf-unr-fg)";
+    if (liveStatus === "error") return "var(--sf-err-fg)";
+    return "var(--sf-idle-bar)";
+  }
+
+  function statusLabelText(liveStatus) {
+    if (liveStatus === "running") return "运行中";
+    if (liveStatus === "permission") return "待审批";
+    if (liveStatus === "unread") return "新回复";
+    if (liveStatus === "error") return "出错";
+    return null;
+  }
+
+  function rowFactsText(item) {
+    const relTime = formatRelativeTime(item.updatedAt);
+    if (item.stateGroup === "active" || item.stateGroup === "attention") {
+      return [item.model, relTime].filter(Boolean).join(" · ");
+    }
+    if (item.isEmpty) {
+      if (item.forkQuote) {
+        const snippet = truncateCodePoints(stripMarkdownForPreview(item.forkQuote), 14).text;
+        return `针对「${snippet}」 · ${relTime}`;
+      }
+      return `尚未发消息 · ${relTime}`;
+    }
+    if (item.forkQuote && !item.title) {
+      const snippet = truncateCodePoints(stripMarkdownForPreview(item.forkQuote), 14).text;
+      return `针对「${snippet}」 · ${relTime}`;
+    }
+    return [item.model, relTime].filter(Boolean).join(" · ");
+  }
+
+  function isSideChatArchiveGuarded(liveStatus) {
+    return liveStatus === "running" || liveStatus === "permission";
+  }
+
+  function clearPendingArchiveGuard() {
+    if (state.pendingArchiveTimer !== null) {
+      clearTimeout(state.pendingArchiveTimer);
+      state.pendingArchiveTimer = null;
+    }
+    state.pendingArchiveId = null;
+  }
+
+  function armPendingArchiveGuard(id) {
+    clearPendingArchiveGuard();
+    state.pendingArchiveId = id;
+    state.pendingArchiveTimer = setTimeout(() => {
+      state.pendingArchiveTimer = null;
+      if (state.pendingArchiveId === id) {
+        state.pendingArchiveId = null;
+        renderSideChatPopover();
+      }
+    }, 3500);
+  }
+
+  function findReusableEmptySideChatInDemo() {
+    let best = null;
+    for (let idx = 0; idx < state.sideChats.length; idx += 1) {
+      const candidate = state.sideChats[idx];
+      if (!candidate.isEmpty || candidate.liveStatus !== "idle" || candidate.forkQuote) continue;
+      if (typeof candidate.forkSeq !== "number" || candidate.forkSeq < state.parentLatestSeq) continue;
+      if (!best || candidate.forkSeq > best.forkSeq || (candidate.forkSeq === best.forkSeq && candidate.updatedAt > best.updatedAt)) {
+        best = candidate;
+      }
+    }
+    return best;
+  }
+
+  function createNewEmptySideChat() {
+    clearPendingArchiveGuard();
+    const reusable = findReusableEmptySideChatInDemo();
+    if (reusable) {
+      state.activeSideChatId = reusable.id;
+      renderSideChatPopover();
+      showToast(`已复用当前空旁聊（forkSeq #${reusable.forkSeq} 与主会话最新 seq #${state.parentLatestSeq} 对齐）`);
+      return;
+    }
+    const id = `sc-empty-${Date.now()}-${state.emptySpawnSeq++}`;
+    state.sideChats.unshift({
+      id,
+      title: "",
+      liveStatus: "idle",
+      stateGroup: "idle",
+      model: "claude-sonnet-4",
+      updatedAt: Date.now(),
+      isEmpty: true,
+      forkQuote: null,
+      forkSeq: state.parentLatestSeq,
+    });
+    state.activeSideChatId = id;
+    renderSideChatPopover();
+    showToast(`已按主会话最新 seq #${state.parentLatestSeq} 新建分叉旁聊`);
+  }
+
+  function cleanEmptySideChats() {
+    clearPendingArchiveGuard();
+    const emptyCount = state.sideChats.filter((it) => it.isEmpty).length;
+    if (emptyCount === 0) return;
+    state.sideChats = state.sideChats.filter((it) => !it.isEmpty);
+    if (!state.sideChats.some((it) => it.id === state.activeSideChatId)) {
+      state.activeSideChatId = state.sideChats[0] ? state.sideChats[0].id : null;
+    }
+    renderSideChatPopover();
+    showToast(`已归档 ${emptyCount} 条空旁聊`);
+  }
+
+  function archiveSingleSideChat(id) {
+    const target = state.sideChats.find((it) => it.id === id);
+    if (!target) return;
+    const guarded = isSideChatArchiveGuarded(target.liveStatus);
+    if (guarded && state.pendingArchiveId !== id) {
+      armPendingArchiveGuard(id);
+      renderSideChatPopover();
+      showToast(
+        target.liveStatus === "permission"
+          ? "该旁聊正在等待审批，3.5 秒内再次点击归档以确认"
+          : "该旁聊正在运行中，3.5 秒内再次点击归档以确认",
+      );
+      return;
+    }
+    clearPendingArchiveGuard();
+    state.sideChats = state.sideChats.filter((it) => it.id !== id);
+    if (state.activeSideChatId === id) {
+      state.activeSideChatId = state.sideChats[0] ? state.sideChats[0].id : null;
+    }
+    renderSideChatPopover();
+    const title = target.title || "新旁聊";
+    if (guarded) {
+      const statusLabel = target.liveStatus === "permission" ? "待审批" : "运行中";
+      showToast(`已确认归档（${statusLabel}）：「${title}」`);
+    } else {
+      showToast(`已归档「${title}」`);
+    }
+  }
+
+  function updateSideChatSelectionInPlace(scId) {
+    state.activeSideChatId = scId;
+    const listEl = document.getElementById("sidechat-pop-list");
+    if (!listEl) return;
+    listEl.querySelectorAll(".comet-card[data-sc-id]").forEach((card) => {
+      const id = card.getAttribute("data-sc-id");
+      const item = state.sideChats.find((it) => it.id === id);
+      if (!item) return;
+      const isSelected = id === scId;
+      card.setAttribute("data-selected", isSelected ? "true" : "false");
+      const existingBar = card.querySelector(":scope > .comet-selected-bar");
+      if (isSelected && !existingBar) {
+        const bar = document.createElement("div");
+        bar.className = "comet-selected-bar";
+        bar.style.background = statusColorVar(item.liveStatus);
+        const rowBtnEl = card.querySelector(":scope > .aside-row-btn");
+        card.insertBefore(bar, rowBtnEl || null);
+      } else if (!isSelected && existingBar) {
+        existingBar.remove();
+      }
+      const titleEl = card.querySelector(".aside-row-title");
+      if (titleEl) {
+        titleEl.className = `aside-row-title ${item.liveStatus !== "idle" || isSelected ? "emphasis" : "normal"}`;
+      }
+      const deskRight = card.querySelector(".aside-right-desktop");
+      if (deskRight) {
+        const cur = deskRight.querySelector(".current-badge");
+        if (isSelected && !cur) {
+          const badge = document.createElement("span");
+          badge.className = "current-badge";
+          badge.textContent = "当前";
+          deskRight.insertBefore(badge, deskRight.firstChild);
+        } else if (!isSelected && cur) {
+          cur.remove();
+        }
+      }
+      const mobRight = card.querySelector(".aside-right-mobile");
+      if (mobRight) {
+        const cur = mobRight.querySelector(".current-badge");
+        if (isSelected && !cur) {
+          const badge = document.createElement("span");
+          badge.className = "current-badge";
+          badge.textContent = "当前";
+          mobRight.insertBefore(badge, mobRight.firstChild);
+        } else if (!isSelected && cur) {
+          cur.remove();
+        }
+      }
+    });
+  }
+
+  function renderSideChatPopover() {
+    const header = document.getElementById("sidechat-pop-header");
+    const list = document.getElementById("sidechat-pop-list");
+    const footer = document.getElementById("sidechat-pop-footer");
+    const badge = document.getElementById("popover-mode-badge");
+    const seqBadge = document.getElementById("parent-seq-badge");
+    const emptyCount = state.sideChats.filter((it) => it.isEmpty).length;
+    const isMobile = state.device === "mobile";
+    badge.textContent = isMobile ? "当前：手机 Compact 底栏" : "当前：桌面 312px";
+    if (seqBadge) seqBadge.textContent = `主会话 seq #${state.parentLatestSeq}`;
+
+    function makeCleanBtn() {
+      if (emptyCount <= 0) return null;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pop-ghost-btn";
+      btn.setAttribute("aria-label", `归档 ${emptyCount} 条空旁聊`);
+      btn.innerHTML = `${iconSvg("archive", 13)}<span>清理空旁聊（${emptyCount}）</span>`;
+      btn.addEventListener("click", cleanEmptySideChats);
+      return btn;
+    }
+    function makeNewBtn(compactLabel) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pop-action-btn";
+      btn.setAttribute("aria-label", "新旁聊");
+      btn.innerHTML = `<span style="color:var(--accent);display:inline-flex">${iconSvg("plus", 13.5)}</span><span>${compactLabel ? "新旁聊" : "新建"}</span>`;
+      btn.addEventListener("click", createNewEmptySideChat);
+      return btn;
+    }
+
+    header.innerHTML = "";
+    const hLeft = document.createElement("div");
+    hLeft.className = "pop-header-left";
+    hLeft.innerHTML = `<span class="pop-title-text">旁聊</span><span class="pop-count-text">· ${state.sideChats.length}</span>`;
+    const hActions = document.createElement("div");
+    hActions.className = "pop-header-actions";
+    const dClean = makeCleanBtn();
+    if (dClean) hActions.appendChild(dClean);
+    hActions.appendChild(makeNewBtn(false));
+    header.appendChild(hLeft);
+    header.appendChild(hActions);
+
+    footer.innerHTML = "";
+    const fLeft = document.createElement("div");
+    fLeft.className = "pop-header-left";
+    const mClean = makeCleanBtn();
+    if (mClean) {
+      fLeft.appendChild(mClean);
+    } else {
+      const totalTxt = document.createElement("span");
+      totalTxt.className = "pop-count-text";
+      totalTxt.textContent = `共 ${state.sideChats.length} 条旁聊`;
+      fLeft.appendChild(totalTxt);
+    }
+    footer.appendChild(fLeft);
+    footer.appendChild(makeNewBtn(true));
+
+    list.innerHTML = "";
+    if (state.sideChats.length === 0) {
+      const emptyHint = document.createElement("div");
+      emptyHint.className = "section-sub";
+      emptyHint.style.padding = "18px 8px";
+      emptyHint.style.textAlign = "center";
+      emptyHint.textContent = "已全部归档，可点击「新建」或「重置 7 条默认旁聊」";
+      list.appendChild(emptyHint);
+      return;
+    }
+
+    for (let idx = 0; idx < state.sideChats.length; idx += 1) {
+      const item = state.sideChats[idx];
+      const isSelected = item.id === state.activeSideChatId;
+      const card = document.createElement("div");
+      card.className = "comet-card";
+      card.setAttribute("data-sc-id", item.id);
+      card.setAttribute("data-live", item.liveStatus);
+      card.setAttribute("data-selected", isSelected ? "true" : "false");
+      card.setAttribute("data-effect", state.effectMode);
+
+      if (item.liveStatus === "running") {
+        if (state.effectMode === "breathe") {
+          card.appendChild(createCardBreatheRing(9, state.theme === "dark", -1.5));
+        } else {
+          card.appendChild(createCometSvgNode({
+            rx: 9,
+            lenPct: 46,
+            durSec: 3.0,
+            dark: state.theme === "dark",
+            effectMode: state.effectMode,
+            insetPx: -0.75,
+          }));
+        }
+      }
+
+      if (isSelected) {
+        const bar = document.createElement("div");
+        bar.className = "comet-selected-bar";
+        bar.style.background = statusColorVar(item.liveStatus);
+        card.appendChild(bar);
+      }
+
+      const rowBtn = document.createElement("div");
+      rowBtn.className = "aside-row-btn";
+      rowBtn.setAttribute("role", "button");
+      rowBtn.setAttribute("aria-label", `打开旁聊：${item.title || "新旁聊"}`);
+      rowBtn.tabIndex = 0;
+      const selectRow = () => {
+        const hadPending = state.pendingArchiveId !== null;
+        clearPendingArchiveGuard();
+        state.activeSideChatId = item.id;
+        if (item.liveStatus === "unread") {
+          item.liveStatus = "idle";
+          showToast(`打开「${item.title || "新旁聊"}」并自动清除未读标记`);
+          renderSideChatPopover();
+          return;
+        }
+        if (hadPending) {
+          renderSideChatPopover();
+          return;
+        }
+        updateSideChatSelectionInPlace(item.id);
+      };
+      rowBtn.addEventListener("click", selectRow);
+      rowBtn.addEventListener("keydown", (evt) => {
+        if (evt.key === "Enter" || evt.key === " ") {
+          evt.preventDefault();
+          selectRow();
+        }
+      });
+
+      const topLine = document.createElement("div");
+      topLine.className = "aside-top-line";
+      const titleEl = document.createElement("span");
+      titleEl.className = `aside-row-title ${item.liveStatus !== "idle" || isSelected ? "emphasis" : "normal"}`;
+      titleEl.textContent = item.title || "新旁聊";
+      topLine.appendChild(titleEl);
+
+      /* Desktop right slot: Current badge replaced on hover by 22x22 archive btn */
+      const isConfirming = state.pendingArchiveId === item.id && isSideChatArchiveGuarded(item.liveStatus);
+      const desktopRight = document.createElement("div");
+      desktopRight.className = "aside-right-desktop";
+      if (isConfirming) {
+        const confirmBtn = document.createElement("button");
+        confirmBtn.type = "button";
+        confirmBtn.className = `archive-confirm-btn${item.liveStatus === "permission" ? " permission" : ""}`;
+        confirmBtn.title = `确认归档旁聊：${item.title || "新旁聊"}`;
+        confirmBtn.innerHTML = `${iconSvg("archive", 11.5)}<span>确认归档</span>`;
+        confirmBtn.addEventListener("click", (evt) => {
+          evt.stopPropagation();
+          archiveSingleSideChat(item.id);
+        });
+        desktopRight.appendChild(confirmBtn);
+      } else {
+        if (isSelected) {
+          const cur = document.createElement("span");
+          cur.className = "current-badge";
+          cur.textContent = "当前";
+          desktopRight.appendChild(cur);
+        }
+        const hoverOverlay = document.createElement("div");
+        hoverOverlay.className = "aside-hover-overlay";
+        const deskArc = document.createElement("button");
+        deskArc.type = "button";
+        deskArc.className = "archive-btn-desktop";
+        deskArc.title = `归档旁聊：${item.title || "新旁聊"}`;
+        deskArc.innerHTML = iconSvg("archive", 13);
+        deskArc.addEventListener("click", (evt) => {
+          evt.stopPropagation();
+          archiveSingleSideChat(item.id);
+        });
+        hoverOverlay.appendChild(deskArc);
+        desktopRight.appendChild(hoverOverlay);
+      }
+      topLine.appendChild(desktopRight);
+
+      /* Mobile right slot: Current badge + 28x28 archive btn always visible */
+      const mobileRight = document.createElement("div");
+      mobileRight.className = "aside-right-mobile";
+      if (isSelected && !isConfirming) {
+        const curMob = document.createElement("span");
+        curMob.className = "current-badge";
+        curMob.textContent = "当前";
+        mobileRight.appendChild(curMob);
+      }
+      const mobArc = document.createElement("button");
+      mobArc.type = "button";
+      if (isConfirming) {
+        mobArc.className = `archive-confirm-btn mobile${item.liveStatus === "permission" ? " permission" : ""}`;
+        mobArc.title = `确认归档旁聊：${item.title || "新旁聊"}`;
+        mobArc.innerHTML = `${iconSvg("archive", 13)}<span>确认归档</span>`;
+      } else {
+        mobArc.className = "archive-btn-mobile";
+        mobArc.title = `归档旁聊：${item.title || "新旁聊"}`;
+        mobArc.innerHTML = iconSvg("archive", 15);
+      }
+      mobArc.addEventListener("click", (evt) => {
+        evt.stopPropagation();
+        archiveSingleSideChat(item.id);
+      });
+      mobileRight.appendChild(mobArc);
+      topLine.appendChild(mobileRight);
+
+      const subLine = document.createElement("div");
+      subLine.className = "aside-sub-line";
+      const stText = statusLabelText(item.liveStatus);
+      if (stText) {
+        const tag = document.createElement("span");
+        tag.className = "aside-status-tag";
+        tag.style.color = statusColorVar(item.liveStatus);
+        tag.textContent = stText;
+        subLine.appendChild(tag);
+      }
+      const factsEl = document.createElement("span");
+      factsEl.className = "aside-row-facts";
+      factsEl.textContent = rowFactsText(item);
+      subLine.appendChild(factsEl);
+
+      rowBtn.appendChild(topLine);
+      rowBtn.appendChild(subLine);
+      card.appendChild(rowBtn);
+      list.appendChild(card);
+    }
+  }
+
+  /* Render Section 3: Side Chat Internal State */
+  function renderSideChatInternal() {
+    const isMobile = state.device === "mobile";
+    const stripWrap = document.getElementById("fork-quote-wrap");
+    const restoreBtn = document.getElementById("btn-restore-quote-strip");
+    const dismissBtn = document.getElementById("btn-dismiss-quote-strip");
+    const stateBTitle = document.getElementById("sidechat-stateb-title");
+    dismissBtn.innerHTML = iconSvg("close", 13);
+    stripWrap.style.display = state.quoteStripDismissed ? "none" : "block";
+    restoreBtn.style.display = state.quoteStripDismissed ? "inline-flex" : "none";
+    if (stateBTitle) {
+      stateBTitle.textContent = isMobile
+        ? "态 B：已有助手回复（「带回主会话」出现 · 原生端不劫持返回）"
+        : "态 B：已有助手回复（「带回主会话」出现 · 原生返回已劫持）";
+    }
+
+    const emptyTrack = document.getElementById("sidechat-track-empty");
+    emptyTrack.innerHTML = "";
+    emptyTrack.appendChild(buildStatusPillEl({
+      icon: "subagent",
+      label: isMobile ? "主会话：Prism 迭代（原生默认）" : "返回主会话（原生胶囊已劫持）",
+      status: "idle",
+      title: isMobile
+        ? "手机原生端不挂载 Web 劫持锚点（pill.tsx:799, 874-876）"
+        : "关闭当前旁聊、收起侧边栏并回到主会话",
+      onClick: () => showToast(
+        isMobile
+          ? "手机原生端未劫持父会话胶囊：由宿主执行默认跳转（SideChatBringBackPill 无回复时返回 null）"
+          : "Web 劫持触发：关闭旁聊 Tab -> 收起右侧 Explorer -> 聚焦主会话输入框",
+      ),
+    }));
+
+    const repliedTrack = document.getElementById("sidechat-track-replied");
+    repliedTrack.innerHTML = "";
+    repliedTrack.appendChild(buildStatusPillEl({
+      icon: "subagent",
+      label: "主会话：Prism 迭代",
+      status: "idle",
+      title: isMobile ? "原生返回父会话（未劫持）" : "关闭当前旁聊、收起侧边栏并回到主会话",
+      onClick: () => {
+        if (isMobile) {
+          showToast("手机原生端不执行 Web 劫持（pill.tsx:799），由 Paseo 原生切换回父会话");
+          return;
+        }
+        state.hijackReturned = true;
+        renderSideChatInternal();
+        showToast("已执行 closeSideChatAndReturnToMain()");
+      },
+    }));
+    repliedTrack.appendChild(buildStatusPillEl({
+      icon: "bringBack",
+      label: "带回主会话",
+      status: "idle",
+      title: "将旁聊最新结论作为引用添加到主会话输入框（不自动发送）",
+      onClick: () => {
+        const replyText = document.getElementById("sidechat-reply-text").textContent.trim();
+        state.pendingQuotes.push({
+          id: `pq-bb-${Date.now()}`,
+          quote: replyText,
+          note: undefined,
+          sourceKind: "side-chat",
+          sourceLabel: "旁聊：防重复空壳分析",
+        });
+        state.quotePopoverOpen = true;
+        renderPendingQuoteSection();
+        showToast("旁聊最新回复已暂存为主会话待发送引用");
+      },
+    }));
+
+    const hijackSlot = document.getElementById("hijack-feedback-slot");
+    hijackSlot.innerHTML = "";
+    if (state.hijackReturned && !isMobile) {
+      const box = document.createElement("div");
+      box.className = "hijack-log";
+      box.innerHTML = "<span>Web 劫持已执行：1. 关闭旁聊 Tab → 2. 收起右侧 Explorer → 3. 聚焦主会话输入框</span>";
+      const reset = document.createElement("button");
+      reset.type = "button";
+      reset.className = "ctrl-btn";
+      reset.textContent = "复原";
+      reset.addEventListener("click", () => {
+        state.hijackReturned = false;
+        renderSideChatInternal();
+      });
+      box.appendChild(reset);
+      hijackSlot.appendChild(box);
+    }
+  }
+
+  /* Render Section 4A: Web Selection Floating Bar */
+  function renderSelectionBar() {
+    const bar = document.getElementById("selection-float-bar");
+    const desc = document.getElementById("sel-mode-desc");
+    const isSide = state.selMode === "side";
+    const platformPrefix = state.device === "mobile"
+      ? "划词浮条仅 Web 端启用（移动端改由底栏 QuickQuotePill 快捷引用与批注，quick-quote.tsx）· "
+      : "";
+    desc.textContent = platformPrefix + (isSide
+      ? "当前：旁聊内 [带回主框][批注带回]（无问旁聊）"
+      : "当前：主会话 [引用][批注][问旁聊]");
+
+    bar.innerHTML = "";
+    const row = document.createElement("div");
+    row.className = "selection-float-row";
+
+    const citeBtn = document.createElement("button");
+    citeBtn.type = "button";
+    citeBtn.className = "sel-btn primary";
+    citeBtn.innerHTML = `<span style="display:inline-flex;align-items:center;justify-content:center;flex-shrink:0">${iconSvg("quote", 13)}</span><span>${isSide ? "带回主框" : "引用"}</span>`;
+    citeBtn.addEventListener("mousedown", (evt) => evt.preventDefault());
+    citeBtn.addEventListener("click", () => {
+      state.pendingQuotes.push({
+        id: `pq-sel-${Date.now()}`,
+        quote: state.selQuoteText,
+        note: undefined,
+        sourceKind: isSide ? "side-chat" : undefined,
+        sourceLabel: isSide ? "旁聊选区" : undefined,
+      });
+      state.selNoteOpen = false;
+      state.quotePopoverOpen = true;
+      renderSelectionBar();
+      renderPendingQuoteSection();
+      showToast(
+        isSide
+          ? "引用已暂存到主会话。发送前请在主会话打开引用，选择「插入到输入框」。"
+          : "引用已暂存。发送前请打开引用，选择「插入到输入框」。",
+      );
+    });
+
+    const noteBtn = document.createElement("button");
+    noteBtn.type = "button";
+    noteBtn.className = "sel-btn secondary";
+    noteBtn.innerHTML = `<span style="display:inline-flex;align-items:center;justify-content:center;flex-shrink:0">${iconSvg("note", 13)}</span><span>${isSide ? "批注带回" : "批注"}</span>`;
+    noteBtn.addEventListener("mousedown", (evt) => evt.preventDefault());
+    noteBtn.addEventListener("click", () => {
+      if (state.selNoteOpen) {
+        const existingInput = bar.querySelector("input");
+        if (existingInput) existingInput.focus();
+        return;
+      }
+      state.selNoteOpen = true;
+      renderSelectionBar();
+      const input = bar.querySelector("input");
+      if (input) input.focus();
+    });
+
+    row.appendChild(citeBtn);
+    row.appendChild(noteBtn);
+
+    if (!isSide) {
+      const askBtn = document.createElement("button");
+      askBtn.type = "button";
+      askBtn.className = "sel-btn secondary";
+      askBtn.innerHTML = `<span style="display:inline-flex;align-items:center;justify-content:center;flex-shrink:0">${iconSvg("sideChat", 13)}</span><span>问旁聊</span>`;
+      askBtn.addEventListener("mousedown", (evt) => evt.preventDefault());
+      askBtn.addEventListener("click", () => {
+        const newId = `sc-q-${Date.now()}`;
+        state.sideChats.unshift({
+          id: newId,
+          title: truncateCodePoints(stripMarkdownForPreview(state.selQuoteText), 22).text,
+          liveStatus: "idle",
+          stateGroup: "idle",
+          model: "claude-sonnet-4",
+          updatedAt: Date.now(),
+          isEmpty: true,
+          forkQuote: state.selQuoteText,
+          forkSeq: state.parentLatestSeq,
+        });
+        state.activeSideChatId = newId;
+        state.selNoteOpen = false;
+        renderSelectionBar();
+        renderSideChatPopover();
+        showToast("已按当前消息分叉右侧旁聊（已自动继承上下文）");
+      });
+      row.appendChild(askBtn);
+    }
+    bar.appendChild(row);
+
+    if (state.selNoteOpen) {
+      const noteRow = document.createElement("div");
+      noteRow.className = "selection-float-row";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "sel-note-input";
+      input.placeholder = "输入批注后按回车…";
+      input.setAttribute("aria-label", "批注");
+
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "sel-btn primary";
+      confirmBtn.textContent = "添加 ↵";
+
+      const submitNote = () => {
+        const noteVal = input.value.trim();
+        state.pendingQuotes.push({
+          id: `pq-note-${Date.now()}`,
+          quote: state.selQuoteText,
+          note: noteVal || undefined,
+          sourceKind: isSide ? "side-chat" : undefined,
+          sourceLabel: isSide ? "旁聊选区" : undefined,
+        });
+        state.selNoteOpen = false;
+        state.quotePopoverOpen = true;
+        renderSelectionBar();
+        renderPendingQuoteSection();
+        showToast(
+          isSide
+            ? "引用已暂存到主会话。发送前请在主会话打开引用，选择「插入到输入框」。"
+            : "引用已暂存。发送前请打开引用，选择「插入到输入框」。",
+        );
+      };
+      confirmBtn.addEventListener("click", submitNote);
+      input.addEventListener("keydown", (evt) => {
+        if (evt.key === "Enter" && !evt.isComposing && evt.keyCode !== 229) {
+          evt.preventDefault();
+          submitNote();
+        } else if (evt.key === "Escape") {
+          evt.preventDefault();
+          state.selNoteOpen = false;
+          renderSelectionBar();
+        }
+      });
+      noteRow.appendChild(input);
+      noteRow.appendChild(confirmBtn);
+      bar.appendChild(noteRow);
+    }
+  }
+
+  /* Render Section 4B: PendingQuotesPill + PendingQuotePopover */
+  function insertPendingQuotesToDraft() {
+    if (state.pendingQuotes.length === 0) return false;
+    const textarea = document.getElementById("main-draft-textarea");
+    const formatted = formatPendingQuotesForSend(state.pendingQuotes, "");
+    const existing = textarea.value;
+    textarea.value = formatted + "\n\n" + existing;
+    state.pendingQuotes = [];
+    state.quotePopoverOpen = false;
+    renderPendingQuoteSection();
+    textarea.focus();
+    showToast("引用已插入草稿，请核对正文和附件后再发送。");
+    return true;
+  }
+
+  function renderPendingQuoteSection() {
+    const pillMount = document.getElementById("pending-pill-mount");
+    const popMount = document.getElementById("quote-popover-mount");
+    pillMount.innerHTML = "";
+    popMount.innerHTML = "";
+
+    if (state.pendingQuotes.length === 0) {
+      const empty = document.createElement("span");
+      empty.className = "section-sub";
+      empty.textContent = "当前无待发送引用（PendingQuotesPill 自动隐藏；可在 4A 点「引用/批注」或在区块 03 点「带回主会话」添加）";
+      pillMount.appendChild(empty);
+      return;
+    }
+
+    const latest = state.pendingQuotes[state.pendingQuotes.length - 1];
+    const snippet = singleLineQuotePreview(latest.quote, 22);
+    const suffix = state.pendingQuotes.length > 1
+      ? ` (+${state.pendingQuotes.length - 1})`
+      : latest.note
+        ? " · 批注"
+        : "";
+
+    const pill = document.createElement("div");
+    pill.className = "pending-quote-pill";
+    const mainBtn = document.createElement("button");
+    mainBtn.type = "button";
+    mainBtn.className = "pending-quote-main";
+    mainBtn.setAttribute("aria-label", `查看待发送引用：${snippet}`);
+    mainBtn.innerHTML = `${iconSvg("quote", 14)}<span class="pending-quote-snippet"></span>`;
+    mainBtn.querySelector(".pending-quote-snippet").textContent = `${snippet}${suffix}`;
+    mainBtn.addEventListener("click", () => {
+      state.quotePopoverOpen = !state.quotePopoverOpen;
+      renderPendingQuoteSection();
+    });
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "pending-quote-close";
+    closeBtn.title = state.pendingQuotes.length > 1 ? "清空全部待发送引用" : "移除待发送引用";
+    closeBtn.setAttribute("aria-label", closeBtn.title);
+    closeBtn.innerHTML = iconSvg("close", 12);
+    closeBtn.addEventListener("click", () => {
+      state.pendingQuotes = [];
+      state.quotePopoverOpen = false;
+      renderPendingQuoteSection();
+      showToast("已清空待发送引用");
+    });
+
+    pill.appendChild(mainBtn);
+    pill.appendChild(closeBtn);
+    pillMount.appendChild(pill);
+
+    if (!state.quotePopoverOpen) return;
+
+    const pop = document.createElement("div");
+    pop.className = "quote-popover";
+
+    const head = document.createElement("div");
+    head.className = "quote-pop-head";
+    const titleRow = document.createElement("div");
+    titleRow.className = "quote-pop-title-row";
+    titleRow.innerHTML = `<span style="color:var(--accent);display:inline-flex">${iconSvg("quote", 14)}</span><span>待发送引用（${state.pendingQuotes.length}）</span>`;
+    const hint = document.createElement("div");
+    hint.className = "quote-pop-hint";
+    hint.textContent = state.device === "mobile"
+      ? "插入引用后，请核对草稿和附件，再用原生发送按钮发送。"
+      : "按 Enter 将引用插入草稿，核对正文和附件后再发送。";
+    head.appendChild(titleRow);
+    head.appendChild(hint);
+    pop.appendChild(head);
+
+    const list = document.createElement("div");
+    list.className = "quote-pop-list";
+    for (let idx = 0; idx < state.pendingQuotes.length; idx += 1) {
+      const entry = state.pendingQuotes[idx];
+      const card = document.createElement("div");
+      card.className = "quote-pop-card";
+      const top = document.createElement("div");
+      top.className = "quote-pop-card-top";
+      const src = document.createElement("span");
+      src.className = "quote-pop-source";
+      src.textContent = entry.note
+        ? "批注引用"
+        : (entry.sourceLabel || (entry.sourceKind === "side-chat" ? "旁聊结论" : "引用片段"));
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "quote-pop-remove";
+      rm.title = "移除此引用";
+      rm.innerHTML = iconSvg("close", 13);
+      rm.addEventListener("click", () => {
+        state.pendingQuotes = state.pendingQuotes.filter((it) => it.id !== entry.id);
+        if (state.pendingQuotes.length === 0) state.quotePopoverOpen = false;
+        renderPendingQuoteSection();
+      });
+      top.appendChild(src);
+      top.appendChild(rm);
+      card.appendChild(top);
+
+      const qText = document.createElement("div");
+      qText.className = "quote-pop-text";
+      qText.textContent = entry.quote;
+      card.appendChild(qText);
+
+      if (entry.note) {
+        const noteEl = document.createElement("div");
+        noteEl.className = "quote-pop-note";
+        noteEl.textContent = `批注：${entry.note}`;
+        card.appendChild(noteEl);
+      }
+      list.appendChild(card);
+    }
+    pop.appendChild(list);
+
+    const footer = document.createElement("div");
+    footer.className = "quote-pop-footer";
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "compact-btn danger";
+    clearBtn.innerHTML = `${iconSvg("trash", 14)}<span>清空</span>`;
+    clearBtn.addEventListener("click", () => {
+      state.pendingQuotes = [];
+      state.quotePopoverOpen = false;
+      renderPendingQuoteSection();
+      showToast("已清空全部待发送引用");
+    });
+
+    const insertBtn = document.createElement("button");
+    insertBtn.type = "button";
+    insertBtn.className = "compact-btn primary";
+    insertBtn.innerHTML = `${iconSvg("insertDraft", 14)}<span>插入到输入框</span>`;
+    insertBtn.addEventListener("click", insertPendingQuotesToDraft);
+
+    footer.appendChild(clearBtn);
+    footer.appendChild(insertBtn);
+    pop.appendChild(footer);
+    popMount.appendChild(pop);
+  }
+
+  /* Render Section 4C: QuotedUserMessageCard Timeline */
+  function renderTimeline() {
+    const stream = document.getElementById("timeline-stream");
+    stream.innerHTML = "";
+
+    for (let msgIdx = 0; msgIdx < state.timelineMessages.length; msgIdx += 1) {
+      const msg = state.timelineMessages[msgIdx];
+      const outer = document.createElement("div");
+      outer.className = "quoted-user-outer";
+
+      const bubble = document.createElement("div");
+      bubble.className = "quoted-user-bubble";
+
+      const stack = document.createElement("div");
+      stack.className = "quoted-stack";
+
+      for (let qIdx = 0; qIdx < msg.quotes.length; qIdx += 1) {
+        const entry = msg.quotes[qIdx];
+        const key = `${msg.id}-${qIdx}`;
+        const isLong = entry.quote.length > 90 || entry.quote.includes("\n");
+        const expanded = Boolean(state.expandedQuotes[key]);
+
+        const card = document.createElement("div");
+        card.className = `quoted-block-card${isLong ? " expandable" : ""}`;
+        if (isLong) {
+          card.setAttribute("role", "button");
+          card.setAttribute("aria-label", expanded ? "收起引用内容" : "展开完整引用");
+          card.tabIndex = 0;
+          const toggleExpand = () => {
+            state.expandedQuotes[key] = !expanded;
+            renderTimeline();
+          };
+          card.addEventListener("click", toggleExpand);
+          card.addEventListener("keydown", (evt) => {
+            if (evt.key === "Enter" || evt.key === " ") {
+              evt.preventDefault();
+              toggleExpand();
+            }
+          });
+        }
+
+        const head = document.createElement("div");
+        head.className = "quoted-block-head";
+        const titleRow = document.createElement("div");
+        titleRow.className = "quoted-block-title-row";
+        titleRow.innerHTML = `${iconSvg("quote", 12)}<span class="quoted-block-tag">${entry.note ? "批注引用" : "引用片段"}</span>`;
+        head.appendChild(titleRow);
+
+        if (isLong) {
+          const hint = document.createElement("span");
+          hint.className = "quoted-expand-hint";
+          hint.textContent = expanded ? "收起" : "展开";
+          head.appendChild(hint);
+        }
+        card.appendChild(head);
+
+        const textEl = document.createElement("div");
+        textEl.className = `quoted-block-text${isLong && !expanded ? " clamped" : ""}`;
+        textEl.textContent = entry.quote;
+        card.appendChild(textEl);
+
+        if (entry.note) {
+          const noteRow = document.createElement("div");
+          noteRow.className = "quoted-note-row";
+          const noteLbl = document.createElement("span");
+          noteLbl.className = "quoted-note-label";
+          noteLbl.textContent = "批注";
+          const noteTxt = document.createElement("span");
+          noteTxt.className = "quoted-note-text";
+          noteTxt.textContent = entry.note;
+          noteRow.appendChild(noteLbl);
+          noteRow.appendChild(noteTxt);
+          card.appendChild(noteRow);
+        }
+        stack.appendChild(card);
+      }
+
+      bubble.appendChild(stack);
+      if (msg.body) {
+        const bodyEl = document.createElement("div");
+        bodyEl.className = "quoted-user-body";
+        bodyEl.textContent = msg.body;
+        bubble.appendChild(bodyEl);
+      }
+      outer.appendChild(bubble);
+      stream.appendChild(outer);
+    }
+  }
+
+  function renderAll() {
+    document.documentElement.setAttribute("data-theme", state.theme);
+    document.documentElement.setAttribute("data-device", state.device);
+    document.documentElement.setAttribute("data-annotate", state.annotate ? "true" : "false");
+    renderFiveStatePills();
+    renderPrioritySimulator();
+    renderSideChatPopover();
+    renderSideChatInternal();
+    renderSelectionBar();
+    renderPendingQuoteSection();
+    renderTimeline();
+  }
+
+  /* =========================================================================
+     7. Event Bindings
+     ========================================================================= */
+  document.getElementById("brand-icon").innerHTML = iconSvg("sideChat", 14);
+
+  document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.theme = btn.getAttribute("data-set-theme");
+      document.querySelectorAll("[data-set-theme]").forEach((other) => {
+        other.classList.toggle("active", other === btn);
+      });
+      renderAll();
+    });
+  });
+
+  document.querySelectorAll("[data-set-device]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.device = btn.getAttribute("data-set-device");
+      document.querySelectorAll("[data-set-device]").forEach((other) => {
+        other.classList.toggle("active", other === btn);
+      });
+      renderAll();
+    });
+  });
+
+  document.querySelectorAll("[data-set-effect]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.effectMode = btn.getAttribute("data-set-effect");
+      document.querySelectorAll("[data-set-effect]").forEach((other) => {
+        other.classList.toggle("active", other === btn);
+      });
+      renderAll();
+    });
+  });
+
+  document.getElementById("btn-toggle-annotate").addEventListener("click", (evt) => {
+    state.annotate = !state.annotate;
+    evt.currentTarget.classList.toggle("active", state.annotate);
+    document.documentElement.setAttribute("data-annotate", state.annotate ? "true" : "false");
+  });
+
+  document.getElementById("btn-advance-parent-seq").addEventListener("click", () => {
+    state.parentLatestSeq += 1;
+    renderSideChatPopover();
+    showToast(`主会话已推进至 seq #${state.parentLatestSeq}，旧空壳 forkSeq 落后，再点「新建」将按最新上下文新建`);
+  });
+
+  document.getElementById("btn-reset-sidechats").addEventListener("click", () => {
+    clearPendingArchiveGuard();
+    state.parentLatestSeq = 42;
+    state.sideChats = initialSideChats();
+    state.activeSideChatId = "sc-1";
+    renderSideChatPopover();
+    showToast("已重置 7 条默认旁聊样例（主会话 seq #42）");
+  });
+
+  document.getElementById("btn-dismiss-quote-strip").addEventListener("click", () => {
+    state.quoteStripDismissed = true;
+    renderSideChatInternal();
+  });
+  document.getElementById("btn-restore-quote-strip").addEventListener("click", () => {
+    state.quoteStripDismissed = false;
+    renderSideChatInternal();
+  });
+
+  document.querySelectorAll("[data-set-selmode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selMode = btn.getAttribute("data-set-selmode");
+      state.selNoteOpen = false;
+      document.querySelectorAll("[data-set-selmode]").forEach((other) => {
+        other.classList.toggle("active", other === btn);
+      });
+      renderSelectionBar();
+    });
+  });
+
+  /* Live text selection capture inside the assistant demo message */
+  document.getElementById("assistant-selectable-box").addEventListener("mouseup", () => {
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed) return;
+    const txt = sel.toString().trimEnd();
+    if (Array.from(txt.trim()).length >= 2) {
+      state.selQuoteText = txt;
+      showToast(`已捕获划词选区（${Array.from(txt.trim()).length} 字），可直接点击上方浮动条按钮`);
+    }
+  });
+
+  document.getElementById("btn-reset-quotes").addEventListener("click", () => {
+    state.pendingQuotes = initialPendingQuotes();
+    state.quotePopoverOpen = true;
+    renderPendingQuoteSection();
+  });
+
+  document.getElementById("btn-clear-draft").addEventListener("click", () => {
+    document.getElementById("main-draft-textarea").value = "";
+  });
+
+  /* Emulate Web scoped Enter interception from composer-bridge.ts */
+  document.getElementById("main-draft-textarea").addEventListener("keydown", (evt) => {
+    if (evt.key === "Enter" && !evt.shiftKey && !evt.altKey && !evt.isComposing && evt.keyCode !== 229) {
+      if (state.pendingQuotes.length > 0 && !evt.currentTarget.value.trim().startsWith("/")) {
+        evt.preventDefault();
+        insertPendingQuotesToDraft();
+      }
+    }
+  });
+
+  document.getElementById("btn-send-to-timeline").addEventListener("click", () => {
+    const textarea = document.getElementById("main-draft-textarea");
+    if (state.pendingQuotes.length > 0) {
+      insertPendingQuotesToDraft();
+      return;
+    }
+    const raw = textarea.value.trim();
+    if (!raw) {
+      showToast("请先插入引用或输入内容");
+      return;
+    }
+    const parsed = parseQuotePrefix(raw);
+    if (!parsed) {
+      showToast("当前草稿不含前置 > 引用块，请先点「插入到输入框」");
+      return;
+    }
+    state.timelineMessages.push({
+      id: `tm-${Date.now()}`,
+      quotes: parsed.quotes,
+      body: parsed.body,
+    });
+    textarea.value = "";
+    renderTimeline();
+    showToast("已按 QuotedUserMessageCard 渲染至右侧时间线");
+  });
+
+  function syncControlButtons() {
+    document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-set-theme") === state.theme);
+    });
+    document.querySelectorAll("[data-set-device]").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-set-device") === state.device);
+    });
+    document.querySelectorAll("[data-set-effect]").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-set-effect") === state.effectMode);
+    });
+    const annotateBtn = document.getElementById("btn-toggle-annotate");
+    if (annotateBtn) annotateBtn.classList.toggle("active", state.annotate);
+  }
+
+  function detectEmbeddedMode() {
+    if (document.documentElement.getAttribute("data-embedded") === "true") {
+      return true;
+    }
+    try {
+      const loc = typeof window !== "undefined" ? window.location : null;
+      const search = loc && typeof loc.search === "string" ? loc.search : "";
+      if (search && typeof URLSearchParams === "function" && new URLSearchParams(search).get("embed") === "1") {
+        return true;
+      }
+    } catch (_err) {
+      /* Sandboxed about:srcdoc frames without allow-same-origin may restrict location access. */
+    }
+    return false;
+  }
+
+  if (detectEmbeddedMode()) {
+    document.documentElement.setAttribute("data-embedded", "true");
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) document.documentElement.setAttribute("data-paseo-comet-paused", "true");
+    else document.documentElement.removeAttribute("data-paseo-comet-paused");
+  });
+
+  window.addEventListener("message", (event) => {
+    const msg = event && event.data;
+    if (!msg || typeof msg !== "object" || msg.type !== "prism-baseline-sync") return;
+    let changed = false;
+    if ((msg.theme === "light" || msg.theme === "dark") && state.theme !== msg.theme) {
+      state.theme = msg.theme;
+      changed = true;
+    }
+    if ((msg.device === "desktop" || msg.device === "mobile") && state.device !== msg.device) {
+      state.device = msg.device;
+      changed = true;
+    }
+    if ((msg.effect === "comet" || msg.effect === "subtle" || msg.effect === "breathe") && state.effectMode !== msg.effect) {
+      state.effectMode = msg.effect;
+      changed = true;
+    }
+    if (typeof msg.annotate === "boolean" && state.annotate !== msg.annotate) {
+      state.annotate = msg.annotate;
+      changed = true;
+    }
+    if (typeof msg.embedded === "boolean") {
+      if (msg.embedded) {
+        document.documentElement.setAttribute("data-embedded", "true");
+      } else {
+        document.documentElement.removeAttribute("data-embedded");
+      }
+    }
+    if (changed) {
+      syncControlButtons();
+      renderAll();
+    }
+  });
+
+  renderAll();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,4105 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-device="desktop" data-effect="comet" data-annotate="false">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Prism（棱镜工作台）线上现状设计稿 · 1:1 源码高保真真单文件版</title>
+<style>
+  :root {
+    --bg: #f8f9fb;
+    --s0: #ffffff;
+    --s1: #f4f5f8;
+    --s2: #eceef3;
+    --fg: #181a20;
+    --muted: #535c6c;
+    --muted-2: #666e7d;
+    --border: rgba(15, 23, 42, 0.11);
+    --border-strong: rgba(15, 23, 42, 0.18);
+    --accent: #3b5bfd;
+    --accent-fg: #ffffff;
+
+    /* panelColors (client/matter/execution-panel-elements.tsx:14-35) */
+    --p-running: #3730a3;
+    --p-m-running: #4338ca;
+    --p-done: #065f46;
+    --p-m-done: #08785b;
+    --p-perm: #854009;
+    --p-perm-ink: #ffffff;
+    --p-m-perm: #a54a08;
+    --p-err: #991b1b;
+    --p-m-err: #bd2525;
+    --p-stopped: #535c6c;
+    --p-m-stopped: #666e7d;
+    --p-pending: #666e7d;
+    --p-line: #787f8e;
+    --p-muted: #535c6c;
+
+    /* statusSurfaceColors (client/status/comet-border.tsx:140-330) */
+    --st-run-bg: rgba(37, 99, 235, 0.048);
+    --st-run-bg-hover: rgba(37, 99, 235, 0.085);
+    --st-run-bg-sel: rgba(37, 99, 235, 0.105);
+    --st-run-bd: rgba(37, 99, 235, 0.16);
+    --st-run-bd-hover: rgba(37, 99, 235, 0.24);
+    --st-run-bd-sel: rgba(37, 99, 235, 0.30);
+    --st-run-ac: #1d4ed8;
+
+    --st-perm-bg: rgba(217, 119, 6, 0.072);
+    --st-perm-bg-hover: rgba(217, 119, 6, 0.105);
+    --st-perm-bg-sel: rgba(217, 119, 6, 0.125);
+    --st-perm-bd: rgba(217, 119, 6, 0.22);
+    --st-perm-bd-hover: rgba(217, 119, 6, 0.34);
+    --st-perm-bd-sel: rgba(217, 119, 6, 0.34);
+    --st-perm-ac: #b45309;
+
+    --st-unr-bg: rgba(22, 163, 74, 0.068);
+    --st-unr-bg-hover: rgba(22, 163, 74, 0.095);
+    --st-unr-bg-sel: rgba(22, 163, 74, 0.115);
+    --st-unr-bd: rgba(22, 163, 74, 0.20);
+    --st-unr-bd-hover: rgba(22, 163, 74, 0.32);
+    --st-unr-bd-sel: rgba(22, 163, 74, 0.32);
+    --st-unr-ac: #15803d;
+
+    --st-err-bg: rgba(220, 38, 38, 0.068);
+    --st-err-bg-hover: rgba(220, 38, 38, 0.095);
+    --st-err-bg-sel: rgba(220, 38, 38, 0.115);
+    --st-err-bd: rgba(220, 38, 38, 0.22);
+    --st-err-bd-hover: rgba(220, 38, 38, 0.34);
+    --st-err-bd-sel: rgba(220, 38, 38, 0.34);
+    --st-err-ac: #dc2626;
+
+    --st-idle-bg: rgba(255, 255, 255, 0.48);
+    --st-idle-bg-hover: rgba(255, 255, 255, 0.85);
+    --st-idle-bg-sel: #ffffff;
+    --st-idle-bd: rgba(24, 24, 27, 0.06);
+    --st-idle-bd-hover: rgba(24, 24, 27, 0.10);
+    --st-idle-bd-sel: rgba(99, 102, 241, 0.34);
+    --st-idle-ac: #6366f1;
+    --st-sel-shadow: 0 1.5px 6px rgba(79, 70, 229, 0.09);
+    --st-sel-shadow-run: 0 1.5px 6px rgba(37, 99, 235, 0.09);
+
+    /* Exact blendOverSurface opaque StatusComposerPill colors on #ffffff (status-pill.tsx:36) */
+    --pill-idle-bg: #f8f9fb;
+    --pill-idle-hbg: #eef0f4;
+    --pill-idle-bd: rgba(24, 24, 27, 0.10);
+    --pill-idle-fg: #535c6c;
+    --pill-run-bg: #eff4fe;
+    --pill-run-hbg: #e0e9fc;
+    --pill-run-bd: rgba(37, 99, 235, 0.16);
+    --pill-run-fg: #1d4ed8;
+    --pill-perm-bg: #fcf2e8;
+    --pill-perm-hbg: #f9e9d7;
+    --pill-perm-bd: rgba(217, 119, 6, 0.22);
+    --pill-perm-fg: #b45309;
+    --pill-unr-bg: #eaf7ef;
+    --pill-unr-hbg: #dcf1e4;
+    --pill-unr-bd: rgba(22, 163, 74, 0.20);
+    --pill-unr-fg: #15803d;
+    --pill-err-bg: #fcecec;
+    --pill-err-hbg: #fadede;
+    --pill-err-bd: rgba(220, 38, 38, 0.22);
+    --pill-err-fg: #dc2626;
+
+    /* Board running chip & active filter chip */
+    --bd-run-bg: rgba(37, 99, 235, 0.09);
+    --bd-run-bd: rgba(37, 99, 235, 0.28);
+    --bd-run-fg: #2563eb;
+
+    /* Completion card (completion-card.tsx) */
+    --comp-ok-bg: rgba(22, 163, 74, 0.055);
+    --comp-ok-bd: rgba(22, 163, 74, 0.18);
+    --comp-err-bg: rgba(220, 38, 38, 0.055);
+    --comp-err-bd: rgba(220, 38, 38, 0.20);
+    --comp-line: rgba(24, 24, 27, 0.13);
+
+    --popover-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+    --spec-bg: rgba(59, 91, 253, 0.09);
+    --spec-bd: rgba(59, 91, 253, 0.30);
+    --spec-fg: #2b45cc;
+  }
+
+  [data-theme="dark"] {
+    --bg: #0f1014;
+    --s0: #14151a;
+    --s1: #1a1c24;
+    --s2: #222530;
+    --fg: #eef1f7;
+    --muted: #c3c8d5;
+    --muted-2: #a1a7b3;
+    --border: rgba(255, 255, 255, 0.10);
+    --border-strong: rgba(255, 255, 255, 0.18);
+    --accent: #6c8bff;
+    --accent-fg: #0b1020;
+
+    --p-running: #c7d2fe;
+    --p-m-running: #a5b4fc;
+    --p-done: #6ee7b7;
+    --p-m-done: #34d399;
+    --p-perm: #fcd34d;
+    --p-perm-ink: #291b04;
+    --p-m-perm: #fbbf24;
+    --p-err: #fca5a5;
+    --p-m-err: #f87171;
+    --p-stopped: #c3c8d5;
+    --p-m-stopped: #a1a7b3;
+    --p-pending: #a1a7b3;
+    --p-line: #878d9b;
+    --p-muted: #c3c8d5;
+
+    --st-run-bg: rgba(56, 189, 248, 0.085);
+    --st-run-bg-hover: rgba(56, 189, 248, 0.135);
+    --st-run-bg-sel: rgba(56, 189, 248, 0.16);
+    --st-run-bd: rgba(96, 165, 250, 0.20);
+    --st-run-bd-hover: rgba(96, 165, 250, 0.28);
+    --st-run-bd-sel: rgba(96, 165, 250, 0.36);
+    --st-run-ac: #60a5fa;
+
+    --st-perm-bg: rgba(245, 158, 11, 0.12);
+    --st-perm-bg-hover: rgba(245, 158, 11, 0.155);
+    --st-perm-bg-sel: rgba(245, 158, 11, 0.18);
+    --st-perm-bd: rgba(245, 158, 11, 0.28);
+    --st-perm-bd-hover: rgba(245, 158, 11, 0.38);
+    --st-perm-bd-sel: rgba(245, 158, 11, 0.38);
+    --st-perm-ac: #fbbf24;
+
+    --st-unr-bg: rgba(34, 197, 94, 0.11);
+    --st-unr-bg-hover: rgba(34, 197, 94, 0.145);
+    --st-unr-bg-sel: rgba(34, 197, 94, 0.17);
+    --st-unr-bd: rgba(34, 197, 94, 0.26);
+    --st-unr-bd-hover: rgba(34, 197, 94, 0.36);
+    --st-unr-bd-sel: rgba(34, 197, 94, 0.36);
+    --st-unr-ac: #4ade80;
+
+    --st-err-bg: rgba(248, 113, 113, 0.12);
+    --st-err-bg-hover: rgba(248, 113, 113, 0.155);
+    --st-err-bg-sel: rgba(248, 113, 113, 0.18);
+    --st-err-bd: rgba(248, 113, 113, 0.28);
+    --st-err-bd-hover: rgba(248, 113, 113, 0.38);
+    --st-err-bd-sel: rgba(248, 113, 113, 0.38);
+    --st-err-ac: #f87171;
+
+    --st-idle-bg: rgba(255, 255, 255, 0.02);
+    --st-idle-bg-hover: rgba(255, 255, 255, 0.055);
+    --st-idle-bg-sel: #22252f;
+    --st-idle-bd: rgba(255, 255, 255, 0.06);
+    --st-idle-bd-hover: rgba(255, 255, 255, 0.10);
+    --st-idle-bd-sel: rgba(129, 140, 248, 0.42);
+    --st-idle-ac: #818cf8;
+    --st-sel-shadow: 0 1.5px 9px rgba(79, 70, 229, 0.34);
+    --st-sel-shadow-run: 0 1.5px 9px rgba(37, 99, 235, 0.34);
+
+    /* Exact blendOverSurface opaque StatusComposerPill colors on #14151a */
+    --pill-idle-bg: #1a1c23;
+    --pill-idle-hbg: #232631;
+    --pill-idle-bd: rgba(255, 255, 255, 0.10);
+    --pill-idle-fg: #c3c8d5;
+    --pill-run-bg: #182834;
+    --pill-run-hbg: #243349;
+    --pill-run-bd: rgba(96, 165, 250, 0.20);
+    --pill-run-fg: #60a5fa;
+    --pill-perm-bg: #342818;
+    --pill-perm-hbg: #463317;
+    --pill-perm-bd: rgba(245, 158, 11, 0.28);
+    --pill-perm-fg: #fbbf24;
+    --pill-unr-bg: #162c23;
+    --pill-unr-hbg: #173828;
+    --pill-unr-bd: rgba(34, 197, 94, 0.26);
+    --pill-unr-fg: #4ade80;
+    --pill-err-bg: #342226;
+    --pill-err-hbg: #46292d;
+    --pill-err-bd: rgba(248, 113, 113, 0.28);
+    --pill-err-fg: #f87171;
+
+    --bd-run-bg: rgba(59, 130, 246, 0.16);
+    --bd-run-bd: rgba(96, 165, 250, 0.36);
+    --bd-run-fg: #60a5fa;
+
+    --comp-ok-bg: rgba(34, 197, 94, 0.09);
+    --comp-ok-bd: rgba(34, 197, 94, 0.24);
+    --comp-err-bg: rgba(248, 113, 113, 0.11);
+    --comp-err-bd: rgba(248, 113, 113, 0.28);
+    --comp-line: rgba(255, 255, 255, 0.14);
+
+    --popover-shadow: 0 12px 32px rgba(0, 0, 0, 0.52);
+    --spec-bg: rgba(108, 139, 255, 0.14);
+    --spec-bd: rgba(108, 139, 255, 0.36);
+    --spec-fg: #b8c7ff;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, textarea { font-family: inherit; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  .tnum { font-variant-numeric: tabular-nums; }
+
+  /* ===== Master Header ===== */
+  .master-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+  .master-bar {
+    flex-shrink: 0;
+    background: var(--s0);
+    border-bottom: 1px solid var(--border);
+    padding: 8px 14px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 40;
+  }
+  .master-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .brand-mark {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: var(--st-run-bg-sel);
+    border: 1px solid var(--st-run-bd-sel);
+    color: var(--st-run-ac);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .brand-tag {
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--s1);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .brand-tag.accent {
+    background: var(--st-run-bg);
+    border-color: var(--st-run-bd);
+    color: var(--st-run-ac);
+  }
+
+  .master-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .seg {
+    display: inline-flex;
+    background: var(--s1);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button, .ctrl-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 4px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background .14s, color .14s;
+    white-space: nowrap;
+  }
+  .seg button.active {
+    background: var(--s0);
+    color: var(--fg);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.10);
+  }
+  .ctrl-btn {
+    border: 1px solid var(--border);
+    background: var(--s1);
+    padding: 5px 10px;
+  }
+  .ctrl-btn.active {
+    background: var(--spec-bg);
+    border-color: var(--spec-bd);
+    color: var(--spec-fg);
+    font-weight: 600;
+  }
+
+  .master-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .master-tabs::-webkit-scrollbar { display: none; }
+  .tab-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 7px 12px;
+    border-bottom: 2px solid transparent;
+    cursor: pointer;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: color .14s, border-color .14s;
+  }
+  .tab-btn:hover { color: var(--fg); }
+  .tab-btn.active {
+    color: var(--st-run-ac);
+    font-weight: 600;
+    border-bottom-color: var(--st-run-ac);
+  }
+  .tab-badge {
+    font-size: 10px;
+    font-weight: 500;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--s1);
+    color: var(--muted-2);
+    border: 1px solid var(--border);
+  }
+  .tab-btn.active .tab-badge {
+    background: var(--st-run-bg-sel);
+    border-color: var(--st-run-bd);
+    color: var(--st-run-ac);
+  }
+
+  .master-body {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
+  }
+  .view-panel {
+    display: none;
+    width: 100%;
+    height: 100%;
+  }
+  .view-panel.active {
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ===== Module Iframe Studio (100% inline srcdoc, works in Paseo preview) ===== */
+  .module-bar {
+    flex-shrink: 0;
+    padding: 6px 14px;
+    background: var(--s1);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 11.5px;
+    color: var(--muted);
+    flex-wrap: wrap;
+  }
+  .module-frame {
+    flex: 1;
+    width: 100%;
+    border: none;
+    background: var(--bg);
+  }
+
+  /* ===== Annotation Badges ===== */
+  .spec-tag {
+    display: none;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--spec-bg);
+    border: 1px dashed var(--spec-bd);
+    color: var(--spec-fg);
+    white-space: nowrap;
+  }
+  [data-annotate="true"] .spec-tag { display: inline-flex; align-items: center; gap: 4px; }
+
+  /* ===== 1B Aurora 24-layer Inverse-Alpha Silk Animation ===== */
+  @keyframes pc-comet-travel {
+    from { stroke-dashoffset: 100; }
+    to { stroke-dashoffset: 0; }
+  }
+  @keyframes pc-breathe-light {
+    0%, 100% { border-color: rgba(37, 99, 235, 0.18); }
+    50% { border-color: rgba(14, 165, 233, 0.65); }
+  }
+  @keyframes pc-breathe-dark {
+    0%, 100% { border-color: rgba(96, 165, 250, 0.22); }
+    50% { border-color: rgba(125, 211, 252, 0.78); }
+  }
+  @keyframes ep-task-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.84; }
+  }
+  /* Exact 4420ms ease-in-out blink (4200ms rest + 90ms close + 130ms open) */
+  @keyframes ep-bot-blink {
+    0%, 95.02%, 100% { transform: scaleY(1); }
+    97.06% { transform: scaleY(0.18); }
+  }
+
+  .pc-comet-svg {
+    position: absolute;
+    inset: -0.75px;
+    width: calc(100% + 1.5px);
+    height: calc(100% + 1.5px);
+    pointer-events: none;
+    overflow: visible;
+    z-index: 3;
+  }
+  .status-pill .pc-comet-svg {
+    inset: -0.5px;
+    width: calc(100% + 1px);
+    height: calc(100% + 1px);
+  }
+  .pc-comet-seg {
+    animation: pc-comet-travel var(--comet-dur, 4.4s) linear infinite;
+    animation-delay: var(--comet-delay, 0s);
+  }
+  [data-paseo-comet-paused="true"] .pc-comet-seg,
+  [data-paseo-comet-paused="true"] .comet-card[data-status="running"],
+  [data-paseo-comet-paused="true"] .status-pill[data-status="running"] { animation-play-state: paused; }
+  @media (prefers-reduced-motion: reduce) {
+    .pc-comet-seg, .ep-sq.in_progress, .ep-bot-eyes { animation: none !important; }
+  }
+
+  /* ===== CometCardFrame (client/status/comet-border.tsx:646-760) ===== */
+  .comet-card {
+    position: relative;
+    border-radius: 10px;
+    border: 1.5px solid var(--st-idle-bd);
+    background: var(--st-idle-bg);
+    transition: background .14s, border-color .14s, box-shadow .14s;
+  }
+  .comet-card[data-rx="9"] { border-radius: 9px; }
+  .comet-card[data-status="running"] { background: var(--st-run-bg); border-color: transparent; }
+  .comet-card[data-status="running"]:hover { background: var(--st-run-bg-hover); }
+  [data-effect="breathe"] .comet-card[data-status="running"] {
+    border-color: var(--st-run-bd);
+    animation: pc-breathe-light 2.1s ease-in-out infinite;
+  }
+  [data-theme="dark"][data-effect="breathe"] .comet-card[data-status="running"] {
+    animation: pc-breathe-dark 2.1s ease-in-out infinite;
+  }
+  .comet-card[data-status="permission"] { background: var(--st-perm-bg); border-color: var(--st-perm-bd); }
+  .comet-card[data-status="permission"]:hover { background: var(--st-perm-bg-hover); border-color: var(--st-perm-bd-hover); }
+  .comet-card[data-status="unread"] { background: var(--st-unr-bg); border-color: var(--st-unr-bd); }
+  .comet-card[data-status="unread"]:hover { background: var(--st-unr-bg-hover); border-color: var(--st-unr-bd-hover); }
+  .comet-card[data-status="error"] { background: var(--st-err-bg); border-color: var(--st-err-bd); }
+  .comet-card[data-status="error"]:hover { background: var(--st-err-bg-hover); border-color: var(--st-err-bd-hover); }
+  .comet-card[data-status="idle"]:hover { background: var(--st-idle-bg-hover); border-color: var(--st-idle-bd-hover); }
+
+  /* Neutral surface for review/done/archived cards (board-panel.tsx:338-344) */
+  .comet-card[data-neutral="surface0"] { background: var(--s0); border-color: var(--border); }
+  .comet-card[data-neutral="surface0"]:hover { background: var(--s0); border-color: var(--border-strong); }
+  .comet-card[data-neutral="surface1"] { background: var(--s1); border-color: var(--border); }
+  .comet-card[data-neutral="surface1"]:hover { background: var(--s1); border-color: var(--border-strong); }
+
+  .comet-card.selected { box-shadow: var(--st-sel-shadow); }
+  .comet-card.selected[data-status="running"] { box-shadow: var(--st-sel-shadow-run); }
+  .comet-card.selected[data-status="idle"] { background: var(--st-idle-bg-sel); border-color: var(--st-idle-bd-sel); }
+  .comet-card.selected[data-status="running"] { background: var(--st-run-bg-sel); }
+  [data-effect="breathe"] .comet-card.selected[data-status="running"] { border-color: var(--st-run-bd-sel); }
+  .comet-card.selected[data-status="permission"] { background: var(--st-perm-bg-sel); border-color: var(--st-perm-bd-sel); }
+  .comet-card.selected[data-status="unread"] { background: var(--st-unr-bg-sel); border-color: var(--st-unr-bd-sel); }
+  .comet-card.selected[data-status="error"] { background: var(--st-err-bg-sel); border-color: var(--st-err-bd-sel); }
+
+  /* Actual JSX selectedBar at comet-border.tsx:759 (border-radius: 999px) */
+  .selected-bar {
+    position: absolute;
+    left: 2.5px;
+    top: 7px;
+    bottom: 7px;
+    width: 2.5px;
+    border-radius: 999px;
+    z-index: 4;
+    pointer-events: none;
+  }
+  .comet-card[data-status="idle"] .selected-bar { background: var(--st-idle-ac); }
+  .comet-card[data-status="running"] .selected-bar { background: var(--st-run-ac); }
+  .comet-card[data-status="permission"] .selected-bar { background: var(--st-perm-ac); }
+  .comet-card[data-status="unread"] .selected-bar { background: var(--st-unr-ac); }
+  .comet-card[data-status="error"] .selected-bar { background: var(--st-err-ac); }
+
+  /* ===== Tab 1: Three-Column Panorama Workbench ===== */
+  .workbench-wrap {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 10px 12px;
+    display: flex;
+    justify-content: center;
+  }
+  @media (max-width: 1180px) {
+    .master-bar { padding: 7px 10px 0; gap: 6px; }
+    .brand-tag.hide-compact { display: none; }
+    .workbench-wrap { padding: 8px; }
+  }
+  @media (max-width: 520px) {
+    .master-bar { padding: 6px 8px 0; gap: 5px; }
+    .master-controls { gap: 4px; }
+    .seg button, .ctrl-btn { padding: 4px 7px; font-size: 11px; }
+    .tab-btn { padding: 6px 8px; font-size: 11.5px; }
+    .module-bar { padding: 5px 8px; font-size: 11px; }
+    .workbench-wrap { padding: 6px; }
+  }
+  .workbench-stage {
+    width: 100%;
+    max-width: 1520px;
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-width: 0;
+  }
+  [data-device="mobile"] .workbench-stage {
+    max-width: min(394px, 100%);
+    margin: 0 auto;
+  }
+  .workbench {
+    width: 100%;
+    max-width: 1520px;
+    min-height: 540px;
+    height: 100%;
+    display: grid;
+    grid-template-columns: 274px minmax(0, 1fr) 368px;
+    gap: 10px;
+  }
+  @media (max-width: 1220px) {
+    .workbench {
+      grid-template-columns: 224px minmax(0, 1fr) 296px;
+      gap: 8px;
+    }
+  }
+  @media (max-width: 980px) {
+    .workbench {
+      grid-template-columns: minmax(0, 1fr);
+      height: auto;
+    }
+  }
+  [data-device="mobile"] .workbench {
+    max-width: min(394px, 100%);
+    min-height: 640px;
+    height: 100%;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mobile-pane-nav {
+    display: none;
+    gap: 4px;
+    background: var(--s0);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 4px;
+    margin-bottom: 8px;
+  }
+  [data-device="mobile"] .mobile-pane-nav { display: flex; }
+  .mobile-pane-nav button {
+    flex: 1;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 7px 6px;
+    border-radius: 7px;
+    cursor: pointer;
+  }
+  .mobile-pane-nav button.active {
+    background: var(--st-run-bg-sel);
+    color: var(--st-run-ac);
+    font-weight: 600;
+  }
+  [data-device="mobile"] .pane-col { display: none; }
+  [data-device="mobile"] .pane-col.mob-active { display: flex; }
+
+  .pane-col {
+    background: var(--s0);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  /* ===== Left Column: Aurora Sidebar (1:1 sidebar-view.tsx) ===== */
+  .sb-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  [data-device="mobile"] .sb-head { padding: 8px 14px; }
+  .sb-head-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 14px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sb-settings-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    background: var(--s1);
+    border-bottom: 1px solid var(--border);
+  }
+  .sb-toggle-chip {
+    border: 1px solid var(--border);
+    background: var(--s0);
+    color: var(--muted);
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background .12s, color .12s, border-color .12s;
+  }
+  .sb-toggle-chip.on {
+    background: var(--st-run-bg-sel);
+    border-color: var(--st-run-bd-sel);
+    color: var(--st-run-ac);
+    font-weight: 600;
+  }
+  .sb-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .sb-icon-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .sb-icon-btn:hover { background: var(--s1); }
+  .sb-icon-btn.bright-hover:hover { color: var(--fg); }
+
+  .sb-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 5px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  [data-device="mobile"] .sb-scroll { padding: 6px 10px; }
+  .sb-group { display: flex; flex-direction: column; gap: 3px; }
+  .sb-pin-head {
+    padding: 2px 4px 0;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--muted);
+  }
+  .sb-project-head {
+    min-height: 26px;
+    padding: 2px 4px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    cursor: pointer;
+  }
+  .sb-project-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .sb-proj-icon {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1;
+    color: #ffffff;
+    flex-shrink: 0;
+    letter-spacing: -0.02em;
+  }
+  .sb-project-right {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 24px;
+    color: var(--muted);
+  }
+
+  .sb-card-in {
+    padding: 6px 9px 6px 10.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    cursor: pointer;
+  }
+  .sb-row1 {
+    min-height: 24px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  /* Exact sidebar-view.tsx:286 — NEVER 600! 500 when active/non-idle, 400 when idle */
+  .sb-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 12.5px;
+    line-height: 17px;
+    font-weight: 400;
+    color: var(--fg);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sb-title.emphasized { font-weight: 500; }
+
+  .sb-right-slot {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 400;
+  }
+  .sb-counter {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 400;
+  }
+  .sb-age-wrap {
+    position: relative;
+    min-width: 24px;
+    height: 24px;
+    display: inline-flex;
+    justify-content: flex-end;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .sb-age-slot {
+    white-space: nowrap;
+    transition: opacity .1s ease;
+  }
+  .sb-more-btn { width: 24px; height: 24px; border-radius: 5px; }
+  [data-device="mobile"] .sb-more-btn { width: 28px; height: 28px; border-radius: 7px; }
+  .sb-archive-hover {
+    position: absolute;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    display: inline-flex;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .1s ease;
+  }
+  .comet-card:hover .sb-age-slot { visibility: hidden; opacity: 0; }
+  .comet-card:hover .sb-archive-hover { opacity: 1; pointer-events: auto; }
+  [data-device="mobile"] .comet-card:hover .sb-age-slot { visibility: visible; opacity: 1; }
+  [data-device="mobile"] .sb-archive-hover { display: none !important; }
+
+  .sb-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    color: var(--muted);
+  }
+  .sb-meta-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    font-weight: 400;
+  }
+  .sb-meta-item.branch-chip { font-size: 12px; font-weight: 400; }
+  .sb-meta-item.sidechat-chip { font-size: 11px; font-weight: 600; }
+  .sb-diff-add { color: var(--p-m-done); font-weight: 400; }
+  .sb-diff-del { color: var(--p-m-err); font-weight: 400; }
+  .sb-tag {
+    font-size: 10.5px;
+    font-weight: 400;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--s2);
+    color: var(--fg);
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ===== Center Column: Main Session ===== */
+  .chat-head {
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .chat-head-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .chat-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chat-branch {
+    font-size: 11px;
+    color: var(--muted);
+    background: var(--s1);
+    border: 1px solid var(--border);
+    padding: 1px 7px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .chat-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    position: relative;
+  }
+  .chat-scroll > * { flex-shrink: 0; }
+
+  /* QuotedUserMessageCard (quoted-user-message.tsx:105) */
+  .user-bubble-wrap { display: flex; justify-content: flex-end; }
+  .user-bubble {
+    max-width: 90%;
+    background: var(--s2);
+    border: 1px solid var(--border);
+    border-radius: 16px 4px 16px 16px;
+    padding: 10px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-wrap: anywhere;
+  }
+  .quote-subcard {
+    background: var(--s0);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: 3px 8px 8px 3px;
+    padding: 6px 9px;
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    overflow-wrap: anywhere;
+  }
+  .quote-subcard.expandable { cursor: pointer; }
+  .quote-sub-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .quote-sub-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+  .quote-sub-hint { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+  .quote-sub-text {
+    font-size: 12.5px;
+    line-height: 18px;
+    color: var(--fg);
+  }
+  .quote-sub-text.clamped {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .quote-subcard-note {
+    margin-top: 2px;
+    padding-top: 5px;
+    border-top: 1px solid var(--border);
+    color: var(--fg);
+    font-size: 11.5px;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .quote-note-label { font-size: 11px; font-weight: 600; color: var(--accent); flex-shrink: 0; }
+  .user-bubble-body { font-size: 14px; line-height: 21px; color: var(--fg); }
+
+  /* Assistant Message + Web Floating Selection Bar (selection-overlay.ts:78,146) */
+  .asst-block {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .sel-highlight {
+    background: rgba(59, 91, 253, 0.16);
+    border-radius: 3px;
+    padding: 0 2px;
+  }
+  .sel-bar {
+    align-self: flex-start;
+    background: var(--s0);
+    border: 1px solid var(--border-strong);
+    border-radius: 9px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+    padding: 5px;
+    display: inline-flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .sel-bar-row { display: flex; align-items: center; gap: 6px; }
+  .sel-btn {
+    border: 1px solid var(--border);
+    background: var(--s1);
+    color: var(--fg);
+    font-size: 12px;
+    line-height: 1.2;
+    font-weight: 500;
+    padding: 4px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .sel-btn:hover { background: var(--s2); }
+  .sel-btn.primary { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); }
+  .sel-note-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding-top: 4px;
+    border-top: 1px solid var(--border);
+  }
+  .sel-note-row input {
+    width: 210px;
+    max-width: 100%;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--s1);
+    color: var(--fg);
+    font-size: 12px;
+    padding: 5px 8px;
+    outline: none;
+  }
+
+  /* VisualReplyCard (client/visual/card.tsx) */
+  .vis-card {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--s1);
+    overflow: hidden;
+  }
+  .vis-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    background: var(--s1);
+    border-bottom: 1px solid var(--border);
+  }
+  .vis-head.collapsed { border-bottom-color: transparent; }
+  .vis-head-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+    background: transparent;
+    border: none;
+    padding: 0;
+    text-align: left;
+    color: inherit;
+    cursor: pointer;
+  }
+  .vis-title { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .vis-sub { font-size: 10.5px; color: var(--muted); font-weight: 400; }
+
+  /* ===== Unified Card Header Right-Zone ([Info] [Action] | [Collapse]) ===== */
+  .hdr-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .hdr-icon-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .hdr-sep {
+    width: 1px;
+    height: 12px;
+    background: var(--border);
+    opacity: 0.85;
+    flex-shrink: 0;
+  }
+  .hdr-icon-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background .12s, color .12s;
+  }
+  .hdr-icon-btn:hover { background: rgba(15, 23, 42, 0.06); color: var(--fg); }
+  [data-theme="dark"] .hdr-icon-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--fg); }
+  .hdr-icon-btn:active { opacity: 0.65; }
+  [data-device="mobile"] .hdr-icon-btn { width: 32px; height: 32px; }
+  .hdr-action-btn {
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--p-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background .12s, color .12s, opacity .12s;
+  }
+  .hdr-action-btn:hover { background: rgba(15, 23, 42, 0.06); color: var(--fg); }
+  [data-theme="dark"] .hdr-action-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--fg); }
+  .hdr-action-btn:active { opacity: 0.65; }
+  .hdr-action-btn.accent { color: var(--p-running); }
+  .hdr-action-btn.accent:hover { background: rgba(67, 56, 202, 0.09); color: var(--p-running); }
+  [data-theme="dark"] .hdr-action-btn.accent:hover { background: rgba(129, 140, 248, 0.16); color: var(--p-running); }
+  .hdr-action-btn.danger { color: var(--p-err); }
+  .hdr-action-btn.danger:hover { background: rgba(189, 37, 37, 0.09); color: var(--p-err); }
+  [data-theme="dark"] .hdr-action-btn.danger:hover { background: rgba(248, 113, 113, 0.16); color: var(--p-err); }
+  .hdr-action-btn.confirm { color: var(--p-err); background: rgba(189, 37, 37, 0.12); font-weight: 600; }
+  [data-theme="dark"] .hdr-action-btn.confirm { background: rgba(248, 113, 113, 0.20); }
+  [data-device="mobile"] .hdr-action-btn { height: 34px; padding: 0 9px; }
+  .hdr-collapse-btn {
+    height: 24px;
+    padding: 0 5px 0 6px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--p-muted);
+    font-size: 11px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background .12s, color .12s, opacity .12s;
+  }
+  .hdr-collapse-btn:hover { background: rgba(15, 23, 42, 0.06); color: var(--fg); }
+  [data-theme="dark"] .hdr-collapse-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--fg); }
+  .hdr-collapse-btn:active { opacity: 0.65; }
+  [data-device="mobile"] .hdr-collapse-btn { height: 34px; padding: 0 7px; }
+  .icon-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .icon-btn:hover { background: var(--s1); color: var(--fg); border-color: var(--border); }
+  .vis-body {
+    padding: 10px 12px;
+    background: var(--s0);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .vis-metric {
+    background: var(--s1);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .vis-metric-label { font-size: 10.5px; color: var(--muted); }
+  .vis-metric-val { font-size: 16px; font-weight: 700; margin: 2px 0 6px; }
+  .vis-bar-track { height: 6px; border-radius: 99px; background: var(--s2); overflow: hidden; }
+  .vis-bar-fill { height: 100%; border-radius: 99px; }
+
+  /* Completion Batch Card (client/matter/completion-card.tsx) */
+  .comp-card {
+    border-radius: 11px;
+    border: 1px solid var(--comp-ok-bd);
+    background: var(--comp-ok-bg);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .comp-head {
+    min-height: 34px;
+    padding: 6px 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+  }
+  [data-device="mobile"] .comp-head { min-height: 44px; }
+  .comp-head-toggle {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: var(--fg);
+    text-align: left;
+  }
+  .comp-head-toggle:active { opacity: .68; }
+  .comp-title { flex: 1; font-size: 12px; font-weight: 600; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .comp-duration {
+    font-size: 11px;
+    font-weight: 500;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+    color: var(--p-done);
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .comp-body {
+    padding: 5px 10px 8px;
+    border-top: 1px solid var(--comp-ok-bd);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .comp-item { position: relative; }
+  .comp-trunk {
+    position: absolute;
+    left: 4px;
+    top: 11px;
+    bottom: -3px;
+    width: 1px;
+    background: var(--comp-line);
+    pointer-events: none;
+  }
+  .comp-row { display: flex; align-items: center; gap: 5px; min-height: 24px; }
+  .comp-rail {
+    width: 13px;
+    height: 24px;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .comp-branch {
+    position: absolute;
+    left: 4px;
+    top: 0;
+    width: 9px;
+    height: 12px;
+    border-left: 1px solid var(--comp-line);
+    border-bottom: 1px solid var(--comp-line);
+    border-bottom-left-radius: 4px;
+  }
+  .comp-row-main { flex: 1; min-width: 0; }
+  .comp-row-line { display: flex; align-items: center; gap: 6px; min-height: 22px; font-size: 11.5px; }
+  .comp-sum-btn {
+    border: none;
+    background: transparent;
+    padding: 0 5px;
+    height: 22px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--p-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background .12s, color .12s;
+  }
+  .comp-sum-btn:hover { background: rgba(15, 23, 42, 0.06); color: var(--fg); }
+  [data-theme="dark"] .comp-sum-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--fg); }
+  .comp-sum-btn.expanded { color: var(--p-done); }
+  .comp-sum-btn.expanded:hover { background: rgba(8, 120, 91, 0.09); color: var(--p-done); }
+  [data-theme="dark"] .comp-sum-btn.expanded:hover { background: rgba(52, 211, 153, 0.14); color: var(--p-done); }
+  .comp-digest {
+    margin: 2px 0 4px 24px;
+    padding-left: 8px;
+    border-left: 2px solid var(--p-done);
+    font-size: 11.5px;
+    line-height: 17px;
+    color: var(--fg);
+  }
+
+  /* ===== Active Execution Panel (1:1 subagent-tree.tsx + execution-panel-elements.tsx) ===== */
+  .ep-outer { padding: 10px 0 6px; }
+  [data-device="mobile"] .ep-outer { padding: 6px 0 4px; }
+  .ep-panel {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--s1);
+    padding: 4px 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  [data-device="mobile"] .ep-panel { padding: 2px 10px; }
+  .ep-inline-total {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+    padding: 0 2px;
+  }
+  .ep-top-label { font-size: 10.5px; line-height: 14px; font-weight: 400; color: var(--p-muted); }
+  .ep-top-val { font-size: 11px; line-height: 16px; font-weight: 500; color: var(--fg); }
+
+  .ep-sec-head {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-height: 30px;
+  }
+  [data-device="mobile"] .ep-sec-head { gap: 5px; }
+  .ep-sec-main {
+    flex: 1;
+    min-width: 0;
+    min-height: 32px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  [data-device="mobile"] .ep-sec-main { min-height: 44px; }
+  /* badge: 10.5px/15px/600 (NOT 700!), marks[tone] + "1a" (~10.2%) */
+  .ep-badge {
+    min-width: 72px;
+    text-align: center;
+    border-radius: 6px;
+    padding: 2px 5px;
+    font-size: 10.5px;
+    line-height: 15px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .ep-badge.running { background: rgba(67, 56, 202, 0.102); color: var(--p-running); }
+  [data-theme="dark"] .ep-badge.running { background: rgba(165, 180, 252, 0.102); }
+  .ep-badge.done { background: rgba(8, 120, 91, 0.102); color: var(--p-done); }
+  [data-theme="dark"] .ep-badge.done { background: rgba(52, 211, 153, 0.102); }
+  .ep-badge.permission { background: rgba(165, 74, 8, 0.102); color: var(--p-perm); }
+  [data-theme="dark"] .ep-badge.permission { background: rgba(251, 191, 36, 0.102); }
+  .ep-badge.error { background: rgba(189, 37, 37, 0.102); color: var(--p-err); }
+  [data-theme="dark"] .ep-badge.error { background: rgba(248, 113, 113, 0.102); }
+  .ep-badge.stopped { background: rgba(102, 110, 125, 0.102); color: var(--p-stopped); }
+  [data-theme="dark"] .ep-badge.stopped { background: rgba(161, 167, 179, 0.102); }
+
+  .ep-sec-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--fg);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  /* suffix: 10.5px / 400 (NOT 11px/600!) */
+  .ep-sec-suffix {
+    font-size: 10.5px;
+    font-weight: 400;
+    color: var(--p-perm);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex-shrink: 0;
+  }
+  /* Action: 11px / 500, no hover fill, active opacity 0.55 */
+  .ep-text-action {
+    border: none;
+    background: transparent;
+    padding: 0 4px;
+    min-height: 32px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--p-muted);
+    cursor: pointer;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  [data-device="mobile"] .ep-text-action { min-height: 44px; min-width: 44px; }
+  .ep-text-action:active { opacity: 0.55; }
+  .ep-text-action.danger { color: var(--p-err); }
+  .ep-text-action.confirm { color: var(--p-err); font-weight: 500; }
+  .ep-text-action.done { color: var(--p-done); }
+  .ep-text-action.accent { color: var(--p-running); }
+  .ep-text-action.perm { color: var(--p-perm); }
+
+  .ep-divider { height: 1px; background: var(--border); margin: 5px 0; }
+
+  /* TaskList */
+  .ep-task-row {
+    height: 24px;
+    display: flex;
+    align-items: center;
+    gap: 5.5px;
+    font-size: 11.5px;
+  }
+  .ep-sq {
+    width: 12.5px;
+    height: 12.5px;
+    border-radius: 3px;
+    flex-shrink: 0;
+  }
+  .ep-sq.done { background: var(--p-m-done); }
+  .ep-sq.in_progress { background: var(--p-m-running); animation: ep-task-pulse 2.3s ease-in-out infinite; }
+  .ep-sq.pending { border: 1.4px solid var(--p-pending); background: transparent; }
+  .ep-task-text {
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ep-task-text.muted { color: var(--p-muted); font-weight: 400; }
+  .ep-task-text.active { color: var(--fg); font-weight: 600; }
+
+  /* Timer: 11px / 400 / min-width: 48px, colored ONLY for running & permission */
+  .ep-timer {
+    min-width: 48px;
+    text-align: right;
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--p-muted);
+    flex-shrink: 0;
+  }
+  .ep-timer.running { color: var(--p-running); }
+  .ep-timer.permission { color: var(--p-perm); }
+
+  /* Nested L1 / L2 Branch Tree (axis=6.25px, indent=19px, elbow top:0 h:16 r:3px) */
+  .ep-agent-wrap {
+    position: relative;
+    border-radius: 5px;
+  }
+  .ep-agent-wrap.tone-permission { background: rgba(165, 74, 8, 0.063); }
+  [data-theme="dark"] .ep-agent-wrap.tone-permission { background: rgba(251, 191, 36, 0.063); }
+
+  .ep-agent-row {
+    position: relative;
+    min-height: 32px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding-right: 4px;
+  }
+  [data-device="mobile"] .ep-agent-row {
+    min-height: 44px;
+    align-items: flex-start;
+    padding-top: 0;
+    padding-bottom: 5px;
+  }
+  .ep-branch-rail {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+  .ep-trunk-l1 { position: absolute; left: 5.75px; width: 1px; }
+  .ep-trunk-l2 { position: absolute; left: 24.75px; width: 1px; }
+  /* Exact elbow: top:0, height:center(16px), width:11.5px, border-bottom-left-radius:3px */
+  .ep-elbow {
+    position: absolute;
+    top: 0;
+    width: 11.5px;
+    height: 16px;
+    border-left: 1px solid;
+    border-bottom: 1px solid;
+    border-bottom-left-radius: 3px;
+  }
+  [data-device="mobile"] .ep-elbow,
+  .ep-agent-wrap.stacked .ep-elbow,
+  .ep-agent-row.stacked .ep-elbow { height: 12px; }
+  .ep-bot {
+    position: absolute;
+    width: 14px;
+    height: 14px;
+    top: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  [data-device="mobile"] .ep-bot,
+  .ep-agent-wrap.stacked .ep-bot,
+  .ep-agent-row.stacked .ep-bot { top: 5px; }
+  .ep-bot-eyes {
+    transform-origin: center;
+    animation: ep-bot-blink 4420ms ease-in-out infinite;
+  }
+  .ep-agent-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  [data-device="mobile"] .ep-agent-body,
+  .ep-agent-row.stacked .ep-agent-body {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+  .ep-agent-row.stacked {
+    min-height: 44px;
+    align-items: flex-start;
+    padding-top: 0;
+    padding-bottom: 5px;
+  }
+  .ep-agent-mainline {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  [data-device="mobile"] .ep-agent-mainline,
+  .ep-agent-row.stacked .ep-agent-mainline { min-height: 24px; }
+  .ep-agent-status {
+    font-size: 10.5px;
+    line-height: 14px;
+    font-weight: 400;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  /* Exact AgentRow title: 11.5px/16px; done/stopped = 400 muted, active = 600 text */
+  .ep-agent-title {
+    background: transparent;
+    border: none;
+    padding: 0;
+    font-size: 11.5px;
+    line-height: 16px;
+    font-weight: 600;
+    color: var(--fg);
+    cursor: pointer;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .ep-agent-title.done-muted { font-weight: 400; color: var(--p-muted); }
+  .ep-agent-title:hover { color: var(--p-running); text-decoration: underline; }
+
+  .ep-agent-meta-group {
+    display: inline-flex;
+    align-items: center;
+    column-gap: 11px;
+    margin-right: 5px;
+    flex-shrink: 0;
+  }
+  [data-device="mobile"] .ep-agent-meta-group,
+  .ep-agent-row.stacked .ep-agent-meta-group {
+    column-gap: 7px;
+    row-gap: 2px;
+    margin-right: 0;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  .ep-meta-model {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10.5px;
+    line-height: 14px;
+    font-weight: 500;
+    color: var(--p-muted);
+    white-space: nowrap;
+  }
+  .ep-meta-mode {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10.5px;
+    line-height: 14px;
+    font-weight: 400;
+    color: var(--p-muted);
+    white-space: nowrap;
+  }
+  .ep-allow-btn {
+    border: none;
+    border-radius: 5px;
+    background: var(--p-m-perm);
+    color: var(--p-perm-ink);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 8px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .ep-allow-btn:active { opacity: 0.55; }
+  .ep-agent-detail {
+    font-size: 11.5px;
+    line-height: 16px;
+    font-weight: 400;
+    color: var(--p-perm);
+    padding: 0 8px 5px 37.25px;
+  }
+  .ep-segments {
+    display: flex;
+    gap: 2px;
+    height: 2px;
+    margin: 5px 0;
+    border-radius: 1px;
+    overflow: hidden;
+  }
+  .ep-seg-piece { flex: 1; }
+
+  /* ===== Composer Dock + Exact blendOverSurface StatusComposerPills ===== */
+  .composer-dock {
+    position: relative;
+    border-top: 1px solid var(--border);
+    background: var(--s0);
+    padding: 8px 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .pills-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    position: relative;
+  }
+  .status-pill {
+    position: relative;
+    min-height: 32px;
+    max-width: 260px;
+    padding: 0 11px 0 10px;
+    border-radius: 16px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    user-select: none;
+    transition: background .12s, border-color .12s;
+  }
+  .status-pill[data-status="idle"] {
+    padding: 0 12px;
+    gap: 6px;
+    font-weight: 400;
+    background: var(--pill-idle-bg);
+    border: 1px solid var(--pill-idle-bd);
+    color: var(--pill-idle-fg);
+  }
+  .status-pill[data-status="idle"]:hover { background: var(--pill-idle-hbg); color: var(--fg); }
+  .status-pill[data-status="running"] {
+    background: var(--pill-run-bg);
+    border: 1px solid transparent;
+    color: var(--pill-run-fg);
+  }
+  [data-effect="breathe"] .status-pill[data-status="running"] {
+    border-color: var(--pill-run-bd);
+    animation: pc-breathe-light 2.1s ease-in-out infinite;
+  }
+  [data-theme="dark"][data-effect="breathe"] .status-pill[data-status="running"] {
+    animation: pc-breathe-dark 2.1s ease-in-out infinite;
+  }
+  .status-pill[data-status="running"]:hover { background: var(--pill-run-hbg); }
+  .status-pill[data-status="permission"] {
+    background: var(--pill-perm-bg);
+    border: 1.25px solid var(--pill-perm-bd);
+    color: var(--pill-perm-fg);
+  }
+  .status-pill[data-status="permission"]:hover { background: var(--pill-perm-hbg); }
+  .status-pill[data-status="unread"] {
+    background: var(--pill-unr-bg);
+    border: 1.25px solid var(--pill-unr-bd);
+    color: var(--pill-unr-fg);
+  }
+  .status-pill[data-status="error"] {
+    background: var(--pill-err-bg);
+    border: 1.25px solid var(--pill-err-bd);
+    color: var(--pill-err-fg);
+  }
+  .status-pill.quote-pill {
+    padding: 0 6px 0 10px;
+    gap: 4px;
+    background: var(--pill-run-bg);
+    border: 1.5px solid var(--pill-run-bd);
+    color: var(--pill-run-fg);
+  }
+  .status-pill.quote-pill:hover {
+    background: var(--pill-run-hbg);
+    border-color: var(--st-run-bd-hover);
+  }
+  .pill-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pill-x {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    opacity: 0.78;
+  }
+  .pill-x:active { opacity: 0.65; }
+
+  .composer-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    background: var(--s1);
+    padding: 6px 8px 6px 11px;
+  }
+  .composer-box input {
+    flex: 1;
+    border: none;
+    background: transparent;
+    color: var(--fg);
+    font-size: 12.5px;
+    outline: none;
+  }
+  .composer-send {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border: none;
+    background: var(--accent);
+    color: var(--accent-fg);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  /* ===== Floating Popovers (SideChatListPopover & PendingQuotePopover) ===== */
+  .dock-popover {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 12px;
+    width: 312px;
+    max-height: 380px;
+    background: var(--s0);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    box-shadow: var(--popover-shadow);
+    display: none;
+    flex-direction: column;
+    overflow: hidden;
+    z-index: 30;
+  }
+  .dock-popover.open { display: flex; }
+  .dock-popover.wide { width: 340px; }
+  [data-device="mobile"] .dock-popover { left: 8px; right: 8px; width: auto; }
+  .pop-head {
+    padding: 7px 10px 6px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .pop-ghost-btn {
+    border: 1px solid var(--border);
+    background: var(--s1);
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 3px 8px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+  }
+  .pop-ghost-btn:hover { background: var(--s2); color: var(--fg); }
+  .pop-new-btn {
+    border: 1px solid var(--border);
+    background: var(--s1);
+    color: var(--fg);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+  }
+  .pop-new-btn:hover { background: var(--s2); }
+  [data-device="mobile"] .pop-head.sidechat-desktop-only { display: none; }
+  .pop-list {
+    padding: 7px 7px 6px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 288px;
+  }
+  .pop-foot {
+    padding: 8px 10px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .sidechat-mobile-foot { display: none; }
+  [data-device="mobile"] .sidechat-mobile-foot { display: flex; }
+
+  .sc-row-in {
+    padding: 6.5px 10px 6.5px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    cursor: pointer;
+  }
+  .sc-row1 { display: flex; align-items: center; gap: 6px; min-height: 22px; }
+  /* Exact SideChatPopoverRow title: 12.5px/17px, 500(non-idle/selected) / 400(idle) */
+  .sc-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 12.5px;
+    line-height: 17px;
+    font-weight: 400;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sc-title.emphasized { font-weight: 500; }
+  .sc-right-slot {
+    position: relative;
+    min-width: 34px;
+    height: 22px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-shrink: 0;
+  }
+  .sc-cur {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--st-unr-ac);
+    background: var(--s2);
+    border-radius: 999px;
+    padding: 1px 5px;
+    margin-right: 2px;
+    transition: opacity .1s ease;
+  }
+  .sc-arch {
+    position: absolute;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .1s ease, background .12s, color .12s;
+  }
+  .sc-arch:hover { background: var(--s2); color: var(--fg); }
+  .comet-card:hover .sc-cur { visibility: hidden; opacity: 0; }
+  .comet-card:hover .sc-arch { opacity: 1; pointer-events: auto; }
+  [data-device="mobile"] .sc-right-slot { min-width: auto; height: 28px; gap: 4px; }
+  [data-device="mobile"] .comet-card:hover .sc-cur { visibility: visible; opacity: 1; }
+  [data-device="mobile"] .sc-arch { position: static; transform: none; opacity: 1; pointer-events: auto; width: 28px; height: 28px; }
+  .sc-sub { margin-top: 2px; font-size: 11px; line-height: 14px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+
+  /* ===== Right Column: Task Board Drawer (1:1 board-panel.tsx) ===== */
+  .bd-head {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .bd-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .bd-title-grp { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; }
+  .bd-run-chip {
+    font-size: 10.5px;
+    line-height: 14px;
+    font-weight: 600;
+    padding: 1.5px 6px;
+    border-radius: 999px;
+    background: var(--bd-run-bg);
+    border: 1px solid var(--bd-run-bd);
+    color: var(--bd-run-fg);
+  }
+  .bd-chips { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .bd-chip {
+    min-height: 32px;
+    min-width: 32px;
+    border: 1px solid var(--border);
+    background: var(--s1);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 400;
+    padding: 2px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  [data-device="mobile"] .bd-chip { min-height: 44px; }
+  .bd-chip.active-filter {
+    font-weight: 600;
+    background: var(--bd-run-bg);
+    border-color: var(--bd-run-bd);
+    color: var(--bd-run-fg);
+  }
+  .bd-search {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 30px;
+    padding: 0 4px 0 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--s1);
+    color: var(--muted);
+  }
+  [data-device="mobile"] .bd-search { min-height: 44px; padding: 0 6px 0 10px; border-radius: 10px; }
+  .bd-search input {
+    flex: 1;
+    border: none;
+    background: transparent;
+    color: var(--fg);
+    font-size: 12px;
+    outline: none;
+  }
+  [data-device="mobile"] .bd-search input { font-size: 13px; }
+
+  .bd-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 6px 10px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .bd-group { display: flex; flex-direction: column; gap: 7px; }
+  .bd-group-head {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    min-height: 32px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 3px 2px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+  }
+  [data-device="mobile"] .bd-group-head { min-height: 44px; }
+
+  .bd-card-in {
+    padding: 6px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .bd-summary { font-size: 11.5px; line-height: 17px; color: var(--muted); font-weight: 400; }
+  .bd-domain {
+    font-size: 10.5px;
+    line-height: 15px;
+    color: var(--muted-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* Exact board-panel.tsx approval & decision boxes: transparent bg, 2px left amber line, no box fill */
+  .bd-approval-box {
+    margin-left: 6px;
+    padding: 5px 8px 0;
+    border-left: 2px solid var(--p-m-perm);
+    background: transparent;
+    display: flex;
+    flex-direction: column;
+    font-size: 11.5px;
+    line-height: 17px;
+    color: var(--p-perm);
+  }
+  .bd-approval-box.nested { margin-left: 0; }
+  .bd-decision-box {
+    margin-top: 2px;
+    padding-left: 8px;
+    border-left: 2px solid var(--p-m-perm);
+    background: transparent;
+    font-size: 11.5px;
+    line-height: 17px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .bd-decision-btn {
+    min-height: 28px;
+    padding: 4px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--fg);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .bd-decision-btn:active { opacity: 0.55; }
+  .bd-decision-btn.adopt {
+    border-color: var(--p-perm);
+    color: var(--p-perm);
+  }
+  .bd-agents-count {
+    font-size: 10.5px;
+    line-height: 14px;
+    color: var(--p-muted);
+    margin-top: 2px;
+  }
+  /* Bottom pure-text actions: NO border-top, column-gap: 12px */
+  .bd-foot-actions {
+    display: flex;
+    align-items: center;
+    column-gap: 12px;
+    flex-wrap: wrap;
+  }
+  .bd-foot-actions .ep-text-action { min-height: 36px; min-width: 36px; padding: 0; }
+  [data-device="mobile"] .bd-foot-actions .ep-text-action {
+    min-height: 44px;
+    min-width: 44px;
+    font-size: 11.5px;
+    line-height: 17px;
+    font-weight: 400;
+  }
+  .bd-prompt-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: 2px;
+  }
+  .bd-prompt-row input {
+    flex: 1;
+    min-height: 30px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--s0);
+    color: var(--fg);
+    font-size: 12px;
+    padding: 4px 9px;
+    outline: none;
+  }
+  .bd-send-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--s2);
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .bd-send-btn.ready {
+    border: 0;
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%) translateY(10px);
+    background: var(--fg);
+    color: var(--s0);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 7px 14px;
+    border-radius: 999px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .18s, transform .18s;
+    z-index: 99;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+</style>
+</head>
+<body>
+<svg id="prism-sprite" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true"></svg>
+
+<div class="master-shell">
+  <header class="master-bar">
+    <div class="master-top">
+      <div class="brand">
+        <span class="brand-mark" id="master-logo"></span>
+        <h1>Prism 线上现状设计稿</h1>
+        <span class="brand-tag accent mono">v1.3.1</span>
+        <span class="brand-tag hide-compact">真单文件 srcdoc 融合 · 40 枚真实 SVG · 24 层极光</span>
+      </div>
+      <div class="master-controls">
+        <div class="seg" role="group" aria-label="主题切换">
+          <button type="button" class="active" data-set-theme="light">浅色</button>
+          <button type="button" data-set-theme="dark">深色</button>
+        </div>
+        <div class="seg" role="group" aria-label="视口切换">
+          <button type="button" class="active" data-set-device="desktop">桌面</button>
+          <button type="button" data-set-device="mobile">手机</button>
+        </div>
+        <div class="seg" role="group" aria-label="运行态动效">
+          <button type="button" class="active" data-set-effect="comet">流光</button>
+          <button type="button" data-set-effect="subtle">柔和</button>
+          <button type="button" data-set-effect="breathe">呼吸</button>
+        </div>
+        <button type="button" class="ctrl-btn" id="btn-master-annotate">源码标注</button>
+      </div>
+    </div>
+
+    <nav class="master-tabs" aria-label="设计稿视图切换">
+      <button type="button" class="tab-btn active" data-tab="panorama">
+        <span>全景工作台</span><span class="tab-badge">3 栏联调</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="m1">
+        <span>模块 1 · 侧栏 / 流光 / 图标 / 设置</span><span class="tab-badge">40 SVG + 4 弹窗</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="m2">
+        <span>模块 2 · 执行面板 &amp; L1/L2 子代理树</span><span class="tab-badge">5 场景</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="m3">
+        <span>模块 3 · 旁聊 &amp; 划词引用全链路</span><span class="tab-badge">全交互</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="m4">
+        <span>模块 4 · 任务看板 / 完成卡 / 可视化</span><span class="tab-badge">全状态</span>
+      </button>
+    </nav>
+  </header>
+
+  <main class="master-body">
+    <section class="view-panel active" id="panel-panorama">
+      <div class="workbench-wrap">
+        <div class="workbench-stage">
+          <div class="mobile-pane-nav" role="tablist">
+            <button type="button" data-mob-pane="left">工作区</button>
+            <button type="button" class="active" data-mob-pane="center">主会话</button>
+            <button type="button" data-mob-pane="right">任务看板</button>
+          </div>
+          <div class="workbench">
+            <aside class="pane-col" data-pane="left" id="pano-sidebar"></aside>
+            <section class="pane-col mob-active" data-pane="center" id="pano-chat"></section>
+            <aside class="pane-col" data-pane="right" id="pano-board"></aside>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view-panel" id="panel-m1">
+      <div class="module-bar">
+        <span>规范文档：<span class="mono">design/modules/01-status-sidebar-settings.spec.md</span> · 24 层丝光、40 枚图标、侧栏 4 弹窗与完整设置页（真单文件内联 srcdoc）</span>
+        <span class="mono" style="font-size:10.5px">独立源：modules/01-status-sidebar-settings.html</span>
+      </div>
+      <iframe class="module-frame" data-mod-key="m1" sandbox="allow-scripts" title="模块 1：侧栏、流光、图标与设置页"></iframe>
+    </section>
+
+    <section class="view-panel" id="panel-m2">
+      <div class="module-bar">
+        <span>规范文档：<span class="mono">design/modules/02-execution-panel.spec.md</span> · 16 组色板、L1/L2 树线几何、超 8 条滚动与 5 大场景（真单文件内联 srcdoc）</span>
+        <span class="mono" style="font-size:10.5px">独立源：modules/02-execution-panel.html</span>
+      </div>
+      <iframe class="module-frame" data-mod-key="m2" sandbox="allow-scripts" title="模块 2：主会话执行面板与 L1/L2 子代理树"></iframe>
+    </section>
+
+    <section class="view-panel" id="panel-m3">
+      <div class="module-bar">
+        <span>规范文档：<span class="mono">design/modules/03-companion-quote.spec.md</span> · 旁聊 5 态胶囊、桌面/手机列表弹窗、划词浮动条与时间线气泡（真单文件内联 srcdoc）</span>
+        <span class="mono" style="font-size:10.5px">独立源：modules/03-companion-quote.html</span>
+      </div>
+      <iframe class="module-frame" data-mod-key="m3" sandbox="allow-scripts" title="模块 3：旁聊弹窗与划词引用全链路"></iframe>
+    </section>
+
+    <section class="view-panel" id="panel-m4">
+      <div class="module-bar">
+        <span>规范文档：<span class="mono">design/modules/04-board-completion-visual.spec.md</span> · 7 级看板胶囊、全态看板抽屉、单/多代理完成卡与可视化卡（真单文件内联 srcdoc）</span>
+        <span class="mono" style="font-size:10.5px">独立源：modules/04-board-completion-visual.html</span>
+      </div>
+      <iframe class="module-frame" data-mod-key="m4" sandbox="allow-scripts" title="模块 4：任务看板、完成摘要卡与可视化卡"></iframe>
+    </section>
+  </main>
+</div>
+
+<div class="toast" id="master-toast"></div>
+
+<!--__PRISM_EMBEDDED_MODULES__-->
+
+<script>
+(function () {
+  "use strict";
+
+  const S = 'stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"';
+  const ICONS = {
+    subagent: `<circle ${S} cx="4.25" cy="3.5" r="1.65"/><circle ${S} cx="4.25" cy="12.5" r="1.65"/><circle ${S} cx="11.75" cy="8" r="1.65"/><path ${S} d="M4.25 5.15v5.7"/><path ${S} d="M4.25 5.5c0 1.6 1.25 2.5 3.1 2.5h2.75"/>`,
+    sideChat: `<path ${S} d="M2.25 3.65A1.9 1.9 0 0 1 4.15 1.75h7.7a1.9 1.9 0 0 1 1.9 1.9v5.9a1.9 1.9 0 0 1-1.9 1.9H6.45L3.1 14c-.34.26-.85.02-.85-.41V3.65Z"/><path ${S} d="M5.25 5.45h5.5"/><path ${S} d="M5.25 8.15h3.5"/>`,
+    quote: `<path ${S} d="M2.5 2.75v10.5"/><path ${S} d="M6 4.5h7.5"/><path ${S} d="M6 8h6"/><path ${S} d="M6 11.5h4.25"/>`,
+    note: `<path ${S} d="M11 2.25a1.45 1.45 0 0 1 2.05 0l.7.7a1.45 1.45 0 0 1 0 2.05L6.25 12.5 2.5 13.4l.9-3.75 7.6-7.4Z"/>`,
+    bringBack: `<path ${S} d="M5.6 3.75 2.25 7.1l3.35 3.35"/><path ${S} d="M2.25 7.1h7.25a4 4 0 0 1 4 4V13"/>`,
+    insertDraft: `<path ${S} d="M13.25 3.5v4a2.25 2.25 0 0 1-2.25 2.25H3"/><path ${S} d="M6 6.75 3 9.75l3 3"/>`,
+    visual: `<path ${S} d="M2 13.5h12"/><path ${S} d="M4.25 13.5V8.75"/><path ${S} d="M8 13.5V3.5"/><path ${S} d="M11.75 13.5V6.25"/>`,
+    settings: `<path ${S} d="M2 5h2.5M7.5 5H14"/><circle ${S} cx="6" cy="5" r="1.5"/><path ${S} d="M2 11h6.5M11.5 11H14"/><circle ${S} cx="10" cy="11" r="1.5"/>`,
+    plus: `<path ${S} d="M8 2.75v10.5M2.75 8h10.5"/>`,
+    archive: `<rect ${S} x="2" y="2.75" width="12" height="3" rx="1"/><path ${S} d="M3.25 5.75v6.5A1.25 1.25 0 0 0 4.5 13.5h7a1.25 1.25 0 0 0 1.25-1.25v-6.5"/><path ${S} d="M6.25 9h3.5"/>`,
+    close: `<path ${S} d="M3.75 3.75 12.25 12.25M12.25 3.75 3.75 12.25"/>`,
+    trash: `<path ${S} d="M2.75 4.25h10.5"/><path ${S} d="M5.75 4.25V3a.85.85 0 0 1 .85-.85h2.8a.85.85 0 0 1 .85.85v1.25"/><path ${S} d="M4 4.25l.7 8.4a1.2 1.2 0 0 0 1.2 1.1h4.2a1.2 1.2 0 0 0 1.2-1.1l.7-8.4"/>`,
+    send: `<path ${S} d="M13.75 2.25 7.35 8.65"/><path ${S} d="M13.75 2.25 9.75 13.75 7.35 8.65 2.25 6.25 13.75 2.25Z"/>`,
+    expand: `<path ${S} d="M9.75 2.25h4v4"/><path ${S} d="M13.75 2.25 9.25 6.75"/><path ${S} d="M6.25 13.75h-4v-4"/><path ${S} d="M2.25 13.75 6.75 9.25"/>`,
+    chevronDown: `<path ${S} d="M3.75 6 8 10.25 12.25 6"/>`,
+    chevronUp: `<path ${S} d="M3.75 10 8 5.75 12.25 10"/>`,
+    chevronRight: `<path ${S} d="M6 3.75 10.25 8 6 12.25"/>`,
+    alert: `<path ${S} d="M8 2.1 14 12.8a.8.8 0 0 1-.7 1.2H2.7a.8.8 0 0 1-.7-1.2L8 2.1Z"/><path ${S} d="M8 6.25v3.25"/><path ${S} d="M8 11.6h.01"/>`,
+    more: `<circle ${S} cx="3.75" cy="8" r="0.75"/><circle ${S} cx="8" cy="8" r="0.75"/><circle ${S} cx="12.25" cy="8" r="0.75"/>`,
+    branch: `<circle ${S} cx="4.5" cy="3.5" r="1.5"/><circle ${S} cx="4.5" cy="12.5" r="1.5"/><circle ${S} cx="11.5" cy="5.5" r="1.5"/><path ${S} d="M4.5 5v6"/><path ${S} d="M11.5 7c0 2.5-2 3.5-7 3.5"/>`,
+    folder: `<path ${S} d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3l1.4 1.6h5.1A1.25 1.25 0 0 1 14 5.85v6.4a1.25 1.25 0 0 1-1.25 1.25h-9.5A1.25 1.25 0 0 1 2 12.25v-8Z"/>`,
+    host: `<rect ${S} x="2.25" y="2.5" width="11.5" height="4.25" rx="1"/><rect ${S} x="2.25" y="9.25" width="11.5" height="4.25" rx="1"/><path ${S} d="M4.75 4.62h.01M4.75 11.38h.01"/>`,
+    pr: `<circle ${S} cx="4.25" cy="3.75" r="1.5"/><circle ${S} cx="4.25" cy="12.5" r="1.5"/><circle ${S} cx="11.75" cy="12.5" r="1.5"/><path ${S} d="M4.25 5.25v5.75M9 3.75h1.5a1.25 1.25 0 0 1 1.25 1.25v6M10.25 2.5 8.75 3.75 10.25 5"/>`,
+    service: `<circle ${S} cx="8" cy="8" r="5.75"/><path ${S} d="M2.25 8h11.5"/><path ${S} d="M8 2.25c1.8 1.65 2.5 3.6 2.5 5.75S9.8 12.1 8 13.75C6.2 12.1 5.5 10.15 5.5 8S6.2 3.9 8 2.25Z"/>`,
+    tag: `<path ${S} d="M2.25 8.2V3.5A1.25 1.25 0 0 1 3.5 2.25h4.7l5.55 5.55a1.25 1.25 0 0 1 0 1.77l-4.18 4.18a1.25 1.25 0 0 1-1.77 0L2.25 8.2Z"/><circle cx="5.25" cy="5.25" r="0.85" fill="currentColor"/>`,
+    waiting: `<path ${S} d="M4.25 2.25h7.5M4.25 13.75h7.5"/><path ${S} d="M5 2.25v2.2a2.5 2.5 0 0 0 1.1 2.08L8 8l-1.9 1.47A2.5 2.5 0 0 0 5 11.55v2.2"/><path ${S} d="M11 2.25v2.2a2.5 2.5 0 0 1-1.1 2.08L8 8l1.9 1.47A2.5 2.5 0 0 1 11 11.55v2.2"/>`,
+    heartbeat: `<path ${S} d="M8 13.5S2.25 10 2.25 5.85A3.1 3.1 0 0 1 8 4.2a3.1 3.1 0 0 1 5.75 1.65C13.75 10 8 13.5 8 13.5Z"/>`,
+    checkCircle: `<circle ${S} cx="8" cy="8" r="5.75"/><path ${S} d="m5.6 8.1 1.65 1.65 3.3-3.5"/>`,
+    xCircle: `<circle ${S} cx="8" cy="8" r="5.75"/><path ${S} d="m5.75 5.75 4.5 4.5m0-4.5-4.5 4.5"/>`,
+    diff: `<path ${S} d="M8 3.25v5.5M5.25 6h5.5M5.25 12h5.5"/>`,
+    clock: `<circle ${S} cx="8" cy="8" r="5.75"/><path ${S} d="M8 4.75V8l2.25 1.35"/>`,
+    pin: `<path ${S} d="M9.75 2.5 13.5 6.25l-1.5 1.5-1.25-.4-2.1 2.1.4 1.8-1.3 1.3-2.25-2.25-3 3 3-3-2.25-2.25 1.3-1.3 1.8.4 2.1-2.1-.4-1.25 1.7-1.3Z"/>`,
+    copy: `<rect ${S} x="5.5" y="5.5" width="8" height="8" rx="1.25"/><path ${S} d="M3.75 10.5H3.5A1.25 1.25 0 0 1 2.25 9.25v-5.75A1.25 1.25 0 0 1 3.5 2.25h5.75A1.25 1.25 0 0 1 10.5 3.5v.25"/>`,
+    download: `<path ${S} d="M8 2.5v7.25"/><path ${S} d="m5.25 7.25 2.75 2.75 2.75-2.75"/><path ${S} d="M2.5 11.75v1a1.25 1.25 0 0 0 1.25 1.25h8.5a1.25 1.25 0 0 0 1.25-1.25v-1"/>`,
+    switchView: `<path ${S} d="M3 5.25h10M10.5 2.75 13 5.25l-2.5 2.5"/><path ${S} d="M13 10.75H3M5.5 8.25 3 10.75l2.5 2.5"/>`,
+    kanban: `<rect ${S} x="2.25" y="2.5" width="11.5" height="11" rx="1.75"/><path ${S} d="M6 2.5v11M10 2.5v7"/>`,
+    stop: `<rect ${S} x="3.5" y="3.5" width="9" height="9" rx="1.5"/>`,
+    search: `<circle ${S} cx="7.25" cy="7.25" r="4.5"/><path ${S} d="m10.75 10.75 3 3"/>`,
+    box: `<path stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M14 5.33V10.67a1.33 1.33 0 0 1-.67 1.15l-4.66 2.67a1.33 1.33 0 0 1-1.34 0L2.67 11.82A1.33 1.33 0 0 1 2 10.67V5.33a1.33 1.33 0 0 1 .67-1.15l4.66-2.67a1.33 1.33 0 0 1 1.34 0l4.66 2.67A1.33 1.33 0 0 1 14 5.33Z"/><path stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M2.2 4.65 8 8l5.8-3.35M8 14.67V8"/>`,
+    shield: `<path stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M8 14.67s5.33-2.67 5.33-6.67V3.33L8 1.33 2.67 3.33V8c0 4 5.33 6.67 5.33 6.67Z"/>`,
+  };
+
+  function mountSprite() {
+    const sprite = document.getElementById("prism-sprite");
+    sprite.innerHTML = Object.keys(ICONS)
+      .map((k) => `<symbol id="ic-${k}" viewBox="0 0 16 16" fill="none">${ICONS[k]}</symbol>`)
+      .join("");
+  }
+
+  function ic(name, size = 13, color) {
+    const st = color ? `color:${color};` : "";
+    return `<svg width="${size}" height="${size}" style="display:block;flex-shrink:0;${st}" aria-hidden="true"><use href="#ic-${name}"/></svg>`;
+  }
+
+  function esc(str) {
+    return String(str).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  /* Exact shared/matter-timing.ts:38-45 formatCompactElapsed (8s, 1m32s, 1h5m) */
+  function fmtSec(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m${s % 60}s`;
+    return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
+  }
+
+  /* Exact 1B 24-Layer Inverse-Alpha Silk Comet SVG (comet-border.tsx:74-126 & overlay-host.ts:181-257) */
+  function parseHexRgb(hex) {
+    const clean = hex.replace("#", "");
+    return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16)];
+  }
+  function sampleStops(stops, frac) {
+    const clamped = Math.max(0, Math.min(1, frac));
+    const pos = clamped * (stops.length - 1);
+    const idx = Math.min(stops.length - 2, Math.floor(pos));
+    const mix = pos - idx;
+    const a = parseHexRgb(stops[idx]);
+    const b = parseHexRgb(stops[idx + 1]);
+    const toHex = (v) => Math.round(v).toString(16).padStart(2, "0");
+    return `#${toHex(a[0] + (b[0] - a[0]) * mix)}${toHex(a[1] + (b[1] - a[1]) * mix)}${toHex(a[2] + (b[2] - a[2]) * mix)}`;
+  }
+  function buildInverseAlphaSilkLayers(lightStops, darkStops, steps, headWidth, tailScale) {
+    const out = [];
+    let prevTarget = 0;
+    for (let i = 0; i < steps; i += 1) {
+      const u = (i + 1) / steps;
+      const target = 0.03 + Math.pow(u, 1.98) * 0.93;
+      const layerAlpha = Math.max(0.025, Math.min(0.95, (target - prevTarget) / Math.max(0.035, 1 - prevTarget)));
+      prevTarget = target;
+      const tailFrac = i / (steps - 1);
+      const ratio = +Math.pow(1 - tailFrac * 0.9, 1.16).toFixed(4);
+      const width = +(headWidth * (tailScale + (1 - tailScale) * tailFrac)).toFixed(2);
+      out.push({
+        ratio: Math.max(0.05, ratio),
+        opacity: +layerAlpha.toFixed(3),
+        width,
+        lightColor: sampleStops(lightStops, tailFrac),
+        darkColor: sampleStops(darkStops, tailFrac),
+      });
+    }
+    return out;
+  }
+  const MAIN_LAYERS = buildInverseAlphaSilkLayers(
+    ["#818cf8", "#3b82f6", "#2563eb", "#0ea5e9", "#06b6d4"],
+    ["#818cf8", "#60a5fa", "#38bdf8", "#67e8f9", "#f0f9ff"],
+    12,
+    0.95,
+    0.45,
+  );
+  const ECHO_LAYERS = buildInverseAlphaSilkLayers(
+    ["#c4b5fd", "#a5b4fc", "#818cf8", "#60a5fa", "#38bdf8"],
+    ["#a78bfa", "#818cf8", "#93c5fd", "#bae6fd", "#eef2ff"],
+    12,
+    0.75,
+    0.45,
+  );
+
+  function renderCometSvg(rx, effect, dark, isPill, durSecOverride) {
+    if (effect === "breathe") return "";
+    const subtle = effect === "subtle";
+    const baseDur = durSecOverride || (isPill ? 2.8 : 3.4);
+    const effectiveDur = subtle ? +(baseDur * 1.45).toFixed(2) : baseDur;
+    const opacityScale = subtle ? 0.62 : 1;
+    const insetPx = isPill ? -0.5 : -0.75;
+    const radius = Math.max(0, rx - Math.abs(insetPx));
+    const lenPct = isPill ? 52 : 42;
+    const primaryLen = Math.max(30, Math.min(40, Math.round(lenPct * 0.7)));
+    const echoLen = Math.max(22, Math.round(primaryLen * 0.72));
+    const railColor = dark ? "rgba(125, 211, 252, 0.11)" : "rgba(99, 102, 241, 0.10)";
+    const rects = [
+      `<rect x="0" y="0" width="100%" height="100%" rx="${radius}" ry="${radius}" fill="none" stroke="${railColor}" stroke-width="0.85"/>`,
+    ];
+    const pushArc = (layers, arcLen, phaseOffsetPct, arcMul) => {
+      layers.forEach((layer) => {
+        const segLen = +(arcLen * layer.ratio).toFixed(2);
+        const gap = +(100 - segLen).toFixed(2);
+        const leadShift = arcLen - segLen + phaseOffsetPct;
+        const delaySec = -((leadShift / 100) * effectiveDur);
+        const color = dark ? layer.darkColor : layer.lightColor;
+        const op = +(layer.opacity * arcMul * opacityScale).toFixed(3);
+        rects.push(
+          `<rect class="pc-comet-seg" x="0" y="0" width="100%" height="100%" rx="${radius}" ry="${radius}" fill="none" pathLength="100" stroke="${color}" stroke-opacity="${op}" stroke-width="${layer.width}" stroke-linecap="round" stroke-dasharray="${segLen} ${gap}" style="--comet-dur:${effectiveDur}s;--comet-delay:${delaySec.toFixed(5)}s"/>`,
+        );
+      });
+    };
+    pushArc(MAIN_LAYERS, primaryLen, 0, 1);
+    pushArc(ECHO_LAYERS, echoLen, 50 + primaryLen - echoLen, 0.72);
+    return `<svg class="pc-comet-svg" aria-hidden="true">${rects.join("")}</svg>`;
+  }
+
+  function renderBotSvg(color, blinking) {
+    return `<svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+      <rect x="0" y="5.2" width="14" height="4.5" rx="1.5" fill="${color}"/>
+      <rect x="1.5" y="2.2" width="11" height="10" rx="3.7" fill="${color}"/>
+      <g class="${blinking ? "ep-bot-eyes" : ""}">
+        <rect x="4.3" y="6.1" width="2" height="2" rx="1" fill="#ffffff"/>
+        <rect x="7.7" y="6.1" width="2" height="2" rx="1" fill="#ffffff"/>
+      </g>
+    </svg>`;
+  }
+
+  async function decodeEmbeddedHtml(key) {
+    const el = document.getElementById(`prism-mod-${key}`);
+    if (!el) return "";
+    const b64 = (el.textContent || "").trim();
+    if (!b64) return "";
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    if (el.getAttribute("data-encoding") === "gzip-base64") {
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+      return await new Response(stream).text();
+    }
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+
+  const state = {
+    theme: "light",
+    device: "desktop",
+    effect: "comet",
+    annotate: false,
+    activeTab: "panorama",
+    mobilePane: "center",
+    selectedWs: "ws-prism",
+    sbSettingsOpen: false,
+    sbGroupCollapsed: { work: false },
+    /* Exact DEFAULT_SIDEBAR_DISPLAY_SETTINGS (shared/sidebar-display-settings.ts:15-26) */
+    sbFields: {
+      host: true,
+      branch: false,
+      pr: true,
+      service: true,
+      checks: true,
+      diffStat: false,
+      labels: true,
+      companionStatus: true,
+      lastActivity: true,
+    },
+    quoteBubbleExpanded: false,
+    visualCollapsed: false,
+    selNoteOpen: false,
+    compExpanded: true,
+    compDigestId: "c1",
+    epTasksOpen: true,
+    epAgentsOpen: true,
+    epStopConfirm: false,
+    epStopTimer: null,
+    epApproved: false,
+    epStopped: false,
+    activePopover: null,
+    tickSec: 0,
+    sideChats: [
+      { id: "sc-1", title: "旁聊：确认 24 层丝光在深色下的头宽", status: "running", selected: true, model: "gpt-5.4", age: "刚刚", empty: false },
+      { id: "sc-2", title: "旁聊：核对 selectedBar 源码与注释差异", status: "unread", selected: false, model: "claude-sonnet-4.5", age: "4 分钟前", empty: false },
+      { id: "sc-3", title: "新旁聊", status: "idle", selected: false, empty: true, quote: "CometCardFrame 选中态左竖条", age: "2 分钟前" },
+      { id: "sc-4", title: "新旁聊", status: "idle", selected: false, empty: true, quote: null, age: "刚刚" },
+    ],
+    pendingQuotes: [
+      { id: "q1", text: "CometCardFrame 在 selected=true 时真实 JSX 仍渲染 2.5px 圆角 selectedBar，内层对应预留 paddingLeft: 10.5。", note: "核对现状设计稿不要漏掉这条" },
+      { id: "q2", text: "主会话执行面板 AgentRow 未传 status，而右侧看板 LiveBoardAgentRow 传了 status={true}。", note: "" },
+    ],
+    boardScopeIdx: 0,
+    boardSortIdx: 0,
+    boardRangeIdx: 0,
+    boardSearch: "",
+    boardPromptId: null,
+    boardPromptDrafts: {},
+    boardStopConfirmId: null,
+    boardGroupsCollapsed: { attention: false, running: false, review: false, done: false, archived: true },
+    boardExpanded: { "m-1": true, "m-2": true, "m-3": true, "m-4": false, "m-5": false, "m-6": false },
+    boardCards: [
+      {
+        id: "m-1",
+        group: "attention",
+        status: "permission",
+        rawStatus: "waiting_user",
+        badge: "待审批",
+        title: "P2-3 客户端宿主兼容层集中治理",
+        summary: "已完成 client/host-compat/ 9 个模块收敛，等待允许执行 Playwright 无头视觉校验。",
+        domainMeta: "3 代理 · 1 批 · 2 结果",
+        elapsed: 94,
+        daysAgo: 0,
+        protectedCard: false,
+        selected: false,
+        approval: { agent: "L2 · 宿主兼容回归测试", detail: "允许运行 npx playwright test 核验桌面/手机窄屏布局" },
+        agents: [
+          { title: "L1 · 宿主兼容层收敛", tone: "done", model: "gpt-5.4", mode: "read", sec: 58, statusText: "已完成" },
+          { title: "L2 · 宿主兼容回归测试", tone: "permission", model: "gpt-5.4", mode: "exec", sec: 36, statusText: "待审批" },
+        ],
+      },
+      {
+        id: "m-2",
+        group: "attention",
+        status: "permission",
+        rawStatus: "waiting_user",
+        badge: "待决策",
+        title: "空旁聊防重策略确认",
+        summary: "主会话新增消息后，旧空旁聊的 forkSeq 已过期，建议仅复用与当前主会话同步的最新空旁聊。",
+        domainMeta: "1 代理 · 1 批 · 1 结果",
+        elapsed: 42,
+        daysAgo: 0,
+        protectedCard: false,
+        selected: false,
+        decision: "建议采用「同 forkSeq 自动复用，过期则新建并提示清理旧空壳」。",
+        agents: [],
+      },
+      {
+        id: "m-3",
+        group: "running",
+        status: "running",
+        rawStatus: "working",
+        badge: "进行中",
+        title: "Prism 线上现状设计稿 1:1 源码还原",
+        summary: "已完成 4 个并行子代理逐像素审校与真单文件 srcdoc 内联打包。",
+        domainMeta: "4 代理 · 2 批 · 3 结果",
+        elapsed: 128,
+        daysAgo: 0,
+        protectedCard: true,
+        selected: true,
+        agents: [
+          { title: "L1 · 模块 1/2/3/4 融合", tone: "running", model: "gpt-5.4", mode: "auto", sec: 64, statusText: "运行中" },
+          { title: "L2 · 40 枚图标与流光对齐", tone: "done", model: "claude-sonnet-4.5", mode: "auto", sec: 41, statusText: "已完成" },
+        ],
+      },
+      {
+        id: "m-4",
+        group: "review",
+        status: "unread",
+        rawStatus: "review",
+        badge: "待验收",
+        title: "P2-2 服务端事件驱动增量架构",
+        summary: "500 会话空闲 IPC 已从 225 次/min 降至 0，323 项测试全绿，待最终验收。",
+        domainMeta: "2 代理 · 1 批 · 2 结果",
+        elapsed: 205,
+        daysAgo: 0,
+        protectedCard: false,
+        selected: false,
+        agents: [],
+      },
+      {
+        id: "m-5",
+        group: "done",
+        status: "done",
+        rawStatus: "done",
+        badge: "已完成",
+        title: "P1-4 40 枚统一几何 SVG 图标收敛",
+        summary: "shared/icons.ts 全量收口 16×16 / 1.35px 线条规范，移除零散手写图形。",
+        domainMeta: "2 代理 · 1 批 · 2 结果",
+        elapsed: 164,
+        daysAgo: 3,
+        protectedCard: false,
+        selected: false,
+        agents: [],
+      },
+      {
+        id: "m-6",
+        group: "archived",
+        status: "idle",
+        rawStatus: "done",
+        archived: true,
+        badge: "已归档",
+        title: "旧版双色发光极光边框实验稿",
+        summary: "已由 1B 24 层反演透明度发丝流光替代，保留归档供追溯。",
+        domainMeta: "1 代理 · 1 批 · 1 结果",
+        elapsed: 88,
+        daysAgo: 14,
+        protectedCard: false,
+        selected: false,
+        agents: [],
+      },
+    ],
+  };
+
+  const SCOPES = ["自动主线", "当前主线", "全部主线"];
+  const SORTS = ["优先级", "按时间", "手动"];
+  /* Exact 5-item range cycle (done-filter.ts:281-292 & matter/messages.ts:248,341-343) */
+  const RANGES = ["全部", "今日", "过去 24 小时", "近7天", "近30天"];
+
+  /* Exact Chinese relative ages (status/messages.ts:167-172) & runtime labels (messages.ts:158-191) */
+  const WORKSPACES = [
+    {
+      id: "ws-prism",
+      title: "paseo-prism · 现状设计稿融合",
+      status: "running",
+      host: "字节主机",
+      branch: "main",
+      pr: "#48",
+      checks: "passed",
+      add: 412,
+      del: 86,
+      tags: ["Prism", "Design"],
+      sideChat: { status: "running", label: "旁聊运行中" },
+      heartbeatCount: 2,
+      age: "刚刚",
+      pinned: true,
+    },
+    {
+      id: "ws-perm",
+      title: "paseo-prism · 宿主兼容回归",
+      status: "permission",
+      host: "字节主机",
+      branch: "feat/host-compat",
+      pr: "#47",
+      checks: "passed",
+      add: 198,
+      del: 114,
+      tags: ["P2-3"],
+      waitingCount: 1,
+      age: "3 分钟",
+    },
+    {
+      id: "ws-unr",
+      title: "home-repo · 事项看板协作",
+      status: "unread",
+      host: "本机",
+      branch: "main",
+      serviceCount: 1,
+      tags: ["Ops", "Doc", "Sync"],
+      sideChat: { status: "error", label: "旁聊出错" },
+      age: "12 分钟",
+    },
+    {
+      id: "ws-err",
+      title: "ecop-admin · Slardar 排查",
+      status: "error",
+      host: "字节主机",
+      branch: "fix/garfish-timer",
+      checks: "failed",
+      add: 18,
+      del: 4,
+      tags: ["Urgent"],
+      age: "28 分钟",
+    },
+    {
+      id: "ws-idle",
+      title: "crm-ai-planning · 季度路线",
+      status: "idle",
+      host: "本机",
+      branch: "docs/q1-plan",
+      tags: ["Plan"],
+      age: "2 小时",
+    },
+  ];
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById("master-toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2000);
+  }
+
+  function renderSidebar() {
+    const dark = state.theme === "dark";
+    const mount = document.getElementById("pano-sidebar");
+    const pinned = WORKSPACES.filter((w) => w.pinned);
+    const grouped = WORKSPACES.filter((w) => !w.pinned);
+    const fields = state.sbFields;
+    const workCollapsed = Boolean(state.sbGroupCollapsed.work);
+
+    function cardHtml(w) {
+      const sel = state.selectedWs === w.id;
+      const emphasized = w.status !== "idle" || sel;
+      const comet = w.status === "running" ? renderCometSvg(9, state.effect, dark, false, 3.4) : "";
+      const selBar = sel ? `<span class="selected-bar"></span>` : "";
+      const hostHtml = fields.host && w.host
+        ? `<span class="sb-meta-item">${ic("host", 11)}<span>${esc(w.host)}</span></span>`
+        : "";
+      const branchHtml = fields.branch && w.branch
+        ? `<span class="sb-meta-item branch-chip mono">${ic("branch", 11)}${esc(w.branch)}</span>`
+        : "";
+      const prHtml = fields.pr && w.pr
+        ? `<span class="sb-meta-item mono">${ic("pr", 11)}${esc(w.pr)}</span>`
+        : "";
+      const serviceHtml = fields.service && w.serviceCount
+        ? `<span class="sb-meta-item">${ic("service", 11)}<span>${w.serviceCount} 个服务</span></span>`
+        : "";
+      const checksHtml = fields.checks && w.checks
+        ? `<span class="sb-meta-item" style="color:${w.checks === "failed" ? "var(--st-err-ac)" : "var(--st-unr-ac)"}">${ic(w.checks === "failed" ? "xCircle" : "checkCircle", 11)}<span>${w.checks === "failed" ? "CI 失败" : "CI 通过"}</span></span>`
+        : "";
+      const sideBadge = fields.companionStatus && w.sideChat
+        ? `<span class="sb-meta-item sidechat-chip" style="color:${w.sideChat.status === "error" ? "var(--st-err-ac)" : "var(--st-run-ac)"}">${ic(w.sideChat.status === "error" ? "xCircle" : "sideChat", 11)}<span>${esc(w.sideChat.label)}</span></span>`
+        : "";
+      const diffHtml =
+        fields.diffStat && w.add != null
+          ? `<span class="sb-meta-item mono tnum"><span class="sb-diff-add">+${w.add}</span> <span class="sb-diff-del">\u2212${w.del}</span></span>`
+          : "";
+      const tagsHtml = fields.labels
+        ? (w.tags || [])
+            .slice(0, 3)
+            .map((t) => `<span class="sb-tag">${esc(t)}</span>`)
+            .join("")
+        : "";
+      const waitingHtml = w.waitingCount
+        ? `<span class="sb-counter tnum" title="${w.waitingCount} 项等待处理">${ic("waiting", 11)}<span>${w.waitingCount}</span></span>`
+        : "";
+      const heartbeatHtml = w.heartbeatCount
+        ? `<span class="sb-counter tnum" title="${w.heartbeatCount} 次心跳">${ic("heartbeat", 11)}<span>${w.heartbeatCount}</span></span>`
+        : "";
+      const metaParts = [hostHtml, branchHtml, prHtml, serviceHtml, checksHtml, diffHtml, sideBadge, tagsHtml].filter(Boolean).join("");
+
+      return `
+        <div class="comet-card ${sel ? "selected" : ""}" data-rx="9" data-status="${w.status}" data-select-ws="${w.id}">
+          ${comet}${selBar}
+          <div class="sb-card-in">
+            <div class="sb-row1">
+              <span class="sb-title ${emphasized ? "emphasized" : ""}">${esc(w.title)}</span>
+              <span class="sb-right-slot">
+                ${waitingHtml}
+                ${heartbeatHtml}
+                ${
+                  fields.lastActivity
+                    ? `<span class="sb-age-wrap">
+                        <span class="sb-age-slot tnum">${esc(w.age)}</span>
+                        <button type="button" class="sb-icon-btn bright-hover sb-archive-hover" title="归档工作区" data-ws-archive="${w.id}">${ic("archive", 13)}</button>
+                      </span>`
+                    : `<span class="sb-age-wrap">
+                        <button type="button" class="sb-icon-btn bright-hover sb-archive-hover" title="归档工作区" data-ws-archive="${w.id}">${ic("archive", 13)}</button>
+                      </span>`
+                }
+                <button type="button" class="sb-icon-btn sb-more-btn" title="更多操作" data-ws-more="${w.id}">${ic("more", 14)}</button>
+              </span>
+            </div>
+            ${metaParts ? `<div class="sb-meta">${metaParts}</div>` : ""}
+          </div>
+        </div>
+      `;
+    }
+
+    const settingsBarHtml = state.sbSettingsOpen
+      ? `<div class="sb-settings-bar" aria-label="侧栏元数据字段开关">
+          <button type="button" class="sb-toggle-chip ${fields.host ? "on" : ""}" data-sb-field="host">主机</button>
+          <button type="button" class="sb-toggle-chip ${fields.branch ? "on" : ""}" data-sb-field="branch">分支</button>
+          <button type="button" class="sb-toggle-chip ${fields.diffStat ? "on" : ""}" data-sb-field="diffStat">变更统计</button>
+          <button type="button" class="sb-toggle-chip ${fields.checks ? "on" : ""}" data-sb-field="checks">CI 状态</button>
+          <button type="button" class="sb-toggle-chip ${fields.labels ? "on" : ""}" data-sb-field="labels">标签</button>
+          <button type="button" class="sb-toggle-chip ${fields.lastActivity ? "on" : ""}" data-sb-field="lastActivity">活跃时间</button>
+        </div>`
+      : "";
+
+    mount.innerHTML = `
+      <div class="sb-head">
+        <div class="sb-head-title">
+          <span>工作区</span>
+          <span class="spec-tag">wsTitle 400/500</span>
+        </div>
+        <div class="sb-head-actions">
+          <button type="button" class="sb-icon-btn ${state.sbSettingsOpen ? "bright-hover" : ""}" style="${state.sbSettingsOpen ? "background:var(--st-run-bg-sel);color:var(--st-run-ac)" : ""}" title="显示设置（一键切换 branch / diffStat 等字段）" data-sb-settings-toggle="1">${ic("settings", 15)}</button>
+          <button type="button" class="sb-icon-btn" title="切回 Paseo 原生侧栏" data-toast="切换到「模块 1」可实时对比原生侧栏徽章">${ic("switchView", 14)}</button>
+        </div>
+      </div>
+      ${settingsBarHtml}
+      <div class="sb-scroll">
+        <div class="sb-group">
+          <div class="sb-pin-head">${ic("pin", 12)}<span>已置顶 · ${pinned.length}</span><span class="spec-tag">sidebar-view.tsx:286</span></div>
+          ${pinned.map(cardHtml).join("")}
+        </div>
+        <div class="sb-group" style="margin-top:2px">
+          <div class="sb-project-head" data-sb-group-toggle="work">
+            <span class="sb-project-left"><span class="sb-proj-icon" style="background:#6366f1">W</span><span>work</span></span>
+            <span class="sb-project-right">
+              <button type="button" class="sb-icon-btn bright-hover" title="新建工作区" data-toast="新建工作区">${ic("plus", 13)}</button>
+              <span style="width:18px;height:24px;display:inline-flex;align-items:center;justify-content:center">${ic(workCollapsed ? "chevronRight" : "chevronDown", 13)}</span>
+            </span>
+          </div>
+          ${workCollapsed ? "" : grouped.map(cardHtml).join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  function updateSidebarSelectionInPlace(wsId) {
+    const mount = document.getElementById("pano-sidebar");
+    if (!mount) return;
+    mount.querySelectorAll(".comet-card[data-select-ws]").forEach((card) => {
+      const isSel = card.getAttribute("data-select-ws") === wsId;
+      card.classList.toggle("selected", isSel);
+      const status = card.getAttribute("data-status") || "idle";
+      const titleEl = card.querySelector(".sb-title");
+      if (titleEl) titleEl.classList.toggle("emphasized", status !== "idle" || isSel);
+      const existingBar = card.querySelector(":scope > .selected-bar");
+      if (isSel && !existingBar) {
+        const bar = document.createElement("span");
+        bar.className = "selected-bar";
+        const inner = card.querySelector(":scope > .sb-card-in");
+        card.insertBefore(bar, inner || null);
+      } else if (!isSel && existingBar) {
+        existingBar.remove();
+      }
+    });
+  }
+
+  function updateSideChatSelectionInPlace(scId) {
+    const pop = document.getElementById("pop-sidechat");
+    if (!pop) return;
+    pop.querySelectorAll(".comet-card[data-select-sc]").forEach((card) => {
+      const isSel = card.getAttribute("data-select-sc") === scId;
+      card.classList.toggle("selected", isSel);
+      const status = card.getAttribute("data-status") || "idle";
+      const titleEl = card.querySelector(".sc-title");
+      if (titleEl) titleEl.classList.toggle("emphasized", status !== "idle" || isSel);
+      const existingBar = card.querySelector(":scope > .selected-bar");
+      if (isSel && !existingBar) {
+        const bar = document.createElement("span");
+        bar.className = "selected-bar";
+        const inner = card.querySelector(":scope > .sc-row-in");
+        card.insertBefore(bar, inner || null);
+      } else if (!isSel && existingBar) {
+        existingBar.remove();
+      }
+      const rightSlot = card.querySelector(".sc-right-slot");
+      if (rightSlot) {
+        const cur = rightSlot.querySelector(".sc-cur");
+        if (isSel && !cur) {
+          const badge = document.createElement("span");
+          badge.className = "sc-cur";
+          badge.textContent = "当前";
+          rightSlot.insertBefore(badge, rightSlot.firstChild);
+        } else if (!isSel && cur) {
+          cur.remove();
+        }
+      }
+    });
+  }
+
+  function renderChat() {
+    const dark = state.theme === "dark";
+    const mount = document.getElementById("pano-chat");
+    const isMobile = state.device === "mobile";
+
+    const epAgents = [
+      { id: "a1", level: 1, title: "L1 · 融合四模块高保真设计稿", tone: state.epStopped ? "stopped" : "running", model: "gpt-5.4", mode: "auto", sec: state.epStopped ? 72 : 72 + state.tickSec, hasChild: true, contL1: true },
+      { id: "a2", level: 2, title: "L2 · 40 枚图标与 24 层丝光核对", tone: "done", model: "claude-sonnet-4.5", mode: "auto", sec: 41, lastChild: false, contL1: true },
+      { id: "a3", level: 2, title: "L2 · Playwright 多端视觉自检", tone: state.epStopped ? "stopped" : state.epApproved ? "running" : "permission", model: "gpt-5.4", mode: "exec", sec: state.epStopped ? 26 : 26 + state.tickSec, lastChild: true, contL1: true, detail: "等待批准运行无头浏览器核验桌面与手机布局" },
+      { id: "a4", level: 1, title: "L1 · 同步 CURRENT_SPEC 勘误记录", tone: "done", model: "gpt-5.4", mode: "read", sec: 19, lastL1: true },
+    ];
+
+    const approvalsCount = epAgents.filter((a) => a.tone === "permission").length;
+    const stoppedCount = epAgents.filter((a) => a.tone === "stopped").length;
+    const doneAgents = epAgents.filter((a) => a.tone === "done").length;
+    const epTone = approvalsCount > 0 ? "permission" : stoppedCount > 0 ? "stopped" : "running";
+
+    function toneColor(t) {
+      if (t === "running") return "var(--p-m-running)";
+      if (t === "done") return "var(--p-m-done)";
+      if (t === "permission") return "var(--p-m-perm)";
+      if (t === "error") return "var(--p-m-err)";
+      return "var(--p-m-stopped)";
+    }
+
+    const epToneRank = { done: 0, stopped: 0, running: 1, error: 2, permission: 3 };
+    function strongestRemainingTones(list) {
+      const result = [];
+      let strongest = "done";
+      for (let i = list.length - 1; i >= 0; i--) {
+        const currentTone = list[i].tone;
+        if ((epToneRank[currentTone] || 0) > (epToneRank[strongest] || 0)) strongest = currentTone;
+        result[i] = strongest;
+      }
+      return result;
+    }
+    function lineToneColor(t) {
+      return t === "done" ? "var(--p-line)" : toneColor(t);
+    }
+
+    const l1EpAgents = epAgents.filter((item) => item.level === 1);
+    const l1Remaining = strongestRemainingTones(l1EpAgents);
+    const l2EpAgents = epAgents.filter((item) => item.level === 2);
+    const l2Remaining = strongestRemainingTones(l2EpAgents);
+    const epTrunkMeta = new Map();
+    let l1Idx = 0;
+    let l2Idx = 0;
+    epAgents.forEach((item) => {
+      if (item.level === 1) {
+        const trunkTone = l1Remaining[l1Idx + 1] || "done";
+        const childTone = item.hasChild ? l2Remaining[0] : null;
+        epTrunkMeta.set(item.id, { trunkTone, childTone });
+        l1Idx += 1;
+      } else {
+        const trunkTone = l1Remaining[l1Idx] || "done";
+        const childTone = !item.lastChild ? l2Remaining[l2Idx + 1] : null;
+        epTrunkMeta.set(item.id, { trunkTone, childTone });
+        l2Idx += 1;
+      }
+    });
+
+    function renderEpAgentRow(a) {
+      const botLeft = a.level === 2 ? 37.25 : 18.25;
+      const padLeft = a.level === 2 ? 56.25 : 37.25;
+      const center = isMobile ? 12 : 16;
+      const lineC = lineToneColor(a.tone);
+      const meta = epTrunkMeta.get(a.id) || { trunkTone: "done", childTone: null };
+      const railParts = [];
+      if (a.level === 1) {
+        if (!a.lastL1) {
+          railParts.push(`<span class="ep-trunk-l1" style="top:${center - 4}px;bottom:0;background:${lineToneColor(meta.trunkTone)}"></span>`);
+        }
+        railParts.push(`<span class="ep-elbow" style="left:5.75px;border-color:${lineC}"></span>`);
+        if (a.hasChild && meta.childTone) {
+          railParts.push(`<span class="ep-trunk-l2" style="top:${center + 4}px;bottom:0;background:${lineToneColor(meta.childTone)}"></span>`);
+        }
+      } else {
+        if (a.contL1) {
+          railParts.push(`<span class="ep-trunk-l1" style="top:0;bottom:0;background:${lineToneColor(meta.trunkTone)}"></span>`);
+        }
+        if (!a.lastChild && meta.childTone) {
+          railParts.push(`<span class="ep-trunk-l2" style="top:${center - 4}px;bottom:0;background:${lineToneColor(meta.childTone)}"></span>`);
+        }
+        railParts.push(`<span class="ep-elbow" style="left:24.75px;border-color:${lineC}"></span>`);
+      }
+
+      const timerClass = a.tone === "running" || a.tone === "permission" ? a.tone : "";
+      const titleClass = a.tone === "done" || a.tone === "stopped" ? "done-muted" : "";
+      const stoppedStatusHtml = a.tone === "stopped" ? `<span class="ep-agent-status" style="color:var(--p-stopped)">已停止</span>` : "";
+      const timerHtml = `<span class="ep-timer tnum ${timerClass}" ${timerClass ? `data-live-sec="${a.sec - state.tickSec}"` : ""}>${fmtSec(a.sec)}</span>`;
+
+      return `
+        <div class="ep-agent-wrap tone-${a.tone}">
+          <div class="ep-branch-rail">${railParts.join("")}</div>
+          <span class="ep-bot" style="left:${botLeft}px">${renderBotSvg(toneColor(a.tone), a.tone === "running")}</span>
+          <div class="ep-agent-row" style="padding-left:${padLeft}px">
+            <div class="ep-agent-body">
+              <div class="ep-agent-mainline">
+                <button type="button" class="ep-agent-title ${titleClass}" style="flex:1" data-toast="进入子会话：${esc(a.title)}">${esc(a.title)}</button>
+                ${stoppedStatusHtml}
+                ${isMobile ? timerHtml : ""}
+              </div>
+              <div class="ep-agent-meta-group">
+                <span class="ep-meta-model">${ic("box", 12, "var(--p-m-running)")}<span>${esc(a.model)}</span></span>
+                <span class="ep-meta-mode">${ic("shield", 12)}<span>${esc(a.mode)}</span></span>
+                ${isMobile ? "" : timerHtml}
+                ${a.tone === "permission" ? `<button type="button" class="ep-allow-btn" data-ep-allow="1">允许</button>` : ""}
+              </div>
+            </div>
+          </div>
+          ${a.tone === "permission" && a.detail ? `<div class="ep-agent-detail" style="padding-left:${padLeft}px">${esc(a.detail)}</div>` : ""}
+        </div>
+      `;
+    }
+
+    /* Exact 5-tier SideChatComposerPill formula (status/model.ts:38-76 & status/messages.ts:143-156) */
+    const emptyScCount = state.sideChats.filter((s) => s.empty).length;
+    const scTotal = state.sideChats.length;
+    const scPermCount = state.sideChats.filter((s) => s.status === "permission").length;
+    const scErrCount = state.sideChats.filter((s) => s.status === "error").length;
+    const scRunCount = state.sideChats.filter((s) => s.status === "running").length;
+    const scUnrCount = state.sideChats.filter((s) => s.status === "unread").length;
+    let scPillStatus = "idle";
+    let scPillText = scTotal > 0 ? `旁聊 · ${scTotal}` : "旁聊";
+    if (scPermCount > 0) {
+      scPillStatus = "permission";
+      scPillText = scTotal > 1 ? `旁聊 ${scTotal} · ${scPermCount} 待审批` : "旁聊 · 待审批";
+    } else if (scErrCount > 0) {
+      scPillStatus = "error";
+      scPillText = scTotal > 1 ? `旁聊 ${scTotal} · ${scErrCount} 出错` : "旁聊 · 出错";
+    } else if (scRunCount > 0) {
+      scPillStatus = "running";
+      scPillText = scTotal > 1 ? `旁聊 · ${scRunCount}/${scTotal} 运行中` : "旁聊 · 运行中";
+    } else if (scUnrCount > 0) {
+      scPillStatus = "unread";
+      scPillText = scTotal > 1 ? `旁聊 ${scTotal} · ${scUnrCount} 新回复` : "旁聊 · 新回复";
+    }
+
+    /* Exact 7-tier MatterBoardComposerPill formula (matter/model.ts:46-139 & matter/messages.ts:267-279) */
+    const activeBoardCards = state.boardCards.filter((c) => !c.archived);
+    const boardApprovalCount = activeBoardCards.filter((c) => Boolean(c.approval)).length;
+    const boardDecisionCount = activeBoardCards.filter((c) => !c.approval && Boolean(c.decision)).length;
+    const boardErrCount = activeBoardCards.filter((c) => c.status === "error").length;
+    const boardRunCount = activeBoardCards.filter((c) => c.status === "running").length;
+    const boardReviewCount = activeBoardCards.filter((c) => c.group === "review").length;
+    const boardPrefix = isMobile ? "看板" : "任务看板";
+    let boardPillStatus = "idle";
+    let boardPillText = activeBoardCards.length > 0 ? `${boardPrefix} · ${activeBoardCards.length}` : boardPrefix;
+    if (boardApprovalCount > 0) {
+      boardPillStatus = "permission";
+      boardPillText = `${boardPrefix} · ${boardApprovalCount} 待审批`;
+    } else if (boardDecisionCount > 0) {
+      boardPillStatus = "permission";
+      boardPillText = `${boardPrefix} · ${boardDecisionCount} 待决策`;
+    } else if (boardErrCount > 0) {
+      boardPillStatus = "error";
+      boardPillText = `${boardPrefix} · ${boardErrCount} 出错`;
+    } else if (boardRunCount > 0) {
+      boardPillStatus = "running";
+      boardPillText = isMobile ? `${boardPrefix} · ${boardRunCount}` : `${boardPrefix} · ${boardRunCount} 运行中`;
+    } else if (boardReviewCount > 0) {
+      boardPillStatus = "unread";
+      boardPillText = isMobile ? `${boardPrefix} · ${boardReviewCount}` : `${boardPrefix} · ${boardReviewCount} 待验收`;
+    }
+
+    const sideChatRowsHtml = state.sideChats
+      .map((sc) => {
+        const emphasized = sc.status !== "idle" || sc.selected;
+        const sub = sc.empty
+          ? sc.quote
+            ? `针对「${sc.quote}」 · ${sc.age}`
+            : `尚未发消息 · ${sc.age}`
+          : `${sc.model} · ${sc.age}`;
+        const stTag =
+          sc.status === "running"
+            ? `<span style="color:var(--st-run-ac);font-weight:600">运行中</span>`
+            : sc.status === "unread"
+              ? `<span style="color:var(--st-unr-ac);font-weight:600">新回复</span>`
+              : "";
+        return `
+          <div class="comet-card ${sc.selected ? "selected" : ""}" data-rx="9" data-status="${sc.status}" data-select-sc="${sc.id}">
+            ${sc.status === "running" ? renderCometSvg(9, state.effect, dark, false, 3.0) : ""}
+            ${sc.selected ? `<span class="selected-bar"></span>` : ""}
+            <div class="sc-row-in">
+              <div class="sc-row1">
+                <span class="sc-title ${emphasized ? "emphasized" : ""}">${esc(sc.title)}</span>
+                <span class="sc-right-slot">
+                  ${sc.selected ? `<span class="sc-cur">当前</span>` : ""}
+                  <button type="button" class="sc-arch" title="归档旁聊" data-arch-sc="${sc.id}">${ic("archive", isMobile ? 15 : 13)}</button>
+                </span>
+              </div>
+              <div class="sc-sub">${stTag}<span>${esc(sub)}</span></div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    const quoteRowsHtml = state.pendingQuotes
+      .map(
+        (q) => `
+          <div class="quote-subcard">
+            <div class="quote-sub-head">
+              <span class="quote-sub-title">${q.note ? "批注引用" : "引用片段"}</span>
+              <button type="button" class="icon-btn" style="width:20px;height:20px" title="移除引用" data-del-quote="${q.id}">${ic("close", 13)}</button>
+            </div>
+            <div class="quote-sub-text">${esc(q.text)}</div>
+            ${q.note ? `<div style="font-size:11.5px;color:var(--muted)">批注：${esc(q.note)}</div>` : ""}
+          </div>
+        `,
+      )
+      .join("");
+
+    /* Mutually exclusive suffix for PendingQuotesPill (quote-pill.tsx:316-393) */
+    const firstQuote = state.pendingQuotes[0];
+    const quotePillSuffix =
+      state.pendingQuotes.length > 1
+        ? ` (+${state.pendingQuotes.length - 1})`
+        : firstQuote && firstQuote.note
+          ? " · 批注"
+          : "";
+
+    const longQuotedText =
+      "标题没有加粗，很多细节还有问题，派更多子代理对照 client/ 真实源码逐像素检查一遍，把相对时间、ProjectIcon、看板 5 分组与胶囊优先级公式里的偏差都优化掉。";
+    const isLongQuote = longQuotedText.length > 90;
+
+    mount.innerHTML = `
+      <div class="chat-head">
+        <div class="chat-head-left">
+          <span class="chat-title">主会话 · Prism 现状设计稿 1:1 源码还原</span>
+          <span class="chat-branch mono">${ic("branch", 11)}main</span>
+          <span class="spec-tag">L0 总管控制态</span>
+        </div>
+        <span style="font-size:11px;color:var(--muted)">gpt-5.4 · auto</span>
+      </div>
+
+      <div class="chat-scroll">
+        <div class="user-bubble-wrap">
+          <div class="user-bubble">
+            <div class="quote-subcard ${isLongQuote ? "expandable" : ""}" data-toggle-quote-bubble="1">
+              <div class="quote-sub-head">
+                <span class="quote-sub-title">${ic("quote", 12, "var(--accent)")}<span>批注引用</span></span>
+                ${isLongQuote ? `<span class="quote-sub-hint">${state.quoteBubbleExpanded ? "收起" : "展开"}</span>` : ""}
+              </div>
+              <div class="quote-sub-text ${!state.quoteBubbleExpanded && isLongQuote ? "clamped" : ""}">${esc(longQuotedText)}</div>
+              <div class="quote-subcard-note">
+                <span class="quote-note-label">批注</span>
+                <span>按 client/ 真实源码逐像素修正字重、计时格式与 srcdoc 单文件化</span>
+              </div>
+            </div>
+            <div class="user-bubble-body">4 个模块已全部逐行审校修正，并打包为真单文件内联 srcdoc。</div>
+          </div>
+        </div>
+
+        <div class="asst-block">
+          <div style="display:flex;align-items:center;gap:6px">
+            <strong style="font-weight:600">Prism 总管</strong>
+            <span class="spec-tag">selection-overlay.ts</span>
+          </div>
+          <div>已完成四模块逐像素对齐：<span class="sel-highlight">侧栏标题字重严格 400/500、计时统一 1m32s、看板审批与决策改透明左竖线</span>，顶部 4 个模块标签已改为内联 srcdoc 直开。</div>
+          <div class="sel-bar">
+            <div class="sel-bar-row">
+              <button type="button" class="sel-btn primary" data-sel-quote="1">${ic("quote", 13)}<span>引用</span></button>
+              <button type="button" class="sel-btn" data-sel-note-toggle="1">${ic("note", 13)}<span>批注</span></button>
+              <button type="button" class="sel-btn" data-sel-sidechat="1">${ic("sideChat", 13)}<span>问旁聊</span></button>
+            </div>
+            ${
+              state.selNoteOpen
+                ? `<div class="sel-note-row"><input id="sel-note-input" placeholder="输入批注后按回车…" /><button type="button" class="sel-btn primary" data-sel-note-add="1">添加 ↵</button></div>`
+                : ""
+            }
+          </div>
+        </div>
+
+        <div class="vis-card">
+          <div class="vis-head ${state.visualCollapsed ? "collapsed" : ""}">
+            <button type="button" class="vis-head-left" data-vis-toggle="1">
+              ${ic("visual", 15, "var(--accent)")}
+              <div style="min-width:0">
+                <div class="vis-title">P2-2 服务端事件驱动收益对比 <span class="spec-tag">visual/card.tsx</span></div>
+                <div class="vis-sub">500 会话 × 3 工作区 · 空闲稳态指标</div>
+              </div>
+            </button>
+            <div class="hdr-right">
+              <div class="hdr-icon-group">
+                <button type="button" class="hdr-icon-btn" title="全屏查看" data-toast="完整全屏交互演示见「模块 4」">${ic("expand", 13)}</button>
+                <button type="button" class="hdr-icon-btn" title="复制 HTML" data-toast="已复制 HTML 到剪贴板。">${ic("copy", 13)}</button>
+                <button type="button" class="hdr-icon-btn" title="导出 HTML" data-toast="已导出 HTML 文件。">${ic("download", 13)}</button>
+              </div>
+              <span class="hdr-sep" aria-hidden="true"></span>
+              <button type="button" class="hdr-collapse-btn" data-vis-toggle="1" aria-expanded="${String(!state.visualCollapsed)}">
+                <span>${state.visualCollapsed ? "展开" : "收起"}</span>
+                ${ic(state.visualCollapsed ? "chevronDown" : "chevronUp", 12)}
+              </button>
+            </div>
+          </div>
+          ${
+            state.visualCollapsed
+              ? ""
+              : `<div class="vis-body">
+                  <div class="vis-metric">
+                    <div class="vis-metric-label">改造前（4s 无条件轮询）</div>
+                    <div class="vis-metric-val tnum" style="color:var(--p-err)">225 IPC/min</div>
+                    <div class="vis-bar-track"><div class="vis-bar-fill" style="width:94%;background:var(--p-m-err)"></div></div>
+                  </div>
+                  <div class="vis-metric">
+                    <div class="vis-metric-label">P2-2 后（事件驱动增量缓存）</div>
+                    <div class="vis-metric-val tnum" style="color:var(--p-done)">0 IPC/min</div>
+                    <div class="vis-bar-track"><div class="vis-bar-fill" style="width:6%;background:var(--p-m-done)"></div></div>
+                  </div>
+                </div>`
+          }
+        </div>
+
+        <div class="comp-card">
+          <div class="comp-head">
+            <button type="button" class="comp-head-toggle" data-comp-toggle="1" aria-expanded="${String(state.compExpanded)}">
+              ${ic("checkCircle", 14, "var(--p-done)")}
+              <span class="comp-title">${isMobile ? "本批 4 个子代理已完成" : "本批 4 个子代理已全部完成"}</span>
+              <span class="spec-tag">completion-card.tsx</span>
+            </button>
+            <div class="hdr-right">
+              <span class="comp-duration tnum">3m12s</span>
+              <button type="button" class="hdr-action-btn accent" data-focus-board="1">看看板</button>
+              <span class="hdr-sep" aria-hidden="true"></span>
+              <button type="button" class="hdr-collapse-btn" data-comp-toggle="1" aria-expanded="${String(state.compExpanded)}">
+                <span>${state.compExpanded ? "收起" : "展开"}</span>
+                ${ic(state.compExpanded ? "chevronUp" : "chevronDown", 12)}
+              </button>
+            </div>
+          </div>
+          ${
+            state.compExpanded
+              ? `
+            <div class="comp-body">
+              <div class="comp-item">
+                <span class="comp-trunk"></span>
+                <div class="comp-row">
+                  <span class="comp-rail"><span class="comp-branch"></span></span>
+                  ${ic("checkCircle", 13, "var(--p-done)")}
+                  <div class="comp-row-main">
+                    <div class="comp-row-line">
+                      <button type="button" class="ep-agent-title" style="flex:1;font-weight:500" data-toast="进入子会话：模块 1 审校修正">模块 1：侧栏 400/500 字重、顶栏文案与设置页审校</button>
+                      ${isMobile ? "" : `<span class="ep-meta-model">${ic("box", 12, "var(--p-m-running)")}<span>gpt-5.4</span></span>`}
+                      <span class="ep-timer tnum" style="min-width:auto;color:var(--p-done)">2m18s</span>
+                      <button type="button" class="comp-sum-btn ${state.compDigestId === "c1" ? "expanded" : ""}" data-comp-digest="c1">
+                        <span>${state.compDigestId === "c1" ? "收起" : "摘要"}</span>
+                        ${ic(state.compDigestId === "c1" ? "chevronUp" : "chevronDown", 11)}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                ${state.compDigestId === "c1" ? `<div class="comp-digest">按 sidebar-view.tsx:286 修正标题字重、顶栏文案「工作区」与置顶头「已置顶 · N」，移除示例外链。</div>` : ""}
+              </div>
+              <div class="comp-item">
+                <div class="comp-row">
+                  <span class="comp-rail"><span class="comp-branch"></span></span>
+                  ${ic("checkCircle", 13, "var(--p-done)")}
+                  <div class="comp-row-main">
+                    <div class="comp-row-line">
+                      <button type="button" class="ep-agent-title" style="flex:1;font-weight:500" data-toast="进入子会话：模块 2/3/4 审校修正">模块 2 / 3 / 4：执行面板、旁聊引用与看板完成卡审校</button>
+                      ${isMobile ? "" : `<span class="ep-meta-model">${ic("box", 12, "var(--p-m-running)")}<span>gpt-5.4</span></span>`}
+                      <span class="ep-timer tnum" style="min-width:auto;color:var(--p-done)">3m12s</span>
+                      <button type="button" class="comp-sum-btn ${state.compDigestId === "c2" ? "expanded" : ""}" data-comp-digest="c2">
+                        <span>${state.compDigestId === "c2" ? "收起" : "摘要"}</span>
+                        ${ic(state.compDigestId === "c2" ? "chevronUp" : "chevronDown", 11)}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                ${state.compDigestId === "c2" ? `<div class="comp-digest">统一紧凑计时 1m32s、预混胶囊实底色、看板透明左竖线审批/决策块，全量通过 about:srcdoc 沙箱验证。</div>` : ""}
+              </div>
+            </div>
+          `
+              : ""
+          }
+        </div>
+
+        <div class="ep-outer">
+          <div class="ep-panel">
+            <div class="ep-sec-head">
+              <button type="button" class="ep-sec-main" data-ep-toggle="tasks">
+                <span class="ep-badge running tnum">子任务 1/3</span>
+                <span class="ep-sec-title">融合四模块审校修正并打包真单文件设计稿</span>
+                <span class="spec-tag">matter-timing.ts · elbow r=3px</span>
+              </button>
+              <div class="hdr-right">
+                <span class="ep-inline-total">
+                  <span class="ep-top-label">总耗时</span>
+                  <span class="ep-top-val tnum" data-live-sec="91">${fmtSec(91 + state.tickSec)}</span>
+                </span>
+                <span class="hdr-sep" aria-hidden="true"></span>
+                <button type="button" class="hdr-collapse-btn" data-ep-toggle="tasks" aria-expanded="${String(state.epTasksOpen)}">
+                  <span>${state.epTasksOpen ? "收起" : "展开"}</span>
+                  ${ic(state.epTasksOpen ? "chevronUp" : "chevronDown", 12)}
+                </button>
+              </div>
+            </div>
+            ${
+              state.epTasksOpen
+                ? `
+              <div class="ep-task-row">
+                <span class="ep-sq done"></span>
+                <span class="ep-task-text muted">四模块逐行对照源码完成像素级修正</span>
+                <span class="ep-timer tnum">18s</span>
+              </div>
+              <div class="ep-task-row">
+                <span class="ep-sq in_progress"></span>
+                <span class="ep-task-text active">生成真单文件内联 srcdoc 总设计稿</span>
+                <span class="ep-timer running tnum" data-live-sec="44">${fmtSec(44 + state.tickSec)}</span>
+              </div>
+              <div class="ep-task-row">
+                <span class="ep-sq pending"></span>
+                <span class="ep-task-text muted">在 sandbox="allow-scripts" 模拟预览中实测全部标签</span>
+                <span class="ep-timer tnum"></span>
+              </div>
+            `
+                : `<div class="ep-segments"><span class="ep-seg-piece" style="background:var(--p-m-done)"></span><span class="ep-seg-piece" style="background:var(--p-m-running)"></span><span class="ep-seg-piece" style="background:var(--p-pending)"></span></div>`
+            }
+
+            <div class="ep-divider"></div>
+
+            <div class="ep-sec-head">
+              <button type="button" class="ep-sec-main" data-ep-toggle="agents">
+                <span class="ep-badge ${epTone} tnum">子代理 ${doneAgents}/${epAgents.length}</span>
+                <span class="ep-sec-title">Prism：融合四模块设计稿与视觉回归验证</span>
+                ${approvalsCount > 0 ? `<span class="ep-sec-suffix">· 待审批 ${approvalsCount}</span>` : stoppedCount > 0 ? `<span class="ep-sec-suffix" style="color:var(--p-stopped)">· 已停止</span>` : ""}
+              </button>
+              <div class="hdr-right">
+                ${
+                  state.epStopped
+                    ? `<button type="button" class="hdr-action-btn accent" data-ep-resume="1">恢复演示</button>`
+                    : `<button type="button" class="hdr-action-btn ${state.epStopConfirm ? "confirm" : "danger"}" data-ep-stop="1">${state.epStopConfirm ? "确认停止" : "停止"}</button>`
+                }
+                <span class="hdr-sep" aria-hidden="true"></span>
+                <button type="button" class="hdr-collapse-btn" data-ep-toggle="agents" aria-expanded="${String(state.epAgentsOpen)}">
+                  <span>${state.epAgentsOpen ? "收起" : "展开"}</span>
+                  ${ic(state.epAgentsOpen ? "chevronUp" : "chevronDown", 12)}
+                </button>
+              </div>
+            </div>
+            ${
+              state.epAgentsOpen
+                ? epAgents.map(renderEpAgentRow).join("")
+                : `<div class="ep-segments">${epAgents.map((a) => `<span class="ep-seg-piece" style="background:${toneColor(a.tone)}"></span>`).join("")}</div>`
+            }
+          </div>
+        </div>
+      </div>
+
+      <div class="composer-dock">
+        <div class="dock-popover ${state.activePopover === "sidechat" ? "open" : ""}" id="pop-sidechat">
+          <div class="pop-head sidechat-desktop-only">
+            <span style="display:inline-flex;align-items:center;gap:4px">
+              <span style="font-size:12.5px;font-weight:700">旁聊</span>
+              <span style="font-size:11.5px;color:var(--muted)">· ${state.sideChats.length}</span>
+            </span>
+            <div style="display:flex;align-items:center;gap:4px">
+              ${emptyScCount > 0 ? `<button type="button" class="pop-ghost-btn" data-clean-empty-sc="1">${ic("archive", 13)}<span>清理空旁聊（${emptyScCount}）</span></button>` : ""}
+              <button type="button" class="pop-new-btn" data-new-sc="1">${ic("plus", 13.5, "var(--accent)")}<span>新建</span></button>
+            </div>
+          </div>
+          <div class="pop-list">${sideChatRowsHtml}</div>
+          <div class="pop-foot sidechat-mobile-foot">
+            ${emptyScCount > 0 ? `<button type="button" class="pop-ghost-btn" style="min-height:34px;padding:6px 10px;border-radius:9px" data-clean-empty-sc="1">${ic("archive", 13)}<span>清理空旁聊（${emptyScCount}）</span></button>` : `<span style="font-size:11.5px;color:var(--muted)">共 ${state.sideChats.length} 条旁聊</span>`}
+            <button type="button" class="pop-new-btn" style="min-height:34px;padding:6px 12px;border-radius:9px" data-new-sc="1">${ic("plus", 13.5, "var(--accent)")}<span>新旁聊</span></button>
+          </div>
+        </div>
+
+        <div class="dock-popover wide ${state.activePopover === "quotes" ? "open" : ""}" id="pop-quotes">
+          <div class="pop-head" style="flex-direction:column;align-items:stretch;gap:4px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+              <span style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600">
+                ${ic("quote", 14, "var(--accent)")}
+                <span>待发送引用（${state.pendingQuotes.length}）</span>
+              </span>
+              <button type="button" class="icon-btn" style="width:22px;height:22px" data-close-pop="1">${ic("close", 13)}</button>
+            </div>
+            <span style="font-size:11px;color:var(--muted)">${isMobile ? "插入引用后，请核对草稿和附件，再用原生发送按钮发送。" : "按 Enter 将引用插入草稿，核对正文和附件后再发送。"}</span>
+          </div>
+          <div class="pop-list">${quoteRowsHtml || `<div style="font-size:11.5px;color:var(--muted);padding:12px 4px;text-align:center">暂无待发送引用</div>`}</div>
+          <div class="pop-foot">
+            <button type="button" class="ep-text-action danger" style="min-height:30px" data-clear-quotes="1">${ic("trash", 12)} 清空</button>
+            <button type="button" class="sel-btn primary" style="min-height:30px" data-insert-quotes="1">${ic("insertDraft", 12)}<span>插入到输入框</span></button>
+          </div>
+        </div>
+
+        <div class="pills-row">
+          <button type="button" class="status-pill" data-status="${boardPillStatus}" data-pill-board="1">
+            ${boardPillStatus === "running" ? renderCometSvg(16, state.effect, dark, true, 2.8) : ""}
+            ${ic("kanban", 14)}
+            <span class="pill-text">${esc(boardPillText)}</span>
+          </button>
+
+          <button type="button" class="status-pill" data-status="${scPillStatus}" data-toggle-pop="sidechat">
+            ${scPillStatus === "running" ? renderCometSvg(16, state.effect, dark, true, 2.8) : ""}
+            ${ic("sideChat", 14)}
+            <span class="pill-text">${esc(scPillText)}</span>
+          </button>
+
+          ${
+            state.pendingQuotes.length > 0
+              ? `<button type="button" class="status-pill quote-pill" data-toggle-pop="quotes">
+                  ${ic("quote", 14)}
+                  <span class="pill-text">${esc(state.pendingQuotes[0].text.slice(0, 14))}…${esc(quotePillSuffix)}</span>
+                  <span class="pill-x" data-clear-quotes="1">${ic("close", 12)}</span>
+                </button>`
+              : ""
+          }
+          <span class="spec-tag">13px / 500 预混实底</span>
+        </div>
+
+        <div class="composer-box">
+          <input id="pano-composer-input" placeholder="给主会话下达指令（按 Enter 可将待发送引用写入草稿）…" />
+          <button type="button" class="composer-send" data-toast="主会话发送演示：实际由宿主原生发送栏承载">${ic("send", 13)}</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderBoard() {
+    const dark = state.theme === "dark";
+    const mount = document.getElementById("pano-board");
+    const q = state.boardSearch.trim().toLowerCase();
+    const maxDoneDays = [Infinity, 0, 1, 7, 30][state.boardRangeIdx];
+    const matchesQuery = (c) =>
+      !q ||
+      c.title.toLowerCase().includes(q) ||
+      c.summary.toLowerCase().includes(q) ||
+      c.badge.toLowerCase().includes(q) ||
+      (c.agents || []).some((ag) => ag.title.toLowerCase().includes(q));
+    const visible = state.boardCards.filter((c) => {
+      if (!matchesQuery(c)) return false;
+      if (c.group === "done" && (c.daysAgo || 0) > maxDoneDays) return false;
+      return true;
+    });
+    const activeCount = state.boardCards.filter((c) => !c.archived).length;
+    const runCount = state.boardCards.filter((c) => !c.archived && c.status === "running").length;
+    const isManualSort = state.boardSortIdx === 2;
+
+    const groups = [
+      { key: "attention", label: "待处理", paren: true, items: visible.filter((c) => c.group === "attention") },
+      { key: "running", label: "进行中", paren: false, items: visible.filter((c) => c.group === "running") },
+      { key: "review", label: "待验收", paren: true, items: visible.filter((c) => c.group === "review") },
+      { key: "done", label: "已完结", paren: false, items: visible.filter((c) => c.group === "done") },
+      { key: "archived", label: "已归档", paren: false, items: visible.filter((c) => c.group === "archived") },
+    ];
+
+    const bdToneRank = { done: 0, stopped: 0, running: 1, error: 2, permission: 3 };
+    function bdRemainingTones(list) {
+      const result = [];
+      let strongest = "done";
+      for (let i = list.length - 1; i >= 0; i--) {
+        const currentTone = list[i].tone;
+        if ((bdToneRank[currentTone] || 0) > (bdToneRank[strongest] || 0)) strongest = currentTone;
+        result[i] = strongest;
+      }
+      return result;
+    }
+    function bdLineColor(tone) {
+      if (tone === "running") return "var(--p-m-running)";
+      if (tone === "permission") return "var(--p-m-perm)";
+      if (tone === "error") return "var(--p-m-err)";
+      if (tone === "stopped") return "var(--p-m-stopped)";
+      return "var(--p-line)";
+    }
+
+    function renderBoardAgentRow(ag, idx, list, card, remainingTones) {
+      const isDone = ag.tone === "done";
+      const isLast = idx === list.length - 1;
+      const agColor =
+        ag.tone === "running"
+          ? "var(--p-m-running)"
+          : ag.tone === "permission"
+            ? "var(--p-m-perm)"
+            : ag.tone === "error"
+              ? "var(--p-m-err)"
+              : "var(--p-m-done)";
+      const stColor =
+        ag.tone === "running"
+          ? "var(--p-running)"
+          : ag.tone === "permission"
+            ? "var(--p-perm)"
+            : ag.tone === "error"
+              ? "var(--p-err)"
+              : "var(--p-done)";
+      const lineC = isDone ? "var(--p-line)" : agColor;
+      const trunkColor = !isLast ? bdLineColor(remainingTones[idx + 1] || "done") : "var(--p-line)";
+      const timerClass = ag.tone === "running" || ag.tone === "permission" ? ag.tone : "";
+      const approvalInline =
+        ag.tone === "permission" && card.approval
+          ? `<div style="margin-left:37.25px;padding-bottom:5px">
+              <div class="bd-approval-box nested">
+                <div><span style="font-weight:600">${esc(card.approval.agent)}</span>：${esc(card.approval.detail)}</div>
+                <div style="display:flex;align-items:center;gap:12px;margin-top:2px">
+                  <button type="button" class="ep-text-action perm" style="min-height:28px;padding:0" data-bd-approve="${card.id}">允许</button>
+                  <button type="button" class="ep-text-action accent" style="min-height:28px;padding:0" data-toast="进入审批会话：${esc(ag.title)}">进入会话</button>
+                </div>
+              </div>
+            </div>`
+          : "";
+      return `
+        <div class="ep-agent-wrap stacked tone-${ag.tone}">
+          <div class="ep-branch-rail">
+            ${!isLast ? `<span class="ep-trunk-l1" style="top:8px;bottom:0;background:${trunkColor}"></span>` : ""}
+            <span class="ep-elbow" style="left:5.75px;border-color:${lineC}"></span>
+          </div>
+          <span class="ep-bot" style="left:18.25px">${renderBotSvg(agColor, ag.tone === "running")}</span>
+          <div class="ep-agent-row stacked" style="padding-left:37.25px">
+            <div class="ep-agent-body">
+              <div class="ep-agent-mainline">
+                <button type="button" class="ep-agent-title ${isDone ? "done-muted" : ""}" style="flex:1" data-toast="进入子代理会话：${esc(ag.title)}">${esc(ag.title)}</button>
+                <span class="ep-agent-status" style="color:${stColor}">${esc(ag.statusText)}</span>
+                <span class="ep-timer tnum ${timerClass}" ${!isDone ? `data-live-sec="${ag.sec}"` : ""}>${fmtSec(ag.sec + (!isDone ? state.tickSec : 0))}</span>
+              </div>
+              <div class="ep-agent-meta-group">
+                <span class="ep-meta-model">${ic("box", 12, "var(--p-m-running)")}<span>${esc(ag.model)}</span></span>
+                <span class="ep-meta-mode">${ic("shield", 12)}<span>${esc(ag.mode)}</span></span>
+              </div>
+            </div>
+          </div>
+          ${approvalInline}
+        </div>
+      `;
+    }
+
+    function cardHtml(c, idxInGroup, groupItems) {
+      const exp = Boolean(state.boardExpanded[c.id]);
+      const isNeutral = c.group === "review" || c.group === "done" || c.group === "archived";
+      const neutralAttr = c.archived ? ' data-neutral="surface1"' : isNeutral ? ' data-neutral="surface0"' : "";
+      const badgeTone = c.archived || c.status === "idle" ? "stopped" : c.status === "unread" || c.status === "done" ? "done" : c.status;
+      const comet = c.status === "running" && !c.archived ? renderCometSvg(10, state.effect, dark, false, 3.3) : "";
+      const selBar = c.selected ? `<span class="selected-bar"></span>` : "";
+      const isDecisionCard = Boolean(c.decision) && !c.approval;
+
+      const shownAgents = exp ? c.agents : c.agents.filter((ag) => ag.tone === "permission");
+      const doneAgCount = c.agents.filter((ag) => ag.tone === "done").length;
+      const permAgCount = c.agents.filter((ag) => ag.tone === "permission").length;
+      const runAgCount = c.agents.filter((ag) => ag.tone === "running").length;
+      const agentsCountLine =
+        exp && c.agents.length
+          ? `<div class="bd-agents-count tnum">子代理 ${doneAgCount}/${c.agents.length}${permAgCount ? ` · 待审批 ${permAgCount}` : runAgCount ? ` · ${runAgCount} 运行中` : ""}</div>`
+          : "";
+      const shownRemaining = bdRemainingTones(shownAgents);
+      const agentsHtml =
+        shownAgents.length
+          ? `${agentsCountLine}<div style="display:flex;flex-direction:column;margin-top:1px">` +
+            shownAgents.map((ag, idx) => renderBoardAgentRow(ag, idx, shownAgents, c, shownRemaining)).join("") +
+            `</div>`
+          : "";
+
+      const canCardFollowUp = !c.archived && !c.peerWorkerAggregate;
+      const decisionHtml =
+        isDecisionCard
+          ? `<div style="font-size:11.5px;line-height:17px;color:var(--p-perm)">${esc(c.decision)}</div>
+            <div class="bd-decision-box">
+              <button type="button" class="bd-decision-btn adopt" data-bd-adopt="${c.id}">采纳建议</button>
+              ${canCardFollowUp ? `<button type="button" class="bd-decision-btn" data-bd-prompt="${c.id}">${state.boardPromptId === c.id ? "收起" : "追问"}</button>` : ""}
+            </div>`
+          : "";
+
+      const draftVal = state.boardPromptDrafts[c.id] || "";
+      const ready = Boolean(draftVal.trim());
+      const showArchiveIcon = !c.archived && !c.protectedCard && c.rawStatus !== "waiting_user";
+      const canMoveUp = isManualSort && idxInGroup > 0;
+      const canMoveDown = isManualSort && idxInGroup < groupItems.length - 1;
+
+      return `
+        <div class="comet-card ${c.selected ? "selected" : ""}" data-status="${c.status}"${neutralAttr}>
+          ${comet}${selBar}
+          <div class="bd-card-in">
+            <div class="ep-sec-head" style="min-height:28px">
+              <button type="button" class="ep-sec-main" style="min-height:28px" data-bd-toggle="${c.id}">
+                <span class="ep-badge ${badgeTone}">${esc(c.badge)}</span>
+                <span class="ep-sec-title">${esc(c.title)}</span>
+              </button>
+              <div class="hdr-right">
+                <span class="ep-timer tnum ${c.status === "running" ? "running" : ""}" style="min-width:auto" ${c.status === "running" ? `data-live-sec="${c.elapsed}"` : ""}>${fmtSec(c.elapsed + (c.status === "running" ? state.tickSec : 0))}</span>
+                ${
+                  c.agents.length
+                    ? `<span class="hdr-sep" aria-hidden="true"></span>
+                       <button type="button" class="hdr-collapse-btn" data-bd-toggle="${c.id}" aria-expanded="${String(exp)}">
+                         <span>${exp ? "收起" : "展开"}</span>
+                         ${ic(exp ? "chevronUp" : "chevronDown", 12)}
+                       </button>`
+                    : ""
+                }
+              </div>
+            </div>
+            <div class="bd-summary">${esc(c.summary)}</div>
+            <div class="bd-domain tnum">${esc(c.domainMeta)} <span class="spec-tag">narrow&lt;470 双行</span></div>
+            ${!exp && c.agents.length ? `<div class="ep-segments">${c.agents.map((ag) => `<span class="ep-seg-piece" style="background:${ag.tone === "permission" ? "var(--p-m-perm)" : ag.tone === "running" ? "var(--p-m-running)" : "var(--p-m-done)"}"></span>`).join("")}</div>` : ""}
+            ${agentsHtml}
+            ${decisionHtml}
+            <div class="bd-foot-actions">
+              <button type="button" class="ep-text-action accent" data-toast="进入事项主会话：${esc(c.title)}">进入会话</button>
+              ${canCardFollowUp && !isDecisionCard ? `<button type="button" class="ep-text-action accent" data-bd-prompt="${c.id}">${state.boardPromptId === c.id ? "收起" : "追问"}</button>` : ""}
+              ${!c.archived && c.status === "running" ? `<button type="button" class="ep-text-action ${state.boardStopConfirmId === c.id ? "confirm" : "danger"}" data-bd-stop="${c.id}">${state.boardStopConfirmId === c.id ? "确认停止" : "停止全部"}</button>` : ""}
+              ${canMoveUp ? `<button type="button" class="ep-text-action" data-bd-move="${c.id}:up">上移</button>` : ""}
+              ${canMoveDown ? `<button type="button" class="ep-text-action" data-bd-move="${c.id}:down">下移</button>` : ""}
+              ${c.group === "review" ? `<button type="button" class="ep-text-action done" data-bd-accept="${c.id}">确认验收</button>` : ""}
+              ${c.archived ? `<button type="button" class="ep-text-action accent" data-bd-restore="${c.id}">恢复</button>` : ""}
+              ${showArchiveIcon ? `<button type="button" class="sb-icon-btn" style="margin-left:auto" title="归档事项：${esc(c.title)}" data-bd-archive="${c.id}">${ic("archive", 14)}</button>` : ""}
+            </div>
+            ${
+              state.boardPromptId === c.id && canCardFollowUp
+                ? `<div class="bd-prompt-row">
+                    <input data-bd-prompt-input="${c.id}" value="${esc(draftVal)}" placeholder="输入追问指令…" />
+                    <button type="button" class="bd-send-btn ${ready ? "ready" : ""}" data-bd-send="${c.id}">${ic("send", 13)}</button>
+                  </div>`
+                : ""
+            }
+          </div>
+        </div>
+      `;
+    }
+
+    mount.innerHTML = `
+      <div class="bd-head">
+        <div class="bd-head-row">
+          <div class="bd-title-grp">
+            ${ic("kanban", 13, "var(--muted)")}
+            <span class="tnum">任务 · ${activeCount}</span>
+            <span class="bd-run-chip tnum">${runCount} 运行中</span>
+          </div>
+          <div class="bd-chips">
+            <button type="button" class="bd-chip" title="切换工作区视角（点击轮换）" data-cycle="scope">${SCOPES[state.boardScopeIdx]}</button>
+            <button type="button" class="bd-chip ${state.boardSortIdx !== 0 ? "active-filter" : ""}" title="切换事项排序方式（点击轮换）" data-cycle="sort">${SORTS[state.boardSortIdx]}</button>
+            <button type="button" class="bd-chip ${state.boardRangeIdx !== 0 ? "active-filter" : ""}" title="切换时间筛选范围（点击轮换）" data-cycle="range">${RANGES[state.boardRangeIdx]}</button>
+          </div>
+        </div>
+        <div class="bd-search">
+          ${ic("search", 12)}
+          <input id="pano-bd-search" value="${esc(state.boardSearch)}" placeholder="搜索事项、阶段或子智能体…" />
+          ${state.boardSearch ? `<button type="button" class="sb-icon-btn" style="width:20px;height:20px" data-clear-bd-search="1">${ic("close", 11)}</button>` : ""}
+        </div>
+      </div>
+      <div class="bd-scroll">
+        ${groups
+          .filter((g) => g.items.length > 0)
+          .map((g) => {
+            const collapsed = q && g.key === "archived" ? false : Boolean(state.boardGroupsCollapsed[g.key]);
+            return `
+          <div class="bd-group">
+            <button type="button" class="bd-group-head" data-bd-group-toggle="${g.key}">${ic(collapsed ? "chevronRight" : "chevronDown", 11)}<span>${g.paren ? `${g.label} (${g.items.length})` : `${g.label} ${g.items.length}`}</span></button>
+            ${collapsed ? "" : g.items.map((c, idx) => cardHtml(c, idx, g.items)).join("")}
+          </div>
+        `;
+          })
+          .join("") || `<div style="padding:24px 8px;text-align:center;color:var(--muted);font-size:12px">当前筛选条件下没有匹配的事项</div>`}
+      </div>
+    `;
+  }
+
+  function renderPanorama() {
+    renderSidebar();
+    renderChat();
+    renderBoard();
+  }
+
+  function syncIframes() {
+    const payload = {
+      type: "prism-baseline-sync",
+      theme: state.theme,
+      device: state.device,
+      effect: state.effect,
+      annotate: state.annotate,
+    };
+    document.querySelectorAll(".module-frame").forEach((iframe) => {
+      if (iframe.contentWindow && iframe.getAttribute("data-loaded") === "1") {
+        try { iframe.contentWindow.postMessage(payload, "*"); } catch (_) {}
+      }
+    });
+  }
+
+  async function mountModuleIframe(tab) {
+    const frame = document.querySelector(`#panel-${tab} .module-frame`);
+    if (!frame) return;
+    if (frame.getAttribute("data-loaded") === "1" || frame.getAttribute("data-loading") === "1") {
+      syncIframes();
+      return;
+    }
+    const key = frame.getAttribute("data-mod-key");
+    frame.setAttribute("data-loading", "1");
+    try {
+      const html = await decodeEmbeddedHtml(key);
+      if (!html) {
+        frame.removeAttribute("data-loading");
+        frame.srcdoc = '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><body style="margin:0;padding:32px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f8f9fb;color:#181a20;"><div style="max-width:560px;margin:24px auto;padding:20px 22px;border-radius:12px;border:1px solid rgba(15,23,42,.12);background:#fff;line-height:1.6;"><h3 style="margin:0 0 8px;font-size:15px;">当前打开的是未打包的全景母版文件</h3><p style="margin:0 0 10px;font-size:13px;color:#535c6c;">请改用同目录下的真单文件总设计稿 <code>design/current-baseline.html</code> 预览全部 5 个可点击标签；如需重新打包，请运行 <code>node design/scripts/build-baseline.mjs</code>。</p></div></body></html>';
+        showToast("当前为母版文件，请打开 design/current-baseline.html");
+        return;
+      }
+      frame.setAttribute("data-loaded", "1");
+      frame.removeAttribute("data-loading");
+      frame.addEventListener("load", () => {
+        syncIframes();
+        setTimeout(syncIframes, 120);
+      }, { once: true });
+      frame.srcdoc = html;
+    } catch (err) {
+      frame.removeAttribute("data-loading");
+      showToast("模块解码失败：" + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  function applyGlobalAttrs() {
+    document.documentElement.setAttribute("data-theme", state.theme);
+    document.documentElement.setAttribute("data-device", state.device);
+    document.documentElement.setAttribute("data-effect", state.effect);
+    document.documentElement.setAttribute("data-annotate", state.annotate ? "true" : "false");
+    renderPanorama();
+    syncIframes();
+  }
+
+  document.addEventListener("click", (ev) => {
+    const t = ev.target.closest("button, [data-select-ws], [data-select-sc], [data-clear-quotes], [data-sb-group-toggle], [data-toggle-quote-bubble]");
+    if (!t) return;
+
+    if (t.hasAttribute("data-set-theme")) {
+      state.theme = t.getAttribute("data-set-theme");
+      document.querySelectorAll("[data-set-theme]").forEach((b) => b.classList.toggle("active", b === t));
+      applyGlobalAttrs();
+      return;
+    }
+    if (t.hasAttribute("data-set-device")) {
+      state.device = t.getAttribute("data-set-device");
+      document.querySelectorAll("[data-set-device]").forEach((b) => b.classList.toggle("active", b === t));
+      applyGlobalAttrs();
+      return;
+    }
+    if (t.hasAttribute("data-set-effect")) {
+      state.effect = t.getAttribute("data-set-effect");
+      document.querySelectorAll("[data-set-effect]").forEach((b) => b.classList.toggle("active", b === t));
+      applyGlobalAttrs();
+      return;
+    }
+    if (t.id === "btn-master-annotate") {
+      state.annotate = !state.annotate;
+      t.classList.toggle("active", state.annotate);
+      applyGlobalAttrs();
+      return;
+    }
+    if (t.hasAttribute("data-tab")) {
+      const tab = t.getAttribute("data-tab");
+      state.activeTab = tab;
+      document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b === t));
+      document.querySelectorAll(".view-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${tab}`));
+      if (tab !== "panorama") mountModuleIframe(tab);
+      return;
+    }
+    if (t.hasAttribute("data-mob-pane")) {
+      state.mobilePane = t.getAttribute("data-mob-pane");
+      document.querySelectorAll("[data-mob-pane]").forEach((b) => b.classList.toggle("active", b === t));
+      document.querySelectorAll(".pane-col").forEach((p) => p.classList.toggle("mob-active", p.getAttribute("data-pane") === state.mobilePane));
+      return;
+    }
+    if (t.hasAttribute("data-toast")) {
+      showToast(t.getAttribute("data-toast"));
+      return;
+    }
+    if (t.hasAttribute("data-ws-archive")) {
+      ev.stopPropagation();
+      showToast("已触发归档确认（完整风险弹窗见「模块 1」）");
+      return;
+    }
+    if (t.hasAttribute("data-ws-more")) {
+      ev.stopPropagation();
+      showToast("已打开工作区操作表（完整弹窗见「模块 1」）");
+      return;
+    }
+    if (t.hasAttribute("data-sb-settings-toggle")) {
+      state.sbSettingsOpen = !state.sbSettingsOpen;
+      renderSidebar();
+      return;
+    }
+    if (t.hasAttribute("data-sb-field")) {
+      const key = t.getAttribute("data-sb-field");
+      state.sbFields[key] = !state.sbFields[key];
+      renderSidebar();
+      return;
+    }
+    if (t.hasAttribute("data-sb-group-toggle")) {
+      const g = t.getAttribute("data-sb-group-toggle");
+      state.sbGroupCollapsed[g] = !state.sbGroupCollapsed[g];
+      renderSidebar();
+      return;
+    }
+    if (t.hasAttribute("data-toggle-quote-bubble")) {
+      state.quoteBubbleExpanded = !state.quoteBubbleExpanded;
+      renderChat();
+      return;
+    }
+    if (t.hasAttribute("data-vis-toggle")) {
+      state.visualCollapsed = !state.visualCollapsed;
+      renderChat();
+      return;
+    }
+    if (t.hasAttribute("data-select-ws")) {
+      state.selectedWs = t.getAttribute("data-select-ws");
+      updateSidebarSelectionInPlace(state.selectedWs);
+      return;
+    }
+    if (t.hasAttribute("data-comp-toggle")) {
+      state.compExpanded = !state.compExpanded;
+      renderChat();
+      return;
+    }
+    if (t.hasAttribute("data-comp-digest")) {
+      const id = t.getAttribute("data-comp-digest");
+      state.compDigestId = state.compDigestId === id ? null : id;
+      renderChat();
+      return;
+    }
+    if (t.hasAttribute("data-focus-board") || t.hasAttribute("data-pill-board")) {
+      if (state.device === "mobile") {
+        state.mobilePane = "right";
+        document.querySelectorAll("[data-mob-pane]").forEach((b) => b.classList.toggle("active", b.getAttribute("data-mob-pane") === "right"));
+        document.querySelectorAll(".pane-col").forEach((p) => p.classList.toggle("mob-active", p.getAttribute("data-pane") === "right"));
+      }
+      showToast("已定位至右侧任务看板抽屉");
+      return;
+    }
+    if (t.hasAttribute("data-ep-toggle")) {
+      const k = t.getAttribute("data-ep-toggle");
+      if (k === "tasks") state.epTasksOpen = !state.epTasksOpen;
+      else state.epAgentsOpen = !state.epAgentsOpen;
+      renderChat();
+      return;
+    }
+    if (t.hasAttribute("data-ep-stop")) {
+      if (!state.epStopConfirm) {
+        state.epStopConfirm = true;
+        clearTimeout(state.epStopTimer);
+        state.epStopTimer = setTimeout(() => { state.epStopConfirm = false; renderChat(); }, 3500);
+        renderChat();
+      } else {
+        clearTimeout(state.epStopTimer);
+        state.epStopConfirm = false;
+        state.epStopped = true;
+        renderChat();
+        showToast("已停止活跃子代理（主会话仅 stopped 行显示「已停止」）");
+      }
+      return;
+    }
+    if (t.hasAttribute("data-ep-resume")) {
+      state.epStopped = false;
+      renderChat();
+      showToast("已恢复执行面板运行演示态");
+      return;
+    }
+    if (t.hasAttribute("data-ep-allow")) {
+      state.epApproved = true;
+      renderChat();
+      showToast("已允许 L2 审批请求，恢复运行态");
+      return;
+    }
+    if (t.hasAttribute("data-sel-quote")) {
+      state.pendingQuotes.unshift({ id: `q-${Date.now()}`, text: "侧栏标题字重严格 400/500、计时统一 1m32s", note: "" });
+      state.activePopover = "quotes";
+      renderChat();
+      showToast("已暂存引用");
+      return;
+    }
+    if (t.hasAttribute("data-sel-note-toggle")) {
+      state.selNoteOpen = !state.selNoteOpen;
+      renderChat();
+      return;
+    }
+    if (t.hasAttribute("data-sel-note-add")) {
+      const inp = document.getElementById("sel-note-input");
+      const val = inp ? inp.value.trim() : "";
+      state.pendingQuotes.unshift({ id: `q-${Date.now()}`, text: "侧栏标题字重严格 400/500、计时统一 1m32s", note: val || "批注：以真实源码为准" });
+      state.selNoteOpen = false;
+      state.activePopover = "quotes";
+      renderChat();
+      return;
+    }
+    if (t.hasAttribute("data-sel-sidechat")) {
+      state.sideChats.unshift({ id: `sc-${Date.now()}`, title: "新旁聊", status: "idle", selected: false, empty: true, quote: "侧栏标题字重严格 400/500", age: "刚刚" });
+      state.activePopover = "sidechat";
+      renderChat();
+      showToast("已带引用创建新旁聊（复现当前现状）");
+      return;
+    }
+    if (t.hasAttribute("data-clear-quotes")) {
+      ev.stopPropagation();
+      state.pendingQuotes = [];
+      state.activePopover = null;
+      renderChat();
+      return;
+    }
+    if (t.hasAttribute("data-toggle-pop")) {
+      const k = t.getAttribute("data-toggle-pop");
+      state.activePopover = state.activePopover === k ? null : k;
+      renderChat();
+      return;
+    }
+    if (t.hasAttribute("data-close-pop")) {
+      state.activePopover = null;
+      renderChat();
+      return;
+    }
+    if (t.hasAttribute("data-del-quote")) {
+      const id = t.getAttribute("data-del-quote");
+      state.pendingQuotes = state.pendingQuotes.filter((q) => q.id !== id);
+      if (!state.pendingQuotes.length) state.activePopover = null;
+      renderChat();
+      return;
+    }
+    if (t.hasAttribute("data-insert-quotes")) {
+      const box = document.getElementById("pano-composer-input");
+      if (box && state.pendingQuotes.length) {
+        box.value = `> ${state.pendingQuotes[0].text.slice(0, 26)}… `;
+        box.focus();
+      }
+      state.pendingQuotes = [];
+      state.activePopover = null;
+      renderChat();
+      showToast("已将暂存引用写入主会话输入框草稿");
+      return;
+    }
+    if (t.hasAttribute("data-new-sc")) {
+      state.sideChats.unshift({ id: `sc-${Date.now()}`, title: "新旁聊", status: "idle", selected: false, empty: true, quote: null, age: "刚刚" });
+      renderChat();
+      showToast("已复现当前线上现状：无条件新建空旁聊");
+      return;
+    }
+    if (t.hasAttribute("data-clean-empty-sc")) {
+      state.sideChats = state.sideChats.filter((s) => !s.empty);
+      renderChat();
+      showToast("已一键清理空旁聊");
+      return;
+    }
+    if (t.hasAttribute("data-arch-sc")) {
+      ev.stopPropagation();
+      const id = t.getAttribute("data-arch-sc");
+      state.sideChats = state.sideChats.filter((s) => s.id !== id);
+      renderChat();
+      return;
+    }
+    if (t.hasAttribute("data-select-sc")) {
+      const id = t.getAttribute("data-select-sc");
+      state.sideChats.forEach((s) => { s.selected = s.id === id; });
+      updateSideChatSelectionInPlace(id);
+      return;
+    }
+    if (t.hasAttribute("data-cycle")) {
+      const k = t.getAttribute("data-cycle");
+      if (k === "scope") state.boardScopeIdx = (state.boardScopeIdx + 1) % SCOPES.length;
+      if (k === "sort") state.boardSortIdx = (state.boardSortIdx + 1) % SORTS.length;
+      if (k === "range") state.boardRangeIdx = (state.boardRangeIdx + 1) % RANGES.length;
+      renderBoard();
+      return;
+    }
+    if (t.hasAttribute("data-clear-bd-search")) {
+      state.boardSearch = "";
+      renderBoard();
+      return;
+    }
+    if (t.hasAttribute("data-bd-toggle")) {
+      const id = t.getAttribute("data-bd-toggle");
+      state.boardExpanded[id] = !state.boardExpanded[id];
+      renderBoard();
+      return;
+    }
+    if (t.hasAttribute("data-bd-group-toggle")) {
+      const key = t.getAttribute("data-bd-group-toggle");
+      state.boardGroupsCollapsed[key] = !state.boardGroupsCollapsed[key];
+      renderBoard();
+      return;
+    }
+    if (t.hasAttribute("data-bd-approve")) {
+      const id = t.getAttribute("data-bd-approve");
+      const card = state.boardCards.find((c) => c.id === id);
+      if (card) {
+        card.status = "running";
+        card.rawStatus = "working";
+        card.group = "running";
+        card.badge = "进行中";
+        card.approval = null;
+        card.agents.forEach((a) => { if (a.tone === "permission") { a.tone = "running"; a.statusText = "运行中"; } });
+        renderBoard();
+        renderChat();
+        showToast("已通过看板内联审批，胶囊优先级自动同步");
+      }
+      return;
+    }
+    if (t.hasAttribute("data-bd-adopt")) {
+      const id = t.getAttribute("data-bd-adopt");
+      const card = state.boardCards.find((c) => c.id === id);
+      if (card) {
+        card.status = "unread";
+        card.rawStatus = "review";
+        card.group = "review";
+        card.badge = "待验收";
+        card.decision = null;
+        renderBoard();
+        renderChat();
+        showToast("已采纳建议并移入待验收");
+      }
+      return;
+    }
+    if (t.hasAttribute("data-bd-accept")) {
+      const id = t.getAttribute("data-bd-accept");
+      const card = state.boardCards.find((c) => c.id === id);
+      if (card) {
+        card.group = "done";
+        card.status = "done";
+        card.rawStatus = "done";
+        card.badge = "已完成";
+        card.daysAgo = 0;
+      }
+      renderBoard();
+      renderChat();
+      showToast("已确认验收并移入「已完结」分组");
+      return;
+    }
+    if (t.hasAttribute("data-bd-archive")) {
+      const id = t.getAttribute("data-bd-archive");
+      const card = state.boardCards.find((c) => c.id === id);
+      if (card) {
+        card.prevGroup = card.group;
+        card.prevStatus = card.status;
+        card.prevBadge = card.badge;
+        card.archived = true;
+        card.group = "archived";
+        card.status = "idle";
+        card.badge = "已归档";
+      }
+      renderBoard();
+      renderChat();
+      showToast("已归档事项至「已归档」分组");
+      return;
+    }
+    if (t.hasAttribute("data-bd-restore")) {
+      const id = t.getAttribute("data-bd-restore");
+      const card = state.boardCards.find((c) => c.id === id);
+      if (card) {
+        card.archived = false;
+        card.group = card.prevGroup || "done";
+        card.status = card.prevStatus || "done";
+        card.badge = card.prevBadge || "已完成";
+      }
+      renderBoard();
+      renderChat();
+      showToast("已从归档恢复事项");
+      return;
+    }
+    if (t.hasAttribute("data-bd-move")) {
+      const [id, dir] = t.getAttribute("data-bd-move").split(":");
+      const card = state.boardCards.find((c) => c.id === id);
+      if (card) {
+        const groupIds = state.boardCards.filter((c) => c.group === card.group).map((c) => c.id);
+        const pos = groupIds.indexOf(id);
+        const targetPos = dir === "up" ? pos - 1 : pos + 1;
+        if (targetPos >= 0 && targetPos < groupIds.length) {
+          const idxA = state.boardCards.findIndex((c) => c.id === groupIds[pos]);
+          const idxB = state.boardCards.findIndex((c) => c.id === groupIds[targetPos]);
+          const tmp = state.boardCards[idxA];
+          state.boardCards[idxA] = state.boardCards[idxB];
+          state.boardCards[idxB] = tmp;
+          renderBoard();
+        }
+      }
+      return;
+    }
+    if (t.hasAttribute("data-bd-prompt")) {
+      const id = t.getAttribute("data-bd-prompt");
+      state.boardPromptId = state.boardPromptId === id ? null : id;
+      renderBoard();
+      return;
+    }
+    if (t.hasAttribute("data-bd-send")) {
+      const id = t.getAttribute("data-bd-send");
+      if (!(state.boardPromptDrafts[id] || "").trim()) return;
+      state.boardPromptDrafts[id] = "";
+      state.boardPromptId = null;
+      renderBoard();
+      showToast("已向事项会话发送追问");
+      return;
+    }
+    if (t.hasAttribute("data-bd-stop")) {
+      const id = t.getAttribute("data-bd-stop");
+      if (state.boardStopConfirmId !== id) {
+        state.boardStopConfirmId = id;
+        renderBoard();
+        setTimeout(() => { if (state.boardStopConfirmId === id) { state.boardStopConfirmId = null; renderBoard(); } }, 3500);
+      } else {
+        state.boardStopConfirmId = null;
+        renderBoard();
+        showToast("已触发停止该事项全部运行中代理");
+      }
+    }
+  });
+
+  document.addEventListener("input", (ev) => {
+    const el = ev.target;
+    if (!el) return;
+    if (el.id === "pano-bd-search") {
+      const pos = el.selectionStart;
+      state.boardSearch = el.value;
+      renderBoard();
+      const next = document.getElementById("pano-bd-search");
+      if (next) { next.focus(); try { next.setSelectionRange(pos, pos); } catch (_) {} }
+      return;
+    }
+    if (el.hasAttribute("data-bd-prompt-input")) {
+      const id = el.getAttribute("data-bd-prompt-input");
+      state.boardPromptDrafts[id] = el.value;
+      const btn = document.querySelector(`[data-bd-send="${id}"]`);
+      if (btn) btn.classList.toggle("ready", Boolean(el.value.trim()));
+    }
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    const el = ev.target;
+    if (!el) return;
+    if (el.id === "sel-note-input") {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        const val = el.value.trim();
+        state.pendingQuotes.unshift({ id: `q-${Date.now()}`, text: "侧栏标题字重严格 400/500、计时统一 1m32s", note: val || "批注：以真实源码为准" });
+        state.selNoteOpen = false;
+        state.activePopover = "quotes";
+        renderChat();
+      } else if (ev.key === "Escape") {
+        state.selNoteOpen = false;
+        renderChat();
+      }
+      return;
+    }
+    if (el.id === "pano-composer-input" && ev.key === "Enter" && state.pendingQuotes.length > 0) {
+      ev.preventDefault();
+      const prefix = `> ${state.pendingQuotes[0].text.slice(0, 26)}… `;
+      el.value = el.value ? `${prefix}${el.value}` : prefix;
+      state.pendingQuotes = [];
+      state.activePopover = null;
+      renderChat();
+      const next = document.getElementById("pano-composer-input");
+      if (next) {
+        next.value = el.value;
+        next.focus();
+      }
+      showToast("按 Enter 已将待发送引用写入草稿");
+      return;
+    }
+    if (el.id === "pano-bd-search" && ev.key === "Escape" && state.boardSearch) {
+      state.boardSearch = "";
+      renderBoard();
+      return;
+    }
+    if (el.hasAttribute("data-bd-prompt-input")) {
+      const id = el.getAttribute("data-bd-prompt-input");
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        if (!(state.boardPromptDrafts[id] || "").trim()) return;
+        state.boardPromptDrafts[id] = "";
+        state.boardPromptId = null;
+        renderBoard();
+        showToast("已向事项会话发送追问");
+      } else if (ev.key === "Escape") {
+        state.boardPromptId = null;
+        renderBoard();
+      }
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) document.documentElement.setAttribute("data-paseo-comet-paused", "true");
+    else document.documentElement.removeAttribute("data-paseo-comet-paused");
+  });
+
+  mountSprite();
+  document.getElementById("master-logo").innerHTML = ic("subagent", 14);
+  renderPanorama();
+
+  setInterval(() => {
+    if (state.activeTab !== "panorama") return;
+    state.tickSec += 1;
+    document.querySelectorAll("[data-live-sec]").forEach((el) => {
+      const base = Number(el.getAttribute("data-live-sec"));
+      if (Number.isFinite(base)) el.textContent = fmtSec(base + state.tickSec);
+    });
+  }, 1000);
+})();
+</script>
+</body>
+</html>
