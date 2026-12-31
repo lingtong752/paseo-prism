@@ -1052,3 +1052,272 @@ test("同一旁聊胶囊切换主机时保留旧主机未读，当前可见旁�
   assert.equal(store.isSideChatUnread("b", "x"), false);
   assert.ok(store.isSideChatUnread("a", "x"));
 });
+
+test("sidebar-view: 移动端更紧凑档行高/热区对称、桌面端保原值且空 metaRow 不占位", () => {
+  const flattenStyle = (styleValue) => {
+    if (!styleValue) return {};
+    if (Array.isArray(styleValue)) {
+      return styleValue.reduce((acc, item) => ({ ...acc, ...flattenStyle(item) }), {});
+    }
+    return typeof styleValue === "object" ? styleValue : {};
+  };
+  const collectNodes = (node) => {
+    if (Array.isArray(node)) return node.flatMap(collectNodes);
+    if (!node || typeof node !== "object" || !node.props) return [];
+    return [node, ...collectNodes(node.props.children)];
+  };
+
+  const workspaceRef = { hostId: "h1", id: "ws1", key: "h1:ws1" };
+  const projectRef = { hostId: "h1", id: "p1", key: "h1:p1", displayName: "home-repo" };
+  let workspaceData = {
+    ...workspaceRef,
+    name: "home-repo",
+    title: "工作总台",
+    branch: "main",
+    directory: "/repo/home-repo",
+    createdAt: "2026-12-31T00:00:00.000Z",
+    lastPromptAt: "2026-12-31T03:00:00.000Z",
+    pinnedAt: null,
+    background: false,
+    labels: [],
+    project: projectRef,
+    projectName: "home-repo",
+    diffStat: null,
+  };
+  let settingsValues = {
+    branch: false,
+    project: false,
+    host: true,
+    pr: false,
+    service: false,
+    labels: false,
+    waiting: false,
+    heartbeat: false,
+    checks: false,
+    companionStatus: false,
+    diffStat: false,
+    lastActivity: true,
+    titleMode: "title",
+  };
+
+  const { createStatusFlowSidebarView } = compileStatusModule("sidebar-view")(undefined, {
+    react: {
+      memo: (component) => component,
+      useMemo: (factory) => factory(),
+      useEffect: () => {},
+      useRef: (initial) => ({ current: initial }),
+      useState: (initial) => [typeof initial === "function" ? initial() : initial, () => {}],
+      useReducer: (_reducer, initial) => [initial, () => {}],
+    },
+    "react/jsx-runtime": {
+      jsx: (type, props) => ({ type, props }),
+      jsxs: (type, props) => ({ type, props }),
+      Fragment: "Fragment",
+    },
+    "react-native": {
+      Platform: { OS: "android", select: (options) => options.android ?? options.default },
+      StyleSheet: { create: (sheet) => sheet, hairlineWidth: 1 },
+      Pressable: "Pressable",
+      Text: "Text",
+      View: "View",
+    },
+    "@getpaseo/plugin/client": {
+      useSettings: () => ({
+        status: "ready",
+        values: migrateSidebarDisplayPrefs(settingsValues),
+        revision: "r1",
+        save: async () => true,
+      }),
+      useHosts: () => [{ serverId: "h1", label: "佟领" }],
+      usePaseo: () => ({}),
+      useTranslation: () => ({ t: (key) => key }),
+      useAgents: () => [],
+      useWorkspace: (_ref, select) => select(workspaceData),
+      useProject: () => projectRef,
+      useProjects: () => [projectRef],
+      useWorkspaces: (query) => (query.groupBy ? [{ ...query.groupBy(workspaceData), items: [workspaceRef] }] : []),
+      openExternalUrl: async () => {},
+    },
+    "@getpaseo/plugin/client/ui": {
+      Icon: "Icon",
+      Modal: "Modal",
+      ProjectIcon: "ProjectIcon",
+      ScrollView: "ScrollView",
+      TextInput: "TextInput",
+      copyText: async () => {},
+      useToast: () => ({ error: () => {}, success: () => {} }),
+    },
+    "../icons": { companionIcons: { more: "more", host: "host", branch: "branch", folder: "folder" } },
+    "../ui-kit": {
+      CompactButton: "CompactButton",
+      headingStyle: () => ({ fontSize: 14 }),
+      captionStyle: () => ({ fontSize: 12, color: "#666666" }),
+    },
+    "../matter/board-store": {
+      getCachedWorkspaceBoardSnapshot: () => null,
+      useCachedWorkspaceBoardSnapshot: () => null,
+    },
+    "../matter/global-inbox-store": {
+      GlobalInboxDriver: "GlobalInboxDriver",
+      getGlobalWorkspaceSignal: () => null,
+      summarizeGlobalWorkspaceSignal: () => null,
+      useGlobalWorkspaceSignal: () => null,
+      useKnownSurfaceHostId: () => "h1",
+      useMultiHostGlobalInbox: () => ({ items: [] }),
+    },
+    "../matter/model": matterModel,
+    "../settings": { useCompanionPreferences: () => ({ enableCompanion: false }) },
+    "./comet-border": loadComet(undefined),
+    "./workspace-runtime": { useWorkspaceRuntimeMap: () => ({}) },
+    "./unread-tracker": {
+      explorerAgentId: () => null,
+      isSideChatUnread: () => false,
+      markSideChatViewed: () => {},
+      useSideChatObservations: () => {},
+      useSideChatUnreadVersion: () => 0,
+    },
+  });
+
+  const Sidebar = createStatusFlowSidebarView(async () => {});
+  const theme = {
+    colors: {
+      surface0: "#ffffff",
+      surface1: "#f5f5f5",
+      surface2: "#e8e8e8",
+      border: "#dddddd",
+      foreground: "#111111",
+      foregroundMuted: "#666666",
+      accent: "#16a34a",
+      accentForeground: "#ffffff",
+      statusSuccess: "#16a34a",
+      statusWarning: "#d97706",
+      statusDanger: "#dc2626",
+    },
+  };
+  const renderCardNodes = (compactMode) => {
+    const sidebarNodes = collectNodes(
+      Sidebar({
+        active: { workspace: workspaceRef },
+        layout: { platform: compactMode ? "android" : "web", compact: compactMode },
+        theme,
+        onOpenWorkspace: () => {},
+        onOpenProject: () => {},
+      }),
+    );
+    const cardElement = sidebarNodes.find((item) => item.props?.reference === workspaceRef);
+    assert.ok(cardElement, "应渲染 WorkspaceCard");
+    return collectNodes(cardElement.type(cardElement.props));
+  };
+
+  const compactNodes = renderCardNodes(true);
+  const compactCardPressable = compactNodes.find((item) => item.props?.testID === "status-sidebar-ws-ws1");
+  const compactInnerStyle = flattenStyle(compactCardPressable.props.style);
+  assert.equal(compactInnerStyle.paddingVertical, 5.5);
+  assert.equal(compactInnerStyle.gap, 2);
+  assert.equal(compactInnerStyle.position, "relative");
+
+  const compactTitleNode = compactNodes.find((item) => item.type === "Text" && item.props.children === "工作总台");
+  const compactTitleStyle = flattenStyle(compactTitleNode.props.style);
+  assert.equal(compactTitleStyle.fontSize, 12.5);
+  assert.equal(compactTitleStyle.lineHeight, 17);
+  assert.equal(compactTitleStyle.includeFontPadding, false);
+  assert.equal(compactTitleStyle.textAlignVertical, "center");
+
+  const compactCardDirectChildren = (Array.isArray(compactCardPressable.props.children)
+    ? compactCardPressable.props.children
+    : [compactCardPressable.props.children]
+  ).filter(Boolean);
+  const compactMoreBtn = compactCardDirectChildren.find((item) => item.props?.accessibilityLabel === "sidebar.moreActions");
+  assert.ok(compactMoreBtn, "移动端 More 按钮应直挂 wsCardInner，避免被 18dp 顶行父容器在 iOS 截断");
+  const compactMoreStyle = flattenStyle(compactMoreBtn.props.style({ pressed: false }));
+  assert.equal(compactMoreStyle.position, "absolute");
+  assert.equal(compactMoreStyle.top, 0);
+  assert.equal(compactMoreStyle.right, 0);
+  assert.equal(compactMoreStyle.width, 38);
+  assert.equal(compactMoreStyle.height, 36);
+  assert.deepEqual({ ...compactMoreBtn.props.hitSlop }, { top: 0, bottom: 4, left: 4, right: 0 });
+  assert.ok(
+    compactMoreStyle.width + compactMoreBtn.props.hitSlop.left + compactMoreBtn.props.hitSlop.right >= 40,
+    "移动端 More 水平触控热区需 >= 40dp",
+  );
+  assert.ok(
+    compactMoreStyle.height + compactMoreBtn.props.hitSlop.top + compactMoreBtn.props.hitSlop.bottom >= 40,
+    "移动端双行卡 More 垂直触控热区需 >= 40dp 且完全落于 46dp 卡片内",
+  );
+  assert.ok(
+    compactMoreStyle.height + compactMoreBtn.props.hitSlop.bottom <= 46,
+    "双行卡 More 热区底边不超出卡片高度，零邻卡串扰",
+  );
+
+  const compactRightSlot = compactNodes.find(
+    (item) => item.type === "View" && flattenStyle(item.props.style).position === "relative" && flattenStyle(item.props.style).minWidth === 24,
+  );
+  assert.equal(flattenStyle(compactRightSlot.props.style).height, 18);
+
+  const compactAgeComponent = compactNodes.find((item) => item.props?.iso === workspaceData.lastPromptAt);
+  const compactAgeElement = compactAgeComponent.type(compactAgeComponent.props);
+  const compactAgeStyle = flattenStyle(compactAgeElement.props.style);
+  assert.equal(compactAgeStyle.lineHeight, 15);
+  assert.equal(compactAgeStyle.includeFontPadding, false);
+  assert.equal(compactAgeStyle.opacity, 0.82);
+
+  const compactMetaNode = compactNodes.find((item) => item.type === "Text" && item.props.children === "佟领");
+  const compactMetaStyle = flattenStyle(compactMetaNode.props.style);
+  assert.equal(compactMetaStyle.fontSize, 11);
+  assert.equal(compactMetaStyle.lineHeight, 15);
+  assert.equal(compactMetaStyle.includeFontPadding, false);
+  const compactMetaRow = compactCardDirectChildren.find((item) => flattenStyle(item.props?.style).flexWrap === "wrap");
+  assert.ok(compactMetaRow, "双行卡应渲染 metaRow");
+  const compactMetaRowStyle = flattenStyle(compactMetaRow.props.style);
+  assert.equal(compactMetaRowStyle.paddingRight, 34, "移动端 metaRow 右侧需预留 34dp 防 More 热区遮挡 PR 等交互芯片");
+  assert.ok(
+    compactInnerStyle.paddingRight + compactMetaRowStyle.paddingRight >
+      compactMoreStyle.width + compactMoreBtn.props.hitSlop.left,
+    "metaRow 右侧留白总宽（43dp）必须严格大于 More 有效左探宽（42dp）",
+  );
+  let moreStoppedPropagation = false;
+  compactMoreBtn.props.onPress({
+    stopPropagation() {
+      moreStoppedPropagation = true;
+    },
+  });
+  assert.equal(moreStoppedPropagation, true, "点击移动端 More 按钮应阻止事件冒泡至外层卡片");
+
+  const desktopNodes = renderCardNodes(false);
+  const desktopCardPressable = desktopNodes.find((item) => item.props?.testID === "status-sidebar-ws-ws1");
+  assert.equal(flattenStyle(desktopCardPressable.props.style).paddingVertical, 6);
+  const desktopCardDirectChildren = (Array.isArray(desktopCardPressable.props.children)
+    ? desktopCardPressable.props.children
+    : [desktopCardPressable.props.children]
+  ).filter(Boolean);
+  const desktopMetaRow = desktopCardDirectChildren.find((item) => flattenStyle(item.props?.style).flexWrap === "wrap");
+  assert.equal(flattenStyle(desktopMetaRow.props.style).paddingRight, undefined, "桌面端 metaRow 不额外追加右侧留白");
+  const desktopMoreBtn = desktopNodes.find((item) => item.props?.accessibilityLabel === "sidebar.moreActions");
+  const desktopMoreStyle = flattenStyle(desktopMoreBtn.props.style({ pressed: false }));
+  assert.equal(desktopMoreStyle.width, 24);
+  assert.equal(desktopMoreStyle.height, 24);
+  assert.deepEqual({ ...desktopMoreBtn.props.hitSlop }, { top: 6, bottom: 6, left: 6, right: 6 });
+  const desktopRightSlot = desktopNodes.find(
+    (item) => item.type === "View" && flattenStyle(item.props.style).position === "relative" && flattenStyle(item.props.style).minWidth === 24,
+  );
+  assert.equal(flattenStyle(desktopRightSlot.props.style).height, 24);
+  const desktopAgeComponent = desktopNodes.find((item) => item.props?.iso === workspaceData.lastPromptAt);
+  const desktopAgeStyle = flattenStyle(desktopAgeComponent.type(desktopAgeComponent.props).props.style);
+  assert.equal(desktopAgeStyle.opacity, undefined, "桌面端时间不降不透明度");
+  const desktopMetaNode = desktopNodes.find((item) => item.type === "Text" && item.props.children === "佟领");
+  assert.equal(flattenStyle(desktopMetaNode.props.style).lineHeight, undefined, "桌面端 caption 元数据保持默认行高");
+
+  settingsValues = { ...settingsValues, host: false };
+  const noMetaNodes = renderCardNodes(true);
+  const noMetaPressable = noMetaNodes.find((item) => item.props?.testID === "status-sidebar-ws-ws1");
+  const noMetaDirectChildren = (Array.isArray(noMetaPressable.props.children)
+    ? noMetaPressable.props.children
+    : [noMetaPressable.props.children]
+  ).filter(Boolean);
+  const renderedCardRows = noMetaDirectChildren.filter((item) => item.props?.accessibilityLabel !== "sidebar.moreActions");
+  assert.equal(renderedCardRows.length, 1, "无任何元数据字段时不应渲染空 metaRow");
+  const singleLineMoreBtn = noMetaDirectChildren.find((item) => item.props?.accessibilityLabel === "sidebar.moreActions");
+  const singleLineMoreStyle = flattenStyle(singleLineMoreBtn.props.style({ pressed: false }));
+  assert.equal(singleLineMoreStyle.height, 29, "单行卡 More 布局高度收拢至卡片内 29dp");
+  assert.deepEqual({ ...singleLineMoreBtn.props.hitSlop }, { top: 2, bottom: 2, left: 4, right: 0 });
+});

@@ -710,6 +710,7 @@ test("Scenario 2: 右侧任务看板支持当前工作区/全局待处理 2 档�
     return map[id] ?? {};
   });
 
+  let mockBoardMatters = [];
   const boardCode = transpileClientModule("matter/board-panel.tsx");
   const boardExports = {};
   new Function("exports", "require", boardCode)(boardExports, (id) => {
@@ -732,7 +733,11 @@ test("Scenario 2: 右侧任务看板支持当前工作区/全局待处理 2 档�
       "../../shared/matter-timing": matterTiming,
       "../icons": { companionIcons: { kanban: "kanban", search: "search", close: "close", alert: "alert" } },
       "../settings": { useCompanionPreferences: () => ({ enableMatterBoard: true }) },
-      "../status/comet-border": { CometCardFrame: "CometCardFrame", isDarkTheme: () => false, statusSurfaceColors: () => ({}) },
+      "../status/comet-border": {
+        CometCardFrame: "CometCardFrame",
+        isDarkTheme: (themeInput) => themeInput?.colors?.surface0 === darkTheme.colors.surface0,
+        statusSurfaceColors: () => ({}),
+      },
       "../status/display-prefs": { useSidebarDisplayPrefs: () => ({ titleMode: "title", runningEffect: "comet" }) },
       "../ui-kit": { captionStyle: () => ({}), headingStyle: () => ({}) },
       "./board-store": {
@@ -745,8 +750,8 @@ test("Scenario 2: 右侧任务看板支持当前工作区/全局待处理 2 档�
             manualOrder: [],
             hideDone: false,
             rootCandidates: [],
-            summary: { visibleCount: 0, workingCount: 0 },
-            matters: [],
+            summary: { visibleCount: mockBoardMatters.length, workingCount: 0 },
+            matters: mockBoardMatters,
           },
           connectionStatus: "live",
           status: "ready",
@@ -764,7 +769,15 @@ test("Scenario 2: 右侧任务看板支持当前工作区/全局待处理 2 档�
         TaskList: "TaskList",
         Timer: "Timer",
         agentRowHeight: 30,
-        panelColors: () => ({}),
+        panelColors: () => ({
+          marks: {
+            running: "#4338ca",
+            done: "#08785b",
+            permission: "#a54a08",
+            error: "#bd2525",
+            stopped: "#666e7d",
+          },
+        }),
       },
       "./execution-panel-model": executionModel,
       "./execution-timeline": { observeSubtasks: () => ({}) },
@@ -813,16 +826,89 @@ test("Scenario 2: 右侧任务看板支持当前工作区/全局待处理 2 档�
     assert.equal(inboxSubscribers.length, 1);
 
     // Default workspace scope renders scope bar + workspace filter chips, no count badge at 0
-    assert.ok(nodes.find((n) => n.props?.testID === "matter-board-scope-bar"));
+    const scopeBarIdx = nodes.findIndex((n) => n.props?.testID === "matter-board-scope-bar");
+    const workspaceHeaderIdx = nodes.findIndex((n) => n.props?.testID === "matter-board-workspace-header");
+    assert.ok(scopeBarIdx >= 0, "顶部应渲染 scope 切换条");
+    assert.ok(workspaceHeaderIdx > scopeBarIdx, "当前工作区工具栏应位于顶部 scope 切换条下方");
     assert.ok(nodes.find((n) => n.props?.testID === "matter-filter-chip-root"));
     assert.ok(nodes.find((n) => n.props?.testID === "matter-filter-chip-sort"));
     assert.ok(nodes.find((n) => n.props?.testID === "matter-filter-chip-time"));
     assert.equal(nodes.find((n) => n.props?.testID === "matter-board-scope-inbox-count"), undefined);
 
-    // Switch to global inbox -> hides workspace filter chips and shows empty state
+    // Selected scope tab follows neutral elevated surface rather than hardcoded blue
+    const wsTabStyles = [nodes.find((n) => n.props?.testID === "matter-board-scope-workspace").props.style({ pressed: false })]
+      .flat(Infinity)
+      .filter(Boolean);
+    const resolvedWsTabBg = wsTabStyles.reduce((acc, s) => (s.backgroundColor ? s.backgroundColor : acc), null);
+    assert.equal(resolvedWsTabBg, lightTheme.colors.surface0, "激活的分段 tab 应使用中性抬升 surface0 避免与绿色等宿主主题冲突");
+
+    // Dark mode elevated active scope tab uses surface2 (brighter than surface1 track) instead of sunken surface0
+    mockBoardMatters = [
+      {
+        matterId: "m-count-check",
+        agentId: "a-count-check",
+        workspaceId: "ws-current",
+        title: "计数对比度校验",
+        status: "working",
+        agentStatus: "running",
+        archived: false,
+        needsUser: false,
+        attentions: [],
+        subagents: [],
+        batchMembers: [],
+        executors: [],
+        pendingPermissions: [],
+        results: [],
+        updatedAt: "2026-12-31T00:00:00.000Z",
+        createdAt: "2026-12-31T00:00:00.000Z",
+      },
+    ];
+    const darkTree = renderer.render(renderer.jsx(BoardPanel, { ...props, theme: darkTheme }));
+    const darkNodes = collectNodes(darkTree);
+    const darkWsTabStyles = [
+      darkNodes.find((n) => n.props?.testID === "matter-board-scope-workspace").props.style({ pressed: false }),
+    ]
+      .flat(Infinity)
+      .filter(Boolean);
+    const resolvedDarkWsTabBg = darkWsTabStyles.reduce((acc, s) => (s.backgroundColor ? s.backgroundColor : acc), null);
+    assert.equal(
+      resolvedDarkWsTabBg,
+      darkTheme.colors.surface2,
+      "深色模式下激活的分段 tab 应使用抬升 surface2 而非比轨道更暗的 surface0",
+    );
+    const activeCountBadge = darkNodes.find((n) => n.props?.testID === "matter-board-scope-workspace-count");
+    const activeCountText = collectNodes(activeCountBadge).find((n) => n.type === "Text");
+    const activeCountStyles = [activeCountText.props.style].flat(Infinity).filter(Boolean);
+    assert.equal(
+      activeCountStyles.reduce((acc, s) => (s.color ? s.color : acc), null),
+      darkTheme.colors.foreground,
+      "深色模式下当前工作区 tab 激活时计数徽标应使用 foreground 保证 >= 4.5:1 对比度",
+    );
+    darkNodes.find((n) => n.props?.testID === "matter-board-scope-inbox").props.onPress();
+    const darkInboxNodes = collectNodes(renderer.render(renderer.jsx(BoardPanel, { ...props, theme: darkTheme })));
+    const inactiveCountBadge = darkInboxNodes.find((n) => n.props?.testID === "matter-board-scope-workspace-count");
+    const inactiveCountText = collectNodes(inactiveCountBadge).find((n) => n.type === "Text");
+    const inactiveCountStyles = [inactiveCountText.props.style].flat(Infinity).filter(Boolean);
+    assert.equal(
+      inactiveCountStyles.reduce((acc, s) => (s.color ? s.color : acc), null),
+      darkTheme.colors.foregroundMuted,
+      "深色模式下当前工作区 tab 未激活时计数徽标回落为 foregroundMuted",
+    );
+    darkInboxNodes.find((n) => n.props?.testID === "matter-board-scope-workspace").props.onPress();
+    mockBoardMatters = [];
+    // Restore light theme before continuing scenario
+    tree = renderer.render(renderer.jsx(BoardPanel, props));
+    nodes = collectNodes(tree);
+
+    // Switch to global inbox -> hides redundant workspace header & filter chips and shows empty state
     nodes.find((n) => n.props?.testID === "matter-board-scope-inbox").props.onPress();
     tree = renderer.render(renderer.jsx(BoardPanel, props));
     nodes = collectNodes(tree);
+    assert.equal(
+      nodes.find((n) => n.props?.testID === "matter-board-workspace-header"),
+      undefined,
+      "全局待处理视图下应隐藏当前工作区标题/筛选栏以消除计数冲突并节省顶部空间",
+    );
     assert.equal(nodes.find((n) => n.props?.testID === "matter-filter-chip-root"), undefined);
     assert.ok(nodes.find((n) => n.props?.testID === "matter-board-global-inbox-empty"));
     assert.match(extractText(nodes.find((n) => n.props?.testID === "matter-board-global-inbox-empty")), /暂无全局待处理事项/);
@@ -864,7 +950,14 @@ test("Scenario 2: 右侧任务看板支持当前工作区/全局待处理 2 档�
       itemRows.map((n) => n.props.testID),
       ["global-inbox-item-app-cross", "global-inbox-item-rev-cross"],
     );
-    assert.match(extractText(itemRows[0]), /Paseo Companion · 跨仓审批/);
+    assert.equal(
+      extractText(nodes.find((n) => n.props?.testID === "global-inbox-workspace-app-cross")),
+      "Paseo Companion",
+      "全局待处理卡片首行 eyebrow 展示工作区名",
+    );
+    const appCrossTitleNode = nodes.find((n) => n.props?.testID === "global-inbox-title-app-cross");
+    assert.match(extractText(appCrossTitleNode), /跨仓审批/);
+    assert.equal(appCrossTitleNode.props.numberOfLines, 2, "全局待处理标题支持 2 行完整展示");
 
     // Execute approval & acceptance via unified single-write-source RPCs
     const stopProp = { stopPropagation() {} };
@@ -917,6 +1010,7 @@ test("Scenario 2: 右侧任务看板支持当前工作区/全局待处理 2 档�
     nodes.find((n) => n.props?.testID === "matter-board-scope-workspace").props.onPress();
     tree = renderer.render(renderer.jsx(BoardPanel, props));
     nodes = collectNodes(tree);
+    assert.ok(nodes.find((n) => n.props?.testID === "matter-board-workspace-header"));
     assert.ok(nodes.find((n) => n.props?.testID === "matter-filter-chip-root"));
     assert.equal(nodes.find((n) => n.props?.testID === "matter-board-global-inbox"), undefined);
   } finally {
@@ -1272,17 +1366,30 @@ test("Scenario 3c: Bug 2 根治裸 wks_... ID 泄露（resolveGlobalInboxTitle +
     assert.doesNotMatch(fullText, /\bwks_[a-zA-Z0-9_-]+\b/, "渲染文本中绝不允许出现任何裸 wks_... ID");
 
     const nodes = collectNodes(tree);
-    assert.match(
-      extractText(nodes.find((n) => n.props?.testID === "global-inbox-item-from-collection")),
-      /Paseo Prism · 工作区查表命中 · L2-1/,
+    assert.equal(
+      extractText(nodes.find((n) => n.props?.testID === "global-inbox-workspace-from-collection")),
+      "Paseo Prism",
     );
-    assert.match(
-      extractText(nodes.find((n) => n.props?.testID === "global-inbox-item-from-hook-fallback")),
-      /Companion App · 回退 targetWorkspaceId 命中 · L2-2/,
+    assert.equal(
+      extractText(nodes.find((n) => n.props?.testID === "global-inbox-title-from-collection")),
+      "工作区查表命中 · L2-1",
+    );
+    assert.equal(
+      extractText(nodes.find((n) => n.props?.testID === "global-inbox-workspace-from-hook-fallback")),
+      "Companion App",
+    );
+    assert.equal(
+      extractText(nodes.find((n) => n.props?.testID === "global-inbox-title-from-hook-fallback")),
+      "回退 targetWorkspaceId 命中 · L2-2",
     );
     assert.match(
       extractText(nodes.find((n) => n.props?.testID === "global-inbox-item-archived-unresolvable")),
       /已归档仓错误 · L2-3/,
+    );
+    assert.equal(
+      nodes.find((n) => n.props?.testID === "global-inbox-workspace-archived-unresolvable"),
+      undefined,
+      "工作区名缺失时不渲染空 eyebrow 行",
     );
     assert.match(
       extractText(nodes.find((n) => n.props?.testID === "global-inbox-item-totally-empty")),
@@ -1730,6 +1837,37 @@ test("Scenario 5a: review 条目（含普通事项与 isPeerWorkerGroup）渲染
       undefined,
       "isPeerWorkerGroup 仍须严格保持无确认验收按钮",
     );
+    const peerInspectBtn = nodes.find((n) => n.props?.testID === "global-inbox-inspect-rev-peer");
+    const peerInspectStyles = [peerInspectBtn.props.style({ pressed: false })].flat(Infinity).filter(Boolean);
+    const peerArchiveStyles = [peerArchiveBtn.props.style({ pressed: false })].flat(Infinity).filter(Boolean);
+    assert.ok(
+      peerInspectStyles.some((s) => typeof s.backgroundColor === "string" && s.backgroundColor.startsWith("rgba(")),
+      "无确认验收按钮的 review 卡「前往查看」应使用宿主主色微底突出为主操作",
+    );
+    assert.ok(
+      peerArchiveStyles.some((s) => s.marginLeft === "auto") &&
+        peerArchiveStyles.some((s) => s.borderColor === "transparent"),
+      "归档按钮应作为右侧安静 ghost 按钮与主操作拉开层级",
+    );
+    const compactZhNodes = collectNodes(
+      renderer.render(
+        renderer.jsx(PanelZh, {
+          entries,
+          titleMode: "title",
+          theme: lightTheme,
+          compact: true,
+          onOpenAgent() {},
+        }),
+      ),
+    );
+    const compactPeerArchiveBtn = compactZhNodes.find((n) => n.props?.testID === "global-inbox-archive-rev-peer");
+    const compactPeerArchiveStyles = [compactPeerArchiveBtn.props.style({ pressed: false })].flat(Infinity).filter(Boolean);
+    assert.equal(
+      compactPeerArchiveStyles.some((s) => s.marginLeft === "auto"),
+      false,
+      "移动端 compact 模式下归档按钮不附加 marginLeft: auto，避免极窄屏换行时孤立右贴",
+    );
+    nodes = collectNodes(renderZh());
     assert.equal(
       nodes.find((n) => n.props?.testID === "global-inbox-archive-app-only"),
       undefined,
@@ -2451,10 +2589,15 @@ test("Scenario 6b: workspace.title 为 wks_123456 时自动回退到正常 name�
     assert.doesNotMatch(fullText, /\bwks_[a-zA-Z0-9_-]+\b/, "渲染标题中绝不可泄露 wks_...");
 
     const nodes = collectNodes(tree);
-    assert.match(
-      extractText(nodes.find((n) => n.props?.testID === "global-inbox-item-bad-title-collection")),
-      /paseo-prism · 修复回归/,
+    assert.equal(
+      extractText(nodes.find((n) => n.props?.testID === "global-inbox-workspace-bad-title-collection")),
+      "paseo-prism",
       "title 为 wks_123456 时应自动回退到正常 name 且过滤 matterTitle 中的 wks_123456",
+    );
+    assert.equal(
+      extractText(nodes.find((n) => n.props?.testID === "global-inbox-title-bad-title-collection")),
+      "修复回归",
+      "过滤 wks_123456 后标题独立展示真实任务名",
     );
     assert.match(
       extractText(nodes.find((n) => n.props?.testID === "global-inbox-item-bad-title-hook")),

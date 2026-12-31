@@ -290,6 +290,25 @@ function normalizeEvidenceFilePath(
   return mappedBase ? `${mappedBase}${suffixMatch[2]}` : filePath;
 }
 
+function withAlpha(color: string | undefined, alpha: number, fallback: string): string {
+  if (!color) return fallback;
+  const trimmed = color.trim();
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(trimmed);
+  if (hexMatch) {
+    const raw = hexMatch[1];
+    const full = raw.length === 3 ? raw.split("").map((char) => char + char).join("") : raw;
+    const red = Number.parseInt(full.slice(0, 2), 16);
+    const green = Number.parseInt(full.slice(2, 4), 16);
+    const blue = Number.parseInt(full.slice(4, 6), 16);
+    return `rgba(${red}, ${green}, ${blue}, ${alpha})`;
+  }
+  const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(trimmed);
+  if (rgbMatch) {
+    return `rgba(${rgbMatch[1]}, ${rgbMatch[2]}, ${rgbMatch[3]}, ${alpha})`;
+  }
+  return fallback;
+}
+
 export function collectExpectedTurns(card: MatterCard): Record<string, string> {
   const expectedTurns: Record<string, string> = {};
   if (running(card.agentStatus) && card.turnId?.trim()) {
@@ -2124,40 +2143,74 @@ export function createMatterBoardPanel(client: PluginClientContext) {
 
     const dark = isDarkTheme(theme);
     const desktopCompact = layout.platform === "web" && !layout.compact;
-    const activeChipBg = dark ? "rgba(59, 130, 246, 0.16)" : "rgba(37, 99, 235, 0.09)";
-    const activeChipBorder = dark ? "rgba(96, 165, 250, 0.36)" : "rgba(37, 99, 235, 0.28)";
-    const activeChipText = dark ? "#60a5fa" : "#2563eb";
+    const activeChipBg = withAlpha(
+      theme.colors.accent,
+      dark ? 0.16 : 0.09,
+      dark ? "rgba(59, 130, 246, 0.16)" : "rgba(37, 99, 235, 0.09)",
+    );
+    const activeChipBorder = withAlpha(
+      theme.colors.accent,
+      dark ? 0.36 : 0.28,
+      dark ? "rgba(96, 165, 250, 0.36)" : "rgba(37, 99, 235, 0.28)",
+    );
+    const activeChipText = theme.colors.accent || (dark ? "#60a5fa" : "#2563eb");
+    const activeScopeTabStyle = {
+      borderColor: theme.colors.border,
+      backgroundColor: dark ? theme.colors.surface2 : theme.colors.surface0,
+    };
+    const inactiveScopeTabStyle = {
+      borderColor: "transparent",
+      backgroundColor: "transparent",
+    };
+    const workspaceCountBg = withAlpha(
+      theme.colors.foreground,
+      dark ? 0.12 : 0.08,
+      dark ? theme.colors.surface1 : theme.colors.surface2,
+    );
     const inboxHasBlocking = globalInboxEntries.some(
       (entry) => entry.item.kind === "approval" || entry.item.kind === "decision",
     );
     const inboxHasError = globalInboxEntries.some((entry) => entry.item.kind === "error");
+    const inboxNeutralTone = theme.colors.accent || theme.colors.statusSuccess;
     const inboxBadgeBg = inboxHasBlocking
-      ? dark
-        ? "rgba(245, 158, 11, 0.20)"
-        : "rgba(217, 119, 6, 0.12)"
+      ? withAlpha(
+          theme.colors.statusWarning,
+          dark ? 0.2 : 0.12,
+          dark ? "rgba(245, 158, 11, 0.20)" : "rgba(217, 119, 6, 0.12)",
+        )
       : inboxHasError
-        ? dark
-          ? "rgba(239, 68, 68, 0.20)"
-          : "rgba(220, 38, 38, 0.12)"
-        : dark
-          ? "rgba(34, 197, 94, 0.18)"
-          : "rgba(22, 163, 74, 0.12)";
+        ? withAlpha(
+            theme.colors.statusDanger,
+            dark ? 0.2 : 0.12,
+            dark ? "rgba(239, 68, 68, 0.20)" : "rgba(220, 38, 38, 0.12)",
+          )
+        : withAlpha(
+            inboxNeutralTone,
+            dark ? 0.18 : 0.12,
+            dark ? "rgba(34, 197, 94, 0.18)" : "rgba(22, 163, 74, 0.12)",
+          );
     const inboxBadgeBorder = inboxHasBlocking
-      ? dark
-        ? "rgba(245, 158, 11, 0.42)"
-        : "rgba(217, 119, 6, 0.32)"
+      ? withAlpha(
+          theme.colors.statusWarning,
+          dark ? 0.42 : 0.32,
+          dark ? "rgba(245, 158, 11, 0.42)" : "rgba(217, 119, 6, 0.32)",
+        )
       : inboxHasError
-        ? dark
-          ? "rgba(239, 68, 68, 0.42)"
-          : "rgba(220, 38, 38, 0.32)"
-        : dark
-          ? "rgba(34, 197, 94, 0.40)"
-          : "rgba(22, 163, 74, 0.30)";
+        ? withAlpha(
+            theme.colors.statusDanger,
+            dark ? 0.42 : 0.32,
+            dark ? "rgba(239, 68, 68, 0.42)" : "rgba(220, 38, 38, 0.32)",
+          )
+        : withAlpha(
+            inboxNeutralTone,
+            dark ? 0.4 : 0.3,
+            dark ? "rgba(34, 197, 94, 0.40)" : "rgba(22, 163, 74, 0.30)",
+          );
     const inboxBadgeText = inboxHasBlocking
       ? theme.colors.statusWarning || (dark ? "#fbbf24" : "#b45309")
       : inboxHasError
         ? theme.colors.statusDanger || (dark ? "#f87171" : "#dc2626")
-        : theme.colors.statusSuccess || (dark ? "#4ade80" : "#15803d");
+        : inboxNeutralTone || (dark ? "#4ade80" : "#15803d");
 
     const rootCandidates = snapshot?.rootCandidates ?? [];
     const activeRoot = rootCandidates.find((candidate) => candidate.agentId === snapshot?.selectedRootAgentId);
@@ -2366,147 +2419,6 @@ export function createMatterBoardPanel(client: PluginClientContext) {
             <Action label={t("resync")} accessibilityLabel={t("resyncBoard")} color={theme.colors.accent} onPress={retryBoard} />
           </View>
         )}
-        <View style={[styles.header, { borderBottomColor: theme.colors.border }]}>
-          <View style={styles.headerLeft}>
-            <Icon icon={companionIcons.kanban} size={13} color={theme.colors.foregroundMuted} />
-            <Text numberOfLines={1} style={[headingStyle(theme), { flexShrink: 1 }]}>
-              {visibleCount > 0 ? t("counted", { label: t("tasks"), count: visibleCount }) : t("tasks")}
-            </Text>
-            {runningCount > 0 ? (
-              <View
-                style={[
-                  styles.runningBadge,
-                  {
-                    backgroundColor: activeChipBg,
-                    borderColor: activeChipBorder,
-                  },
-                ]}
-              >
-                <Text numberOfLines={1} style={[styles.runningBadgeText, { color: activeChipText }]}>
-                  {t("runningCount", { count: runningCount })}
-                </Text>
-              </View>
-            ) : null}
-          </View>
-          {boardScope === "workspace" ? (
-            <View style={styles.headerRight}>
-            {snapshot ? (
-              <Pressable
-                accessibilityRole="button"
-                hitSlop={5}
-                disabled={!connected}
-                accessibilityLabel={t("cycleRoot")}
-                accessibilityValue={{ text: activeRootLabel }}
-                accessibilityState={{ expanded: activeFilterMenu === "root", disabled: !connected }}
-                testID="matter-filter-chip-root"
-                onPress={() => toggleFilterMenu("root")}
-                style={({ pressed }) => [
-                  styles.chipBtn,
-                  desktopCompact && styles.chipBtnCompact,
-                  {
-                    borderColor: rootChipActive ? activeChipBorder : theme.colors.border,
-                    backgroundColor: rootChipActive ? activeChipBg : theme.colors.surface1,
-                    maxWidth: 100,
-                    opacity: pressed ? 0.72 : 1,
-                  },
-                ]}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    captionStyle(theme),
-                    styles.chipLabel,
-                    rootChipActive && { color: activeChipText, fontWeight: "600" },
-                  ]}
-                >
-                  {activeRootLabel}
-                </Text>
-                {(activeFilterMenu === "root" ? chipChevronUp : chipChevronDown) ? (
-                  <Icon
-                    icon={(activeFilterMenu === "root" ? chipChevronUp : chipChevronDown)!}
-                    size={10}
-                    color={rootChipActive ? activeChipText : theme.colors.foregroundMuted}
-                  />
-                ) : null}
-              </Pressable>
-            ) : null}
-            <Pressable
-              accessibilityRole="button"
-              hitSlop={5}
-              disabled={!connected}
-              accessibilityLabel={t("cycleSort")}
-              accessibilityValue={{ text: sortLabel }}
-              accessibilityState={{ expanded: activeFilterMenu === "sort", disabled: !connected }}
-              testID="matter-filter-chip-sort"
-              onPress={() => toggleFilterMenu("sort")}
-              style={({ pressed }) => [
-                styles.chipBtn,
-                desktopCompact && styles.chipBtnCompact,
-                {
-                  borderColor: sortChipActive ? activeChipBorder : theme.colors.border,
-                  backgroundColor: sortChipActive ? activeChipBg : theme.colors.surface1,
-                  opacity: pressed ? 0.72 : 1,
-                },
-              ]}
-            >
-              <Text
-                numberOfLines={1}
-                style={[
-                  captionStyle(theme),
-                  styles.chipLabel,
-                  sortChipActive && { color: activeChipText, fontWeight: "600" },
-                ]}
-              >
-                {sortLabel}
-              </Text>
-              {(activeFilterMenu === "sort" ? chipChevronUp : chipChevronDown) ? (
-                <Icon
-                  icon={(activeFilterMenu === "sort" ? chipChevronUp : chipChevronDown)!}
-                  size={10}
-                  color={sortChipActive ? activeChipText : theme.colors.foregroundMuted}
-                />
-              ) : null}
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              hitSlop={5}
-              accessibilityLabel={t("cycleTime")}
-              accessibilityValue={{ text: timeLabel }}
-              accessibilityState={{ expanded: activeFilterMenu === "time" }}
-              testID="matter-filter-chip-time"
-              onPress={() => toggleFilterMenu("time")}
-              style={({ pressed }) => [
-                styles.chipBtn,
-                desktopCompact && styles.chipBtnCompact,
-                {
-                  borderColor: timeChipActive ? activeChipBorder : theme.colors.border,
-                  backgroundColor: timeChipActive ? activeChipBg : theme.colors.surface1,
-                  opacity: pressed ? 0.72 : 1,
-                },
-              ]}
-            >
-              <Text
-                numberOfLines={1}
-                style={[
-                  captionStyle(theme),
-                  styles.chipLabel,
-                  timeChipActive && { color: activeChipText, fontWeight: "600" },
-                ]}
-              >
-                {timeLabel}
-              </Text>
-              {(activeFilterMenu === "time" ? chipChevronUp : chipChevronDown) ? (
-                <Icon
-                  icon={(activeFilterMenu === "time" ? chipChevronUp : chipChevronDown)!}
-                  size={10}
-                  color={timeChipActive ? activeChipText : theme.colors.foregroundMuted}
-                />
-              ) : null}
-            </Pressable>
-            </View>
-          ) : null}
-        </View>
-
         <View
           style={[
             styles.scopeBar,
@@ -2535,14 +2447,8 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                 styles.scopeTab,
                 desktopCompact && styles.scopeTabCompact,
                 boardScope === "workspace"
-                  ? {
-                      borderColor: activeChipBorder,
-                      backgroundColor: activeChipBg,
-                    }
-                  : {
-                      borderColor: "transparent",
-                      backgroundColor: "transparent",
-                    },
+                  ? activeScopeTabStyle
+                  : inactiveScopeTabStyle,
                 { opacity: pressed ? 0.78 : 1 },
               ]}
             >
@@ -2551,13 +2457,35 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                 style={[
                   styles.scopeTabText,
                   {
-                    color: boardScope === "workspace" ? activeChipText : theme.colors.foregroundMuted,
+                    color: boardScope === "workspace" ? theme.colors.foreground : theme.colors.foregroundMuted,
                     fontWeight: boardScope === "workspace" ? "600" : "500",
                   },
                 ]}
               >
                 {t("boardScopeCurrentWorkspace")}
               </Text>
+              {visibleCount > 0 ? (
+                <View
+                  style={[
+                    styles.scopeCountBadge,
+                    {
+                      borderColor: "transparent",
+                      backgroundColor: workspaceCountBg,
+                    },
+                  ]}
+                  testID="matter-board-scope-workspace-count"
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.scopeCountBadgeText,
+                      { color: boardScope === "workspace" ? theme.colors.foreground : theme.colors.foregroundMuted },
+                    ]}
+                  >
+                    {visibleCount}
+                  </Text>
+                </View>
+              ) : null}
             </Pressable>
             <Pressable
               accessibilityRole="tab"
@@ -2571,14 +2499,8 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                 styles.scopeTab,
                 desktopCompact && styles.scopeTabCompact,
                 boardScope === "inbox"
-                  ? {
-                      borderColor: activeChipBorder,
-                      backgroundColor: activeChipBg,
-                    }
-                  : {
-                      borderColor: "transparent",
-                      backgroundColor: "transparent",
-                    },
+                  ? activeScopeTabStyle
+                  : inactiveScopeTabStyle,
                 { opacity: pressed ? 0.78 : 1 },
               ]}
             >
@@ -2587,7 +2509,7 @@ export function createMatterBoardPanel(client: PluginClientContext) {
                 style={[
                   styles.scopeTabText,
                   {
-                    color: boardScope === "inbox" ? activeChipText : theme.colors.foregroundMuted,
+                    color: boardScope === "inbox" ? theme.colors.foreground : theme.colors.foregroundMuted,
                     fontWeight: boardScope === "inbox" ? "600" : "500",
                   },
                 ]}
@@ -2613,6 +2535,150 @@ export function createMatterBoardPanel(client: PluginClientContext) {
             </Pressable>
           </View>
         </View>
+
+        {boardScope === "workspace" ? (
+          <View
+            style={[styles.header, { borderBottomColor: theme.colors.border }]}
+            testID="matter-board-workspace-header"
+          >
+            <View style={styles.headerLeft}>
+              <Icon icon={companionIcons.kanban} size={13} color={theme.colors.foregroundMuted} />
+              <Text numberOfLines={1} style={[headingStyle(theme), { flexShrink: 1 }]}>
+                {t("tasks")}
+              </Text>
+              {runningCount > 0 ? (
+                <View
+                  style={[
+                    styles.runningBadge,
+                    {
+                      backgroundColor: activeChipBg,
+                      borderColor: activeChipBorder,
+                    },
+                  ]}
+                >
+                  <Text numberOfLines={1} style={[styles.runningBadgeText, { color: activeChipText }]}>
+                    {t("runningCount", { count: runningCount })}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+            <View style={styles.headerRight}>
+              {snapshot ? (
+                <Pressable
+                  accessibilityRole="button"
+                  hitSlop={5}
+                  disabled={!connected}
+                  accessibilityLabel={t("cycleRoot")}
+                  accessibilityValue={{ text: activeRootLabel }}
+                  accessibilityState={{ expanded: activeFilterMenu === "root", disabled: !connected }}
+                  testID="matter-filter-chip-root"
+                  onPress={() => toggleFilterMenu("root")}
+                  style={({ pressed }) => [
+                    styles.chipBtn,
+                    desktopCompact && styles.chipBtnCompact,
+                    {
+                      borderColor: rootChipActive ? activeChipBorder : theme.colors.border,
+                      backgroundColor: rootChipActive ? activeChipBg : theme.colors.surface1,
+                      maxWidth: 100,
+                      opacity: pressed ? 0.72 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      captionStyle(theme),
+                      styles.chipLabel,
+                      rootChipActive && { color: activeChipText, fontWeight: "600" },
+                    ]}
+                  >
+                    {activeRootLabel}
+                  </Text>
+                  {(activeFilterMenu === "root" ? chipChevronUp : chipChevronDown) ? (
+                    <Icon
+                      icon={(activeFilterMenu === "root" ? chipChevronUp : chipChevronDown)!}
+                      size={10}
+                      color={rootChipActive ? activeChipText : theme.colors.foregroundMuted}
+                    />
+                  ) : null}
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                hitSlop={5}
+                disabled={!connected}
+                accessibilityLabel={t("cycleSort")}
+                accessibilityValue={{ text: sortLabel }}
+                accessibilityState={{ expanded: activeFilterMenu === "sort", disabled: !connected }}
+                testID="matter-filter-chip-sort"
+                onPress={() => toggleFilterMenu("sort")}
+                style={({ pressed }) => [
+                  styles.chipBtn,
+                  desktopCompact && styles.chipBtnCompact,
+                  {
+                    borderColor: sortChipActive ? activeChipBorder : theme.colors.border,
+                    backgroundColor: sortChipActive ? activeChipBg : theme.colors.surface1,
+                    opacity: pressed ? 0.72 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    captionStyle(theme),
+                    styles.chipLabel,
+                    sortChipActive && { color: activeChipText, fontWeight: "600" },
+                  ]}
+                >
+                  {sortLabel}
+                </Text>
+                {(activeFilterMenu === "sort" ? chipChevronUp : chipChevronDown) ? (
+                  <Icon
+                    icon={(activeFilterMenu === "sort" ? chipChevronUp : chipChevronDown)!}
+                    size={10}
+                    color={sortChipActive ? activeChipText : theme.colors.foregroundMuted}
+                  />
+                ) : null}
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                hitSlop={5}
+                accessibilityLabel={t("cycleTime")}
+                accessibilityValue={{ text: timeLabel }}
+                accessibilityState={{ expanded: activeFilterMenu === "time" }}
+                testID="matter-filter-chip-time"
+                onPress={() => toggleFilterMenu("time")}
+                style={({ pressed }) => [
+                  styles.chipBtn,
+                  desktopCompact && styles.chipBtnCompact,
+                  {
+                    borderColor: timeChipActive ? activeChipBorder : theme.colors.border,
+                    backgroundColor: timeChipActive ? activeChipBg : theme.colors.surface1,
+                    opacity: pressed ? 0.72 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    captionStyle(theme),
+                    styles.chipLabel,
+                    timeChipActive && { color: activeChipText, fontWeight: "600" },
+                  ]}
+                >
+                  {timeLabel}
+                </Text>
+                {(activeFilterMenu === "time" ? chipChevronUp : chipChevronDown) ? (
+                  <Icon
+                    icon={(activeFilterMenu === "time" ? chipChevronUp : chipChevronDown)!}
+                    size={10}
+                    color={timeChipActive ? activeChipText : theme.colors.foregroundMuted}
+                  />
+                ) : null}
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
 
         {boardScope === "inbox" ? (
           GlobalInboxPanel ? (

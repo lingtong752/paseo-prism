@@ -62,7 +62,7 @@ const DENSITY_METRICS: Record<ChatDensityMode, DensityMetrics> = {
     codePadding: "6px 9px",
     bubblePadding: "6px 10px",
     bubbleFontSizePx: 13,
-    footerMarginTopPx: 5,
+    footerMarginTopPx: 8,
   },
   efficient: {
     bodySizePx: 13.5,
@@ -87,7 +87,7 @@ const DENSITY_METRICS: Record<ChatDensityMode, DensityMetrics> = {
     codePadding: "7px 10px",
     bubblePadding: "7px 11px",
     bubbleFontSizePx: 13.5,
-    footerMarginTopPx: 6,
+    footerMarginTopPx: 9,
   },
   balanced: {
     bodySizePx: 14,
@@ -112,7 +112,7 @@ const DENSITY_METRICS: Record<ChatDensityMode, DensityMetrics> = {
     codePadding: "8px 11px",
     bubblePadding: "8px 12px",
     bubbleFontSizePx: 14,
-    footerMarginTopPx: 8,
+    footerMarginTopPx: 11,
   },
 };
 
@@ -239,8 +239,19 @@ ${ASSISTANT_TEXT} ol:last-child {
 }
 ${ASSISTANT_TEXT} li > ul,
 ${ASSISTANT_TEXT} li > ol {
-  margin-top: 2px !important;
-  margin-bottom: 2px !important;
+  margin-top: 3px !important;
+  margin-bottom: 3px !important;
+  padding-left: 15px !important;
+}
+${ASSISTANT_TEXT} li > ul > li,
+${ASSISTANT_TEXT} li > ol > li,
+${ASSISTANT_TEXT} li > ul > li > p,
+${ASSISTANT_TEXT} li > ol > li > p {
+  color: color-mix(in srgb, var(--prism-fg) 70%, var(--prism-bg)) !important;
+}
+${ASSISTANT_TEXT} li > ul > li::marker,
+${ASSISTANT_TEXT} li > ol > li::marker {
+  color: var(--prism-extra-muted) !important;
 }
 ${ASSISTANT_TEXT} li {
   margin-bottom: ${m.listItemMarginBottomPx}px !important;
@@ -261,17 +272,18 @@ ${ASSISTANT_TEXT} hr {
   background: linear-gradient(90deg, transparent, var(--prism-border) 12%, var(--prism-border) 88%, transparent) !important;
 }
 ${ASSISTANT_TEXT} :not(a):not([data-paseo-markdown-tag="pre"]) > code {
-  font-size: 0.85em !important;
-  padding: 0.5px 4.5px !important;
+  font-size: 0.84em !important;
+  line-height: 1.25 !important;
+  padding: 0.5px 4px !important;
   border-radius: 4px !important;
-  background: var(--prism-control) !important;
-  border: 1px solid color-mix(in srgb, var(--prism-border) 85%, transparent) !important;
-  color: var(--prism-fg) !important;
+  background: color-mix(in srgb, var(--prism-control) 68%, transparent) !important;
+  border: 0 !important;
+  color: color-mix(in srgb, var(--prism-fg) 88%, var(--prism-bg)) !important;
 }
 `);
 
   sections.push(`
-/* 3-track link distinction: external (soft accent + arrow), local file (neutral mono chip), anchor (dashed) */
+/* 3-track link distinction: external (soft accent + arrow), local file (accent-tinted mono chip), anchor (dashed) */
 ${ASSISTANT_TEXT} a[href^="http://"],
 ${ASSISTANT_TEXT} a[href^="https://"],
 ${ASSISTANT_TEXT} a[href^="mailto:"] {
@@ -304,21 +316,22 @@ ${ASSISTANT_TEXT} a[href]:not([href^="http://"]):not([href^="https://"]):not([hr
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
-  font-size: 0.85em !important;
-  line-height: 1.38 !important;
-  color: var(--prism-fg) !important;
-  background: var(--prism-control) !important;
-  border: 1px solid color-mix(in srgb, var(--prism-border) 88%, transparent) !important;
+  font-size: 0.84em !important;
+  line-height: 1.28 !important;
+  color: color-mix(in srgb, var(--prism-accent) 78%, var(--prism-fg)) !important;
+  background: color-mix(in srgb, var(--prism-accent) 5.5%, var(--prism-raised)) !important;
+  border: 1px solid color-mix(in srgb, var(--prism-accent) 24%, var(--prism-border)) !important;
   border-radius: 4px !important;
   padding: 0 4px !important;
   text-decoration: none !important;
   overflow-wrap: anywhere;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 ${ASSISTANT_TEXT} a[data-paseo-markdown-recognized-link="true"]:hover,
 ${ASSISTANT_TEXT} a[href]:not([href^="http://"]):not([href^="https://"]):not([href^="mailto:"]):not([href^="#"]):hover {
   color: var(--prism-accent) !important;
-  background: color-mix(in srgb, var(--prism-accent) 9%, var(--prism-control)) !important;
-  border-color: color-mix(in srgb, var(--prism-accent) 48%, var(--prism-border)) !important;
+  background: color-mix(in srgb, var(--prism-accent) 12%, var(--prism-raised)) !important;
+  border-color: color-mix(in srgb, var(--prism-accent) 54%, var(--prism-border)) !important;
 }
 ${ASSISTANT_TEXT} a > code {
   background: transparent !important;
@@ -419,7 +432,7 @@ ${ASSISTANT_TEXT} tbody tr:hover td {
 }
 [data-testid="turn-footer"] {
   margin-top: ${m.footerMarginTopPx}px !important;
-  padding-top: 4px !important;
+  padding-top: 6px !important;
   border-top: 1px solid color-mix(in srgb, var(--colors-border, rgba(127, 127, 127, 0.22)) 55%, transparent);
   font-variant-numeric: tabular-nums;
 }

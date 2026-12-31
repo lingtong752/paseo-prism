@@ -107,23 +107,36 @@ export function sanitizeWorkspaceDisplayName(name: string | null | undefined): s
   return trimmed;
 }
 
-export function resolveGlobalInboxTitle(input: GlobalInboxTitleInput): string {
+export interface GlobalInboxTitleParts {
+  readonly workspaceLabel: string;
+  readonly subjectTitle: string;
+}
+
+export function resolveGlobalInboxTitleParts(input: GlobalInboxTitleInput): GlobalInboxTitleParts {
   const workspaceName = sanitizeWorkspaceDisplayName(input.workspaceName);
   const matterTitle = sanitizeWorkspaceDisplayName(input.matterTitle);
   const agentTitle = sanitizeWorkspaceDisplayName(input.agentTitle);
-  const subjectName =
+  const subjectTitle =
     matterTitle && agentTitle && matterTitle !== agentTitle
       ? `${matterTitle} · ${agentTitle}`
       : matterTitle || agentTitle;
+  return {
+    workspaceLabel: workspaceName,
+    subjectTitle,
+  };
+}
 
-  if (workspaceName && subjectName) {
-    return `${workspaceName} · ${subjectName}`;
+export function resolveGlobalInboxTitle(input: GlobalInboxTitleInput): string {
+  const { workspaceLabel: workspaceName, subjectTitle } = resolveGlobalInboxTitleParts(input);
+
+  if (workspaceName && subjectTitle) {
+    return `${workspaceName} · ${subjectTitle}`;
   }
   if (workspaceName) {
     return workspaceName;
   }
-  if (subjectName) {
-    return subjectName;
+  if (subjectTitle) {
+    return subjectTitle;
   }
   return input.untitledFallback?.trim() || "";
 }
@@ -465,12 +478,14 @@ const GlobalInboxRow = memo(function GlobalInboxRow({
     sanitizeWorkspaceDisplayName(fallbackTargetName) ||
     "";
 
-  const rowTitle = resolveGlobalInboxTitle({
+  const { workspaceLabel, subjectTitle } = resolveGlobalInboxTitleParts({
     workspaceName: resolvedWorkspaceName,
     matterTitle: item.matterTitle,
     agentTitle: item.agentTitle,
     untitledFallback: t("globalInboxUntitled"),
   });
+  const hasSeparateEyebrow = Boolean(workspaceLabel && subjectTitle);
+  const primaryHeadline = subjectTitle || workspaceLabel || t("globalInboxUntitled");
 
   const recommendation = item.recommendation?.trim() || "";
   const decisionTarget =
@@ -535,6 +550,16 @@ const GlobalInboxRow = memo(function GlobalInboxRow({
     dark ? 0.14 : 0.08,
     dark ? "rgba(56, 189, 248, 0.14)" : "rgba(37, 99, 235, 0.08)",
   );
+  const adoptBorder = withAlpha(
+    theme.colors.accent,
+    dark ? 0.44 : 0.32,
+    theme.colors.accent,
+  );
+  const actionsDividerColor = withAlpha(
+    theme.colors.border,
+    dark ? 0.72 : 0.65,
+    theme.colors.border,
+  );
 
   const evidenceParts: string[] = [];
   if (item.kind === "review") {
@@ -585,10 +610,26 @@ const GlobalInboxRow = memo(function GlobalInboxRow({
         testID={`global-inbox-item-${item.itemId}`}
       >
         <View style={styles.rowHeader}>
-          <Icon icon={kindIcon} size={11} color={kindColor} />
-          <Text numberOfLines={1} style={[styles.rowTitle, { color: theme.colors.foreground }]}>
-            {rowTitle}
-          </Text>
+          <View style={styles.rowHeaderLead}>
+            <Icon icon={kindIcon} size={11} color={kindColor} />
+            {hasSeparateEyebrow ? (
+              <Text
+                numberOfLines={1}
+                style={[styles.rowWorkspace, { color: theme.colors.foregroundMuted }]}
+                testID={`global-inbox-workspace-${item.itemId}`}
+              >
+                {workspaceLabel}
+              </Text>
+            ) : (
+              <Text
+                numberOfLines={2}
+                style={[styles.rowTitleInline, { color: theme.colors.foreground }]}
+                testID={`global-inbox-title-${item.itemId}`}
+              >
+                {primaryHeadline}
+              </Text>
+            )}
+          </View>
           <View
             style={[
               styles.kindBadge,
@@ -604,6 +645,16 @@ const GlobalInboxRow = memo(function GlobalInboxRow({
             </Text>
           </View>
         </View>
+
+        {hasSeparateEyebrow ? (
+          <Text
+            numberOfLines={2}
+            style={[styles.rowTitle, { color: theme.colors.foreground }]}
+            testID={`global-inbox-title-${item.itemId}`}
+          >
+            {subjectTitle}
+          </Text>
+        ) : null}
 
         {summaryText ? (
           <Text numberOfLines={2} style={[styles.rowSummary, { color: theme.colors.foregroundMuted }]}>
@@ -628,7 +679,7 @@ const GlobalInboxRow = memo(function GlobalInboxRow({
         ) : null}
       </Pressable>
 
-      <View style={styles.actionsRow}>
+      <View style={[styles.actionsRow, { borderTopColor: actionsDividerColor }]}>
         {item.kind === "approval" ? (
           item.permissionId ? (
             <>
@@ -688,14 +739,14 @@ const GlobalInboxRow = memo(function GlobalInboxRow({
               style={({ pressed }) => [
                 compact ? styles.btnCompact : styles.btn,
                 {
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface0,
+                  borderColor: adoptBorder,
+                  backgroundColor: adoptBg,
                   opacity: pressed ? 0.72 : 1,
                 },
               ]}
               testID={`global-inbox-open-${item.itemId}`}
             >
-              <Text numberOfLines={1} style={[styles.btnText, { color: theme.colors.foreground }]}>
+              <Text numberOfLines={1} style={[styles.btnText, { color: theme.colors.accent }]}>
                 {t("globalInboxOpen")}
               </Text>
             </Pressable>
@@ -714,7 +765,7 @@ const GlobalInboxRow = memo(function GlobalInboxRow({
                 style={({ pressed }) => [
                   compact ? styles.btnCompact : styles.btn,
                   {
-                    borderColor: theme.colors.accent,
+                    borderColor: adoptBorder,
                     backgroundColor: adoptBg,
                     opacity: pending || pressed ? 0.65 : 1,
                   },
@@ -736,14 +787,22 @@ const GlobalInboxRow = memo(function GlobalInboxRow({
               style={({ pressed }) => [
                 compact ? styles.btnCompact : styles.btn,
                 {
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface0,
+                  borderColor: canAdoptDecision ? "transparent" : adoptBorder,
+                  backgroundColor: canAdoptDecision ? "transparent" : adoptBg,
                   opacity: pressed ? 0.72 : 1,
                 },
               ]}
               testID={`global-inbox-open-${item.itemId}`}
             >
-              <Text numberOfLines={1} style={[styles.btnText, { color: theme.colors.foreground }]}>
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.btnText,
+                  canAdoptDecision
+                    ? { color: theme.colors.foregroundMuted, fontWeight: "500" }
+                    : { color: theme.colors.accent },
+                ]}
+              >
                 {t("globalInboxOpen")}
               </Text>
             </Pressable>
@@ -784,14 +843,20 @@ const GlobalInboxRow = memo(function GlobalInboxRow({
               style={({ pressed }) => [
                 compact ? styles.btnCompact : styles.btn,
                 {
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface0,
+                  borderColor: !item.isPeerWorkerGroup && canAccept ? theme.colors.border : adoptBorder,
+                  backgroundColor: !item.isPeerWorkerGroup && canAccept ? theme.colors.surface0 : adoptBg,
                   opacity: pressed ? 0.72 : 1,
                 },
               ]}
               testID={`global-inbox-inspect-${item.itemId}`}
             >
-              <Text numberOfLines={1} style={[styles.btnText, { color: theme.colors.foreground }]}>
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.btnText,
+                  { color: !item.isPeerWorkerGroup && canAccept ? theme.colors.foreground : theme.colors.accent },
+                ]}
+              >
                 {t("globalInboxInspect")}
               </Text>
             </Pressable>
@@ -806,8 +871,9 @@ const GlobalInboxRow = memo(function GlobalInboxRow({
                 }}
                 style={({ pressed }) => [
                   compact ? styles.btnCompact : styles.btn,
+                  !compact && styles.btnTrailingGhost,
                   {
-                    borderColor: theme.colors.border,
+                    borderColor: "transparent",
                     backgroundColor: "transparent",
                     opacity: pending || pressed ? 0.65 : 1,
                   },
@@ -834,14 +900,14 @@ const GlobalInboxRow = memo(function GlobalInboxRow({
             style={({ pressed }) => [
               compact ? styles.btnCompact : styles.btn,
               {
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface0,
+                borderColor: adoptBorder,
+                backgroundColor: adoptBg,
                 opacity: pressed ? 0.72 : 1,
               },
             ]}
             testID={`global-inbox-inspect-${item.itemId}`}
           >
-            <Text numberOfLines={1} style={[styles.btnText, { color: theme.colors.foreground }]}>
+            <Text numberOfLines={1} style={[styles.btnText, { color: theme.colors.accent }]}>
               {t("globalInboxInspect")}
             </Text>
           </Pressable>
@@ -1294,14 +1360,34 @@ const styles = StyleSheet.create({
   rowHeader: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
+    justifyContent: "space-between",
+    gap: 6,
   },
-  rowTitle: {
+  rowHeaderLead: {
     flex: 1,
     minWidth: 0,
-    fontSize: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  rowWorkspace: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 10.5,
+    fontWeight: "500",
+    lineHeight: 14,
+  },
+  rowTitle: {
+    fontSize: 12.5,
     fontWeight: "600",
-    lineHeight: 16,
+    lineHeight: 17,
+  },
+  rowTitleInline: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12.5,
+    fontWeight: "600",
+    lineHeight: 17,
   },
   kindBadge: {
     flexShrink: 0,
@@ -1334,7 +1420,9 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     gap: 8,
-    paddingTop: 2,
+    marginTop: 2,
+    paddingTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   btn: {
     minHeight: 24,
@@ -1353,6 +1441,9 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
+  },
+  btnTrailingGhost: {
+    marginLeft: "auto",
   },
   btnText: {
     fontSize: 11.5,

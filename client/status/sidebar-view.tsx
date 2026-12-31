@@ -73,6 +73,8 @@ import {
 export { sidebarDisplaySettings };
 
 const COMPACT_HIT_SLOP = { top: 6, bottom: 6, left: 6, right: 6 } as const;
+const COMPACT_MORE_TWO_LINE_HIT_SLOP = { top: 0, bottom: 4, left: 4, right: 0 } as const;
+const COMPACT_MORE_SINGLE_LINE_HIT_SLOP = { top: 2, bottom: 2, left: 4, right: 0 } as const;
 const MONO_FONT_FAMILY = Platform.select({ ios: "Menlo", default: "monospace" });
 const WORKSPACE_PIN_KEY = "pin:";
 const WORKSPACE_GROUP_PREFIX = "grp:";
@@ -154,11 +156,15 @@ function subscribeAge(refresh: () => void) {
   };
 }
 
-function ActivityAge({ iso, color }: { iso: string; color: string }) {
+function ActivityAge({ iso, color, muted = false }: { iso: string; color: string; muted?: boolean }) {
   const { t } = useTranslation(statusMessages);
   const [, refresh] = useReducer((n) => n + 1, 0);
   useEffect(() => subscribeAge(refresh), []);
-  return <Text numberOfLines={1} style={[styles.wsAge, { color }]}>{formatCompactAge(iso, t, Date.now())}</Text>;
+  return (
+    <Text numberOfLines={1} style={[styles.wsAge, muted && styles.wsAgeMuted, { color }]}>
+      {formatCompactAge(iso, t, Date.now())}
+    </Text>
+  );
 }
 
 function ActiveExplorerReadMarker({ workspace }: { workspace: WorkspaceRef }) {
@@ -381,6 +387,17 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
   const displayTitle = prefs.titleMode === "title" ? ws.title : ws.name;
   const activityAt = prefs.lastActivity ? ws.lastPromptAt ?? ws.createdAt : null;
   const prLabel = runtime?.pr ? formatWorkspacePr(runtime.pr, t) : "";
+  const hasMetaItems = Boolean(
+    (prefs.branch && ws.branch) ||
+      (prefs.project && ws.projectName) ||
+      (prefs.host && hostLabel) ||
+      (prefs.pr && runtime?.pr) ||
+      (prefs.service && runtime?.services) ||
+      (prefs.checks && runtime?.checks) ||
+      (prefs.labels && ws.labels.length > 0) ||
+      companionBadge ||
+      (prefs.diffStat && ws.diffStat && (ws.diffStat.additions > 0 || ws.diffStat.deletions > 0)),
+  );
 
   const dark = isDarkTheme(theme);
   const btnHoverBg = dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.055)";
@@ -425,7 +442,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
         <Pressable
           accessibilityRole="button"
           onPress={() => onOpenWorkspace(reference)}
-          style={styles.wsCardInner}
+          style={[styles.wsCardInner, compact && styles.wsCardInnerCompact]}
           testID={`status-sidebar-ws-${ws.id}`}
         >
 
@@ -458,10 +475,10 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
               </View>
             ) : null}
 
-            <View style={styles.wsRightSlot}>
+            <View style={[styles.wsRightSlot, compact && styles.wsRightSlotCompact]}>
               {activityAt ? (
                 <View pointerEvents="none" style={{ opacity: hovered && !compact ? 0 : 1 }}>
-                  <ActivityAge iso={activityAt} color={theme.colors.foregroundMuted} />
+                  <ActivityAge iso={activityAt} color={theme.colors.foregroundMuted} muted={compact} />
                 </View>
               ) : null}
               {hovered && !compact ? (
@@ -492,45 +509,56 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
                 </View>
               ) : null}
             </View>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("sidebar.moreActions", { title: displayTitle })}
-              hitSlop={COMPACT_HIT_SLOP}
-              onHoverIn={() => setHoveredAction("more")}
-              onHoverOut={() => setHoveredAction(null)}
-              onPress={(e) => {
-                e.stopPropagation();
-                onOpenMenu(actionTarget);
-              }}
-              style={({ pressed }) => [
-                compact ? styles.miniIconBtnCompact : styles.miniIconBtn,
-                hoveredAction === "more" && { backgroundColor: btnHoverBg },
-                pressed && { backgroundColor: btnPressBg },
-              ]}
-            >
-              <Icon icon={companionIcons.more} size={14} color={theme.colors.foregroundMuted} />
-            </Pressable>
+            {compact ? (
+              <View pointerEvents="none" style={styles.wsMoreSpacerCompact} />
+            ) : (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("sidebar.moreActions", { title: displayTitle })}
+                hitSlop={COMPACT_HIT_SLOP}
+                onHoverIn={() => setHoveredAction("more")}
+                onHoverOut={() => setHoveredAction(null)}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  onOpenMenu(actionTarget);
+                }}
+                style={({ pressed }) => [
+                  styles.miniIconBtn,
+                  hoveredAction === "more" && { backgroundColor: btnHoverBg },
+                  pressed && { backgroundColor: btnPressBg },
+                ]}
+              >
+                <Icon icon={companionIcons.more} size={14} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            )}
           </View>
         </View>
 
       {/* Flush-left metadata row with unified 1.35px linear SVG icons */}
-      <View style={styles.metaRow}>
+      {hasMetaItems ? (
+      <View style={[styles.metaRow, compact && styles.metaRowCompact]}>
         {prefs.branch && ws.branch ? (
           <View style={styles.metaChip}>
             <Icon icon={companionIcons.branch} size={11} color={theme.colors.foregroundMuted} />
-            <Text numberOfLines={1} style={[captionStyle(theme), styles.metaChipText]}>{ws.branch}</Text>
+            <Text numberOfLines={1} style={[captionStyle(theme), styles.metaChipText, compact && styles.metaChipTextCompact]}>
+              {ws.branch}
+            </Text>
           </View>
         ) : null}
         {prefs.project && ws.projectName ? (
           <View style={styles.metaChip}>
             <Icon icon={companionIcons.folder} size={11} color={theme.colors.foregroundMuted} />
-            <Text numberOfLines={1} style={[captionStyle(theme), styles.metaChipText]}>{ws.projectName}</Text>
+            <Text numberOfLines={1} style={[captionStyle(theme), styles.metaChipText, compact && styles.metaChipTextCompact]}>
+              {ws.projectName}
+            </Text>
           </View>
         ) : null}
         {prefs.host && hostLabel ? (
           <View style={styles.metaChip}>
             <Icon icon={companionIcons.host} size={11} color={theme.colors.foregroundMuted} />
-            <Text numberOfLines={1} style={[captionStyle(theme), styles.metaChipText]}>{hostLabel}</Text>
+            <Text numberOfLines={1} style={[captionStyle(theme), styles.metaChipText, compact && styles.metaChipTextCompact]}>
+              {hostLabel}
+            </Text>
           </View>
         ) : null}
         {prefs.pr && runtime?.pr ? (
@@ -552,8 +580,8 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
               numberOfLines={1}
               style={[
                 styles.metaChipText,
+                styles.metaChipTextSmall,
                 {
-                  fontSize: 11,
                   color: runtime.pr.isMerged ? theme.colors.accent : theme.colors.foregroundMuted,
                 },
               ]}
@@ -577,8 +605,8 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
               numberOfLines={1}
               style={[
                 styles.metaChipText,
+                styles.metaChipTextSmall,
                 {
-                  fontSize: 11,
                   color:
                     runtime.services.runningCount > 0
                       ? theme.colors.statusSuccess
@@ -613,8 +641,8 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
               numberOfLines={1}
               style={[
                 styles.metaChipText,
+                styles.metaChipTextSmall,
                 {
-                  fontSize: 11,
                   color:
                     runtime.checks.status === "failure"
                       ? theme.colors.statusDanger
@@ -631,7 +659,7 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
         {prefs.labels && ws.labels.length > 0
           ? ws.labels.slice(0, 3).map((lbl) => (
               <View key={lbl} style={[styles.labelPill, { backgroundColor: theme.colors.surface2 }]}>
-                <Text numberOfLines={1} style={[styles.metaChipText, { fontSize: 10.5, color: theme.colors.foreground }]}>
+                <Text numberOfLines={1} style={[styles.metaChipText, { fontSize: 10.5, lineHeight: 14, color: theme.colors.foreground }]}>
                   {lbl}
                 </Text>
               </View>
@@ -656,19 +684,40 @@ const SidebarWorkspaceCard = memo(function SidebarWorkspaceCard({
             />
             <Text
               numberOfLines={1}
-              style={[styles.metaChipText, { fontSize: 11, fontWeight: "600", color: badgeColor }]}
+              style={[styles.metaChipText, styles.metaChipTextSmall, { fontWeight: "600", color: badgeColor }]}
             >
               {companionBadge.label}
             </Text>
           </View>
         ) : null}
         {prefs.diffStat && ws.diffStat && (ws.diffStat.additions > 0 || ws.diffStat.deletions > 0) ? (
-          <Text style={{ fontSize: 11, fontFamily: MONO_FONT_FAMILY }}>
+          <Text style={styles.diffStatText}>
             <Text style={{ color: theme.colors.statusSuccess }}>{t("runtime.additions", { value: ws.diffStat.additions })} </Text>
             <Text style={{ color: theme.colors.statusDanger }}>{t("runtime.deletions", { value: ws.diffStat.deletions })}</Text>
           </Text>
         ) : null}
       </View>
+      ) : null}
+      {compact ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("sidebar.moreActions", { title: displayTitle })}
+          hitSlop={hasMetaItems ? COMPACT_MORE_TWO_LINE_HIT_SLOP : COMPACT_MORE_SINGLE_LINE_HIT_SLOP}
+          onPress={(e) => {
+            e.stopPropagation();
+            onOpenMenu(actionTarget);
+          }}
+          style={({ pressed }) => [
+            styles.wsMoreHitTargetCompact,
+            hasMetaItems ? styles.wsMoreHitTargetCompactTwoLine : styles.wsMoreHitTargetCompactSingleLine,
+            pressed && { opacity: 0.65 },
+          ]}
+        >
+          <View style={styles.miniIconBtnCompact}>
+            <Icon icon={companionIcons.more} size={14} color={theme.colors.foregroundMuted} />
+          </View>
+        </Pressable>
+      ) : null}
         </Pressable>
       </CometCardFrame>
     </View>
@@ -1924,10 +1973,15 @@ const styles = StyleSheet.create({
   projectAddSlot: { width: 24, height: 24, alignItems: "center", justifyContent: "center" },
   projectChevronSlot: { width: 18, height: 24, alignItems: "center", justifyContent: "center" },
   wsCardInner: {
+    position: "relative",
     width: "100%",
     paddingLeft: 10.5,
     paddingRight: 9,
     paddingVertical: 6,
+    gap: 2,
+  },
+  wsCardInnerCompact: {
+    paddingVertical: 5.5,
     gap: 2,
   },
   wsTopRow: {
@@ -1936,7 +1990,13 @@ const styles = StyleSheet.create({
     gap: 6,
     minHeight: 18,
   },
-  wsTitle: { flex: 1, fontSize: 12.5, lineHeight: 17 },
+  wsTitle: {
+    flex: 1,
+    fontSize: 12.5,
+    lineHeight: 17,
+    includeFontPadding: false,
+    textAlignVertical: "center",
+  },
   wsTrailingCluster: {
     flexDirection: "row",
     alignItems: "center",
@@ -1949,8 +2009,15 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   wsRightSlot: { position: "relative", minWidth: 24, height: 24, alignItems: "flex-end", justifyContent: "center" },
+  wsRightSlotCompact: { height: 18 },
   wsArchiveOverlay: { position: "absolute", right: 0, top: 0, bottom: 0, justifyContent: "center" },
-  wsAge: { fontSize: 11 },
+  wsAge: {
+    fontSize: 11,
+    lineHeight: 15,
+    includeFontPadding: false,
+    textAlignVertical: "center",
+  },
+  wsAgeMuted: { opacity: 0.82 },
   miniIconBtn: {
     width: 24,
     height: 24,
@@ -1958,10 +2025,30 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  wsMoreSpacerCompact: {
+    width: 24,
+    height: 18,
+  },
+  wsMoreHitTargetCompact: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    width: 38,
+    paddingTop: 5.5,
+    paddingRight: 9,
+    alignItems: "flex-end",
+    justifyContent: "flex-start",
+  },
+  wsMoreHitTargetCompactTwoLine: {
+    height: 36,
+  },
+  wsMoreHitTargetCompactSingleLine: {
+    height: 29,
+  },
   miniIconBtnCompact: {
-    width: 28,
-    height: 28,
-    borderRadius: 7,
+    width: 24,
+    height: 18,
+    borderRadius: 6,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -1971,6 +2058,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 6,
   },
+  metaRowCompact: {
+    paddingRight: 34,
+  },
   metaChip: {
     flexDirection: "row",
     alignItems: "center",
@@ -1978,7 +2068,26 @@ const styles = StyleSheet.create({
     maxWidth: "100%",
     minWidth: 0,
   },
-  metaChipText: { flexShrink: 1 },
+  metaChipText: {
+    flexShrink: 1,
+    includeFontPadding: false,
+    textAlignVertical: "center",
+  },
+  metaChipTextCompact: {
+    fontSize: 11,
+    lineHeight: 15,
+  },
+  metaChipTextSmall: {
+    fontSize: 11,
+    lineHeight: 15,
+  },
+  diffStatText: {
+    fontSize: 11,
+    lineHeight: 15,
+    includeFontPadding: false,
+    textAlignVertical: "center",
+    fontFamily: MONO_FONT_FAMILY,
+  },
   labelPill: { paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, maxWidth: "100%" },
   emptyState: {
     alignItems: "center",

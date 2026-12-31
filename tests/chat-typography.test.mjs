@@ -376,6 +376,49 @@ test("buildChatTypographyCss: 100% 跟随宿主主题变量、严守高密主次
   assert.ok(efficientCss.includes('a[data-paseo-markdown-recognized-link="true"]'));
   assert.ok(efficientCss.includes('a[href^="#"]'));
 
+  // 普通 inline code 去硬边降躁，本地文件链接静态带宿主主色微 tint 与细边以便未悬停即可区分
+  const inlineCodeBlock =
+    efficientCss.match(/:not\(a\):not\(\[data-paseo-markdown-tag="pre"\]\) > code \{[^}]*\}/)?.[0] ?? "";
+  assert.ok(inlineCodeBlock.includes("border: 0 !important;"), "普通 inline code 去除 1px 硬边框");
+  assert.ok(
+    inlineCodeBlock.includes("background: color-mix(in srgb, var(--prism-control) 68%, transparent) !important;"),
+    "普通 inline code 降为柔和轻底",
+  );
+  assert.ok(inlineCodeBlock.includes("line-height: 1.25 !important;"), "普通 inline code 收紧行盒释放垂直呼吸缝");
+  const fileLinkBlock =
+    efficientCss.match(/a\[data-paseo-markdown-recognized-link="true"\],\n[^\n]+\{[^}]*\}/)?.[0] ?? "";
+  assert.ok(
+    fileLinkBlock.includes("color: color-mix(in srgb, var(--prism-accent) 78%, var(--prism-fg)) !important;"),
+    "可点击本地文件链接静态态带主色微 tint",
+  );
+  assert.ok(
+    fileLinkBlock.includes("background: color-mix(in srgb, var(--prism-accent) 5.5%, var(--prism-raised)) !important;"),
+    "可点击本地文件链接静态态使用宿主主色派生底色",
+  );
+  assert.ok(
+    fileLinkBlock.includes("border: 1px solid color-mix(in srgb, var(--prism-accent) 24%, var(--prism-border)) !important;"),
+    "可点击本地文件链接保留柔和细边区分普通 code",
+  );
+
+  // 不使用脆弱的 p:has(> :is(strong, b):only-child) 避免误伤含单个加粗短语的普通段落；精确校验嵌套列表退层与底部 footer 呼吸缝
+  assert.ok(
+    !efficientCss.includes(":only-child"),
+    "不应通过 :only-child 误给普通正文段落强加分节顶线",
+  );
+  const nestedListBlock = efficientCss.match(/li > ul > li,\n[^\n]*li > ol > li,\n[^\n]*li > ul > li > p,\n[^\n]*li > ol > li > p \{[^}]*\}/)?.[0] ?? "";
+  assert.ok(
+    nestedListBlock.includes("color: color-mix(in srgb, var(--prism-fg) 70%, var(--prism-bg)) !important;"),
+    "嵌套列表（含宽松列表段落）正文轻度退层至 70%",
+  );
+  const nestedMarkerBlock = efficientCss.match(/li > ul > li::marker,\n[^\n]*li > ol > li::marker \{[^}]*\}/)?.[0] ?? "";
+  assert.ok(
+    nestedMarkerBlock.includes("color: var(--prism-extra-muted) !important;"),
+    "嵌套列表项目符号使用次级弱化色",
+  );
+  const footerBlock = efficientCss.match(/\[data-testid="turn-footer"\] \{[^}]*\}/)?.[0] ?? "";
+  assert.ok(footerBlock.includes("margin-top: 9px !important;"), "efficient 档 turn-footer 增加上方呼吸缝");
+  assert.ok(footerBlock.includes("padding-top: 6px !important;"), "turn-footer 顶部内边距略增防贴字");
+
   // 三档密度参数区分
   const tightCss = buildChatTypographyCss({ density: "tight" });
   const balancedCss = buildChatTypographyCss({ density: "balanced" });
