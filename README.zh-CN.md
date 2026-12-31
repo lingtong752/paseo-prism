@@ -15,7 +15,7 @@
 
 ![Paseo 中的棱镜工作台：左侧是状态流光侧栏，中间是交互图表和活跃子智能体树，右侧是任务看板。](assets/screenshot-zh-CN.png)
 
-> 下方命令安装当前已发布的 GitHub Release `v1.3.1`（[更新日志](CHANGELOG.md) · [宣传视频与素材下载](https://github.com/lingtong752/paseo-prism/releases/tag/v1.2.0)），与下文功能说明完全一致。截图（`assets/screenshot-en.png`、`assets/screenshot-zh-CN.png`）采自 Paseo Web `0.22.4` `1440×900`。已完成 Web 桌面与 `390×844` 窄屏验收；完整 iOS / Android 原生真机回归仍持续补充中。
+> 下方命令安装当前已发布的 GitHub Release `v1.3.2`（[更新日志](CHANGELOG.md) · [宣传视频与素材下载](https://github.com/lingtong752/paseo-prism/releases/tag/v1.2.0)），与下文功能说明完全一致。截图（`assets/screenshot-en.png`、`assets/screenshot-zh-CN.png`）采自 Paseo Web `0.22.4` `1440×900`。已完成 Web 桌面与 `390×844` 窄屏验收；完整 iOS / Android 原生真机回归仍持续补充中。
 
 ## 快速上手
 
@@ -24,7 +24,7 @@
 在运行 Paseo 守护进程的机器上执行以下命令。插件的服务端代码会在这台主机上运行，只安装你信任的来源。
 
 ```bash
-paseo plugin install git:lingtong752/paseo-prism --ref v1.3.1
+paseo plugin install git:lingtong752/paseo-prism --ref v1.3.2
 ```
 
 使用插件无需安装 npm 依赖。可用 `paseo plugin ls paseo-prism` 确认插件已运行。若拿到的是源码压缩包，先在主机上解压，再用 `paseo plugin install /path/to/paseo-prism` 指向解压后的目录。市场上架状态见 [Paseo 审核 PR](https://github.com/getpaseo/plugins/pull/7635)。
@@ -49,7 +49,7 @@ paseo plugin install git:lingtong752/paseo-prism --ref v1.3.1
 
 ## 功能一览
 
-> 当前 `v1.3.1` 源码已完成主会话高密精排（Web + 原生双端实现）、事项领域模型（Matter / Agent / Turn / Batch / Result）与统一状态计算、内置顶栏 **当前工作区 / 全局待处理** 切换视图（`approval > error > decision > review`）、待验收快捷归档与统一单写源审批的右侧任务看板 v2.1、按最新有效验证批次收敛状态并支持原生 `paseo/file` / `paseo/diff` 跳转与内联验收的有界多轮交付证据、按当前主机单订阅防重与 `itemId` 兜底去重及原生 `WorkspaceRef` 工作区名解析、4 类去重节流智能通知、投递队列原子持久化、服务端事件驱动增量缓存与 `client/host-compat/` 宿主兼容层集中治理，离线类型检查与覆盖核心状态机、排版边界、持久化及宿主门禁的自动化单测全部通过；桌面端与移动端的真机渲染与触控验收仍待完成。
+> 当前 `v1.3.2` 源码已完成主会话高密精排（Web + 原生双端实现）、事项领域模型（Matter / Agent / Turn / Batch / Result）与统一状态计算、内置顶栏 **当前工作区 / 全局待处理** 切换视图（`approval > error > decision > review`）、待验收快捷归档与统一单写源审批的右侧任务看板 v2.1、按最新有效验证批次收敛状态并支持原生 `paseo/file` / `paseo/diff` 跳转与内联验收的有界多轮交付证据、按当前主机单订阅防重与 `itemId` 兜底去重及原生 `WorkspaceRef` 工作区名解析、移动端紧致侧边栏工作区卡片、4 类去重节流智能通知、投递队列原子持久化、服务端事件驱动增量缓存与 `client/host-compat/` 宿主兼容层集中治理，离线类型检查与覆盖核心状态机、排版边界、持久化及宿主门禁的自动化单测全部通过；桌面端与移动端的真机渲染与触控验收仍待完成。
 
 ### 主会话高密精排
 

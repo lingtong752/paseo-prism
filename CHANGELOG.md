@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.3.2 (2026-12-31)
+
+### Highlights · 核心升级
+
+- **Dense Main-Chat Visual Polish · 主会话排版视觉精修**：
+  - Refined inline code pills (borderless subtle tint) vs. clickable local file links (host-accent tinted mono chip with hover emphasis), added gentle secondary tiering (`70%` foreground mix + extra-muted markers) for nested lists and direct child paragraphs (`li > ul > li > p` / `li > ol > li > p`) without affecting nested blockquotes, and added breathing space above `[data-testid="turn-footer"]`. · 区分普通行内代码（无边框轻底）与可点击本地文件链接（宿主主题色微底细边芯片），为嵌套列表及其直接子段落（`li > ul > li > p` / `li > ol > li > p`）增加轻度退层且不误伤嵌套引用块，并为底部 `turn-footer` 增加呼吸缝。
+- **Task Board & Global Inbox Contrast and Hierarchy · 任务看板与全局待处理层级与对比度优化**：
+  - Consolidated the Task Board top scope switcher above the workspace toolbar with theme-aware elevated active tabs (`surface0` in light mode, `surface2` in dark mode) and high-contrast workspace count badges (`foreground` when active), eliminating redundant headers when switching to **Global inbox**. · 将任务看板顶栏切换条收敛至最上方并按浅/深色自动抬升激活态（浅色 `surface0`、深色 `surface2`）与高对比度激活计数（`foreground`），切入**全局待处理**时隐藏冗余工作区标题栏。
+  - Split Global Inbox rows into a muted workspace eyebrow + 2-line primary subject headline, added a subtle action divider, differentiated primary vs. secondary/ghost buttons via host theme colors, and disabled trailing `marginLeft: "auto"` on compact mobile widths to prevent orphan wrapped archive buttons. · 将全局待处理条目拆分为弱化工作区眉标 + 双行主标题，增加操作区细分隔线并按宿主主题色拉开主/次操作层级，移动端窄屏取消归档按钮 `marginLeft: "auto"` 避免换行孤立右贴。
+- **Compact Mobile Sidebar Cards · 移动端侧边栏工作区卡片紧致化**：
+  - Tightened compact mobile workspace cards (`paddingVertical: 5.5`, `gap: 2`, `wsRightSlotCompact` `height: 18`, `wsTitle` `12.5px / 17`, `metaChipTextCompact` `11px / 15`) with Android `includeFontPadding: false` and `textAlignVertical: "center"` to eliminate top-heavy imbalance, gently muted mobile activity age (`opacity: 0.82`), and skipped empty `metaRow` containers when no metadata fields are visible. · 收紧移动端工作区卡片留白与行高（`paddingVertical: 5.5`、`gap: 2`、显式关闭 Android `includeFontPadding` 与垂直居中对齐）消除「上空下挤」，温和弱化移动端时间标签（`opacity: 0.82`），无可见元数据字段时跳过空 `metaRow` 占位。
+  - Mounted the mobile More (`···`) hit target directly under `wsCardInner` (`38×36` + in-bounds `bottom: 4` on two-line cards, `38×29` + `top/bottom: 2` on single-line cards) with `metaRowCompact` right padding (`34dp`, total `43dp > 42dp`) so touch targets remain unclipped on iOS, bleed-free across adjacent cards on Android, and never obscure right-aligned `PR` chips while leaving desktop (`!compact`) unchanged. · 将移动端 More（`···`）按钮直挂 `wsCardInner` 并为 `metaRowCompact` 预留 `34dp` 右侧安全留白（总留白 `43dp > 42dp`），在保持桌面端零改动的同时避免 iOS 顶行热区截断、Android 单行卡邻卡串扰及遮挡右侧 `PR` 交互芯片。
+
+### Install / Upgrade · 安装 / 升级
+
+```bash
+paseo plugin install git:lingtong752/paseo-prism --ref v1.3.2
+```
+
 ## v1.3.1 (2026-12-29)
 
 ### Highlights · 核心升级

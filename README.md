@@ -15,7 +15,7 @@
 
 ![Prism in Paseo: the status sidebar on the left, an interactive chart and live subagent tree in the main conversation, and the task board on the right.](assets/screenshot-en.png)
 
-> The command below installs the published `v1.3.1` GitHub Release ([Release Notes](CHANGELOG.md) · [Promo Videos & Assets](https://github.com/lingtong752/paseo-prism/releases/tag/v1.2.0)), matching the feature guide below. Screenshots (`assets/screenshot-en.png` and `assets/screenshot-zh-CN.png`) were captured on Paseo Web `0.22.4` at `1440×900`. Narrow-viewport Web (`390×844`) has been verified; full physical iOS/Android native QA coverage is ongoing.
+> The command below installs the published `v1.3.2` GitHub Release ([Release Notes](CHANGELOG.md) · [Promo Videos & Assets](https://github.com/lingtong752/paseo-prism/releases/tag/v1.2.0)), matching the feature guide below. Screenshots (`assets/screenshot-en.png` and `assets/screenshot-zh-CN.png`) were captured on Paseo Web `0.22.4` at `1440×900`. Narrow-viewport Web (`390×844`) has been verified; full physical iOS/Android native QA coverage is ongoing.
 
 ## Installation
 
@@ -24,7 +24,7 @@ Prism requires **Paseo 0.22.1 or later** and uses the agent providers already co
 Run this on the machine hosting your Paseo daemon. Install only sources you trust: the plugin's server code runs on that host.
 
 ```bash
-paseo plugin install git:lingtong752/paseo-prism --ref v1.3.1
+paseo plugin install git:lingtong752/paseo-prism --ref v1.3.2
 ```
 
 You don't need to install npm dependencies to use Prism. Run `paseo plugin ls paseo-prism` to check that it is running. For a source archive, extract it on the host and pass its directory to `paseo plugin install /path/to/paseo-prism`. See the [Paseo marketplace review](https://github.com/getpaseo/plugins/pull/7635) for listing status.
@@ -49,7 +49,7 @@ You don't need to install npm dependencies to use Prism. Run `paseo plugin ls pa
 
 ## Features
 
-> The `v1.3.1` source tree implements Dense Main-Chat Hierarchy (Web & Native), the Matter domain model (`Matter` / `Agent` / `Turn` / `Batch` / `Result`) and unified state calculation, Task Board v2.1 with its top **Current workspace / Global inbox** scope switcher (`approval > error > decision > review`), review-card quick archiving, and unified single-write-source approvals, bounded multi-round deliverable evidence with latest-valid-batch verification convergence and native `paseo/file` / `paseo/diff` jumps and inline acceptance, single-host inbox subscriptions with `itemId` deduplication and native `WorkspaceRef` name resolution, 4-category smart notifications, atomic delivery-queue persistence, an event-driven host directory cache, and centralized Web compatibility in `client/host-compat/`. Type checking and automated unit and integration tests covering the core state machine, typography gates, persistence, and host boundary gates pass; real desktop and mobile rendering and touch verification remain pending.
+> The `v1.3.2` source tree implements Dense Main-Chat Hierarchy (Web & Native), the Matter domain model (`Matter` / `Agent` / `Turn` / `Batch` / `Result`) and unified state calculation, Task Board v2.1 with its top **Current workspace / Global inbox** scope switcher (`approval > error > decision > review`), review-card quick archiving, and unified single-write-source approvals, bounded multi-round deliverable evidence with latest-valid-batch verification convergence and native `paseo/file` / `paseo/diff` jumps and inline acceptance, single-host inbox subscriptions with `itemId` deduplication and native `WorkspaceRef` name resolution, compact mobile workspace sidebar cards, 4-category smart notifications, atomic delivery-queue persistence, an event-driven host directory cache, and centralized Web compatibility in `client/host-compat/`. Type checking and automated unit and integration tests covering the core state machine, typography gates, persistence, and host boundary gates pass; real desktop and mobile rendering and touch verification remain pending.
 
 ### Dense Main-Chat Hierarchy
 
