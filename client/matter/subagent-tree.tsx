@@ -28,7 +28,7 @@ import {
   Action, AgentRow, ElapsedTotal, SectionHeader, Segments, TaskList, compactAgentRowHeight, panelColors, type Palette,
 } from "./execution-panel-elements";
 import {
-  agentClock, boundApproval, computeDefaultSubtasksExpanded, executionTotals, isLiveTone,
+  agentClock, backgroundOnlyRow, boundApproval, computeDefaultSubtasksExpanded, executionTotals, isLiveTone,
   rowElapsedMs, sessionBatch, type SessionBatch,
   confirmedStopped, createPanelLock, foregroundTurn, matchesApproval, sampleApproval, type ApprovalBinding,
   extractSubtaskTimelineState, formatCompactElapsed, summarizeSubagentBatchPurpose,
@@ -379,6 +379,7 @@ function useBatch(
             error?.summary || formatMatterActivitySummary(card?.summary, card?.summaryMessage, t),
         archived: archived.has(id) || (supersededHistoricalError && !batchMemberIds.has(id)),
         tone: effectiveTone,
+        backgroundOnly: backgroundOnlyRow(tone, active, effectiveTone),
         title: group.title || translateMatterGeneratedMessage(card?.titleMessage, t) || card?.title || t("subagent"),
         matterId,
         matterTitle: labelMatterTitle || fallbackMatterTitle,
@@ -737,7 +738,7 @@ function AgentLine({ row, readOnly, colors, now, approval, workspaceId, agentRef
   const paseo = usePaseo();
   const { id, tone, turnId, turnStartedAtMs } = row;
   const key = clockKey(row);
-  const running = tone === "running";
+  const running = tone === "running" && !row.backgroundOnly;
   const pending = tone === "permission";
   const [sample, setSample] = useState<ApprovalBinding | null>(null);
   const [progress, setProgress] = useState("");

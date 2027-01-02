@@ -276,7 +276,8 @@ export function AgentRow({ row, colors, compact, elapsed, progress, status, stri
   const small = compact || narrow;
   const { tone } = row;
   const muted = tone === "done" || tone === "stopped";
-  const label = t(tone === "permission" ? "awaitingApproval" : tone === "done" ? "completed" :
+  const backgroundOnly = tone === "running" && row.backgroundOnly;
+  const label = t(backgroundOnly ? "panelBackground" : tone === "permission" ? "awaitingApproval" : tone === "done" ? "completed" :
     tone === "stopped" ? "panelStopped" : tone);
   const indent = strip ? 23 : botLeft(row.depth) + 19;
   const model = shortenModelLabel(row.provider ?? "", row.model ?? null);
@@ -330,7 +331,7 @@ export function AgentRow({ row, colors, compact, elapsed, progress, status, stri
                   (tone === "running" || tone === "permission" || tone === "error") && styles.statusTextActive,
                   { color: colors[tone] },
                 ]}>{label}</Text>}
-                <Timer text={elapsed} color={tone === "running" || tone === "permission" ? colors[tone] : colors.muted} />
+                {!backgroundOnly && <Timer text={elapsed} color={tone === "running" || tone === "permission" ? colors[tone] : colors.muted} />}
               </View>
               {stacked && <View style={[styles.secondLine, { marginLeft: indent }]}>
                 {metadata}
@@ -370,7 +371,7 @@ export function AgentRow({ row, colors, compact, elapsed, progress, status, stri
           (tone === "running" || tone === "permission" || tone === "error") && styles.statusTextActive,
           { color: colors[tone] },
         ]}>{label}</Text>}
-        <Timer text={elapsed} color={tone === "running" || tone === "permission" ? colors[tone] : colors.muted} />
+        {!backgroundOnly && <Timer text={elapsed} color={tone === "running" || tone === "permission" ? colors[tone] : colors.muted} />}
         {(!small || strip) && action}
       </View>
       {stacked && <View style={[styles.secondLine, { marginLeft: indent }]}>

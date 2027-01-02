@@ -146,7 +146,14 @@ export function executionTotals(tasks: readonly Subtask[], rows: readonly BatchA
   };
 }
 
+// Background work can outlive the foreground turn. Keep the row live for
+// session tracking without presenting a foreground timer or stop action.
+export function backgroundOnlyRow(tone: AgentTone, foreground: boolean, effectiveTone: AgentTone) {
+  return tone === "running" && !foreground && effectiveTone === "running";
+}
+
 export interface BatchAgent extends AgentClock {
+  backgroundOnly?: boolean;
   workspaceId?: string;
   id: string;
   parentId: string;
